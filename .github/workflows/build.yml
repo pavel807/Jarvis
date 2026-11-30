@@ -26,7 +26,13 @@ on:
       - "v*"
 
 env:
+  # Готовая библиотека audio.cpp — только для Windows: там исходники под
+  # MSVC не собрать.
   AUDIOCPP_VERSION: v0.9.6
+  # Коммит audio.cpp с поддержкой GigaAM-v4. В готовом релизе v0.9.6 её нет,
+  # а на ней держится всё распознавание речи — поэтому библиотеку собираем
+  # из исходников.
+  AUDIOCPP_COMMIT: d8a3344e0877fab3b652f6a871ff4aca7cf9f45c
 
 jobs:
   linux-x64:
@@ -44,7 +50,7 @@ jobs:
           file: docker/Dockerfile
           target: linux-x64-gui
           build-args: |
-            AUDIOCPP_VERSION=${{ env.AUDIOCPP_VERSION }}
+            AUDIOCPP_COMMIT=${{ env.AUDIOCPP_COMMIT }}
       - name: Export artifacts
         uses: docker/build-push-action@v6
         with:
@@ -53,7 +59,7 @@ jobs:
           target: linux-x64-artifacts
           outputs: type=local,dest=out/linux-x64
           build-args: |
-            AUDIOCPP_VERSION=${{ env.AUDIOCPP_VERSION }}
+            AUDIOCPP_COMMIT=${{ env.AUDIOCPP_COMMIT }}
       - uses: actions/upload-artifact@v4
         with:
           name: jarvis-linux-x64
@@ -79,7 +85,7 @@ jobs:
           target: linux-arm64-artifacts
           outputs: type=local,dest=out/linux-arm64
           build-args: |
-            AUDIOCPP_VERSION=${{ env.AUDIOCPP_VERSION }}
+            AUDIOCPP_COMMIT=${{ env.AUDIOCPP_COMMIT }}
       - uses: actions/upload-artifact@v4
         with:
           name: jarvis-linux-arm64
@@ -116,9 +122,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Build audio.cpp (GigaAM support)
+        # Готовый релиз audio.cpp не умеет GigaAM-v4, а на нём всё
+        # распознавание речи — библиотеку собираем из исходников.
+        run: |
+          git clone --quiet https://github.com/0xShug0/audio.cpp /tmp/audio.cpp
+          cd /tmp/audio.cpp
+          git checkout --quiet "$AUDIOCPP_COMMIT"
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DAUDIOCPP_BUILD_C_API=ON -DENGINE_ENABLE_OPENMP=OFF
+          cmake --build build --target audiocpp -j "$(sysctl -n hw.ncpu)"
+          mkdir -p "$HOME/audiocpp/libs" "$HOME/audiocpp/include"
+          find build -name 'libaudiocpp.dylib*' -exec cp {} "$HOME/audiocpp/libs/" \;
+          cp include/audiocpp.h "$HOME/audiocpp/include/"
       - name: Build (native, Metal)
         # -p, а не --bin: jarvis-cli — отдельный пакет воркспейса, и --bin
         # его в текущем (корневом) пакете не находит.
+        env:
+          AUDIOCPP_LIB_DIR: $HOME/audiocpp
         run: cargo build --release -p jarvis -p jarvis-cli
         # build.rs сам скачает prebuilt-библиотеку audio.cpp (macos-arm64-metal).
       - name: Bundle

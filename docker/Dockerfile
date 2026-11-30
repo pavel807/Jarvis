@@ -18,6 +18,10 @@
 #   docker buildx build --platform linux/arm64 --target linux-arm64-artifacts -o out/ -f docker/Dockerfile .
 
 ARG AUDIOCPP_VERSION=v0.9.6
+# Коммит audio.cpp с поддержкой GigaAM-v4 (Zapformer). В готовом релизе
+# v0.9.6 её нет, а на ней держится всё распознавание речи: библиотеку
+# собираем из исходников.
+ARG AUDIOCPP_COMMIT=d8a3344e0877fab3b652f6a871ff4aca7cf9f45c
 # База переопределяется, если Docker Hub недоступен: в CI/локально можно
 # подтянуть образ через зеркало и передать RUST_IMAGE=mirror.gcr.io/library/rust:1-slim-bookworm
 ARG RUST_IMAGE=rust:1-slim-bookworm
@@ -31,18 +35,23 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev \
         libfontconfig-dev libasound2-dev \
         libssl-dev \
-        clang \
+        clang llvm lld \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 
-# Prebuilt-библиотека audio.cpp (C API) под linux-x64: качаем из релиза.
+# Библиотека audio.cpp (C API) под linux-x64: собираем из исходников
+# коммита с GigaAM-v4 — готовый релиз v0.9.6 распознавание не тянет.
 FROM builder-base AS audiocpp-lib-linux-x64
-ARG AUDIOCPP_VERSION
-RUN mkdir -p /opt/audiocpp \
-    && curl -sL -o /tmp/lib.tar.gz \
-        "https://github.com/0xShug0/audio.cpp/releases/download/${AUDIOCPP_VERSION}/audio-${AUDIOCPP_VERSION}-lib-ubuntu-x64-cpu-portable.tar.gz" \
-    && tar -xzf /tmp/lib.tar.gz -C /opt/audiocpp \
-    && rm /tmp/lib.tar.gz
+ARG AUDIOCPP_COMMIT
+RUN git clone --quiet https://github.com/0xShug0/audio.cpp /src/audio.cpp \
+    && cd /src/audio.cpp \
+    && git checkout --quiet "${AUDIOCPP_COMMIT}" \
+    && cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+        -DAUDIOCPP_BUILD_C_API=ON -DENGINE_ENABLE_OPENMP=OFF \
+    && cmake --build build --target audiocpp -j "$(nproc)" \
+    && mkdir -p /opt/audiocpp/libs /opt/audiocpp/include \
+    && find build -name 'libaudiocpp.so*' -exec cp {} /opt/audiocpp/libs/ \; \
+    && cp include/audiocpp.h /opt/audiocpp/include/
 
 # Prebuilt-библиотека audio.cpp под windows-x64 (zip с audiocpp.dll+.lib).
 FROM builder-base AS audiocpp-lib-windows-x64
@@ -56,20 +65,19 @@ RUN mkdir -p /opt/audiocpp \
 # Библиотека audio.cpp под ARM64: готового релиза нет — собираем из исходников.
 # GGML_NATIVE=OFF: generic-ядро, совместимое с любым ARM64.
 FROM --platform=linux/arm64 debian:bookworm-slim AS audiocpp-arm64
-ARG AUDIOCPP_VERSION
+ARG AUDIOCPP_COMMIT
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential cmake curl ca-certificates \
+        build-essential cmake curl ca-certificates git perl \
     && rm -rf /var/lib/apt/lists/*
-RUN curl -sL -o /tmp/audio.tar.gz \
-        "https://github.com/0xShug0/audio.cpp/archive/refs/tags/${AUDIOCPP_VERSION}.tar.gz" \
-    && mkdir -p /src && tar -xzf /tmp/audio.tar.gz -C /src --strip-components=1 \
-    && rm /tmp/audio.tar.gz
-RUN cmake -S /src -B /build -DCMAKE_BUILD_TYPE=Release \
-        -DAUDIOCPP_BUILD_C_API=ON -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF \
-    && cmake --build /build --target audiocpp -j "$(nproc)" \
+RUN git clone --quiet https://github.com/0xShug0/audio.cpp /src/audio.cpp \
+    && cd /src/audio.cpp \
+    && git checkout --quiet "${AUDIOCPP_COMMIT}"
+RUN cmake -S /src/audio.cpp -B /src/audio.cpp/build -DCMAKE_BUILD_TYPE=Release \
+        -DAUDIOCPP_BUILD_C_API=ON -DENGINE_ENABLE_OPENMP=OFF \
+    && cmake --build /src/audio.cpp/build --target audiocpp -j "$(nproc)" \
     && mkdir -p /opt/audiocpp/libs /opt/audiocpp/include \
-    && cp /build/libaudiocpp*.so* /opt/audiocpp/libs/ \
-    && cp /src/include/audiocpp.h /opt/audiocpp/include/
+    && find /src/audio.cpp/build -name 'libaudiocpp.so*' -exec cp {} /opt/audiocpp/libs/ \; \
+    && cp /src/audio.cpp/include/audiocpp.h /opt/audiocpp/include/
 
 # arm64-системные библиотеки Debian (ALSA и соседи jarvis-cli): берём из
 # настоящего arm64-образа — надёжнее, чем угадывать URL .deb.

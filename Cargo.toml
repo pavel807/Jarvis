@@ -84,6 +84,13 @@ serde_json.workspace = true
 toml.workspace = true
 open.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+# Трей: на Linux и BSD крейт требует одну из двух фич — берём KSNI (чистый
+# Rust, без системных библиотек), на остальных платформах свой бэкенд.
+[target.'cfg(target_os = "linux")'.dependencies]
+tray-icon = { version = "0.27.0", default-features = false, features = ["ksni"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
 tray-icon = { version = "0.27.0", default-features = false }
 
 [profile.dev]
