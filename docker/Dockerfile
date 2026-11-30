@@ -43,11 +43,16 @@ WORKDIR /src
 # коммита с GigaAM-v4 — готовый релиз v0.9.6 распознавание не тянет.
 FROM builder-base AS audiocpp-lib-linux-x64
 ARG AUDIOCPP_COMMIT
+# Собираем только те модели, которые реально использует Джарвис:
+# gigaam_asr — распознавание речи, omnivoice — синтез голоса.
+# Полный набор (130+ моделей) компилируется в разы дольше.
+ARG AUDIOCPP_MODELS=gigaam_asr,omnivoice
 RUN git clone --quiet https://github.com/0xShug0/audio.cpp /src/audio.cpp \
     && cd /src/audio.cpp \
     && git checkout --quiet "${AUDIOCPP_COMMIT}" \
     && CC=clang CXX=clang++ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
         -DAUDIOCPP_BUILD_C_API=ON -DENGINE_ENABLE_OPENMP=OFF -DGGML_NATIVE=OFF \
+        -DAUDIOCPP_MODEL_SET=custom -DAUDIOCPP_MODELS=${AUDIOCPP_MODELS} \
     && cmake --build build --target audiocpp -j "$(nproc)" \
     && mkdir -p /opt/audiocpp/libs /opt/audiocpp/include \
     && find build -name 'libaudiocpp.so*' -exec cp {} /opt/audiocpp/libs/ \; \
@@ -66,6 +71,7 @@ RUN mkdir -p /opt/audiocpp \
 # GGML_NATIVE=OFF: generic-ядро, совместимое с любым ARM64.
 FROM --platform=linux/arm64 debian:bookworm-slim AS audiocpp-arm64
 ARG AUDIOCPP_COMMIT
+ARG AUDIOCPP_MODELS=gigaam_asr,omnivoice
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential cmake curl ca-certificates git perl clang \
     && rm -rf /var/lib/apt/lists/*
@@ -74,6 +80,7 @@ RUN git clone --quiet https://github.com/0xShug0/audio.cpp /src/audio.cpp \
     && git checkout --quiet "${AUDIOCPP_COMMIT}"
 RUN CC=clang CXX=clang++ cmake -S /src/audio.cpp -B /src/audio.cpp/build -DCMAKE_BUILD_TYPE=Release \
         -DAUDIOCPP_BUILD_C_API=ON -DENGINE_ENABLE_OPENMP=OFF -DGGML_NATIVE=OFF \
+        -DAUDIOCPP_MODEL_SET=custom -DAUDIOCPP_MODELS=${AUDIOCPP_MODELS} \
     && cmake --build /src/audio.cpp/build --target audiocpp -j "$(nproc)" \
     && mkdir -p /opt/audiocpp/libs /opt/audiocpp/include \
     && find /src/audio.cpp/build -name 'libaudiocpp.so*' -exec cp {} /opt/audiocpp/libs/ \; \
