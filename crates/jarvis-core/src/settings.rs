@@ -87,8 +87,9 @@ pub struct Settings {
     /// Мастер первого запуска пройден. false — при старте показывается
     /// онбординг: загрузка моделей, выбор мозга, диктант для профиля голоса.
     pub setup_done: bool,
-    /// Пресет провайдера: "yandex" (Api-Key + URI модели) или "openai"
-    /// (Bearer, адрес и модель как введены).
+    /// Пресет провайдера: "yandex" (Api-Key + URI модели), "gigachat"
+    /// (Basic + обмен на токен), "evolution" (Bearer, Cloud.ru Foundation
+    /// Models) или "openai" (Bearer, адрес и модель как введены).
     pub api_preset: String,
     /// Базовый адрес OpenAI-совместимого API без хвостового слэша.
     pub api_base_url: String,

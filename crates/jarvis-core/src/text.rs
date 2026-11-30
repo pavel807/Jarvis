@@ -615,6 +615,14 @@ pub fn parse_duration(text: &str) -> Option<u64> {
                 if secs > 0 {
                     return Some(secs);
                 }
+            } else if i > 0 {
+                // Единица без числа: «на час» — это один час. Без этого
+                // «поставь таймер на час» уходил в модель, и маленькая
+                // модель путалась с часами и минутами.
+                let prev = words[i - 1].trim_matches(|c: char| !c.is_alphanumeric());
+                if prev == "на" || prev == "через" {
+                    return Some(mult);
+                }
             }
         }
     }

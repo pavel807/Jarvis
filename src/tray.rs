@@ -41,15 +41,21 @@ pub fn start(tx: Sender<TrayCommand>) -> anyhow::Result<()> {
     let icon = Icon::from_rgba(reactor_rgba(32), 32, 32)
         .map_err(|e| anyhow::anyhow!("иконка трея не собрана: {e}"))?;
 
-    let tray = TrayIconBuilder::new()
+    let builder = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         // Левый клик по иконке — это «показать окно», меню живёт справа.
         .with_menu_on_left_click(false)
         .with_menu_on_right_click(true)
-        // Шаблонная иконка: macOS сама красит её под тему строки меню.
-        .with_icon_templated(icon)
-        .with_tooltip("J.A.R.V.I.S — голосовой ассистент")
-        .build()?;
+        .with_tooltip("J.A.R.V.I.S — голосовой ассистент");
+
+    // Шаблонная иконка: macOS сама красит её под тему строки меню. Метод
+    // объявлен только под macOS, на остальных платформах ставим иконку как есть.
+    #[cfg(target_os = "macos")]
+    let builder = builder.with_icon_templated(icon);
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.with_icon(icon);
+
+    let tray = builder.build()?;
 
     // Трей держит меню внутри себя, поэтому достаточно удержать сам трей.
     let _tray = Box::leak(Box::new(tray));

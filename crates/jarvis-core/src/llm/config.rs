@@ -117,7 +117,7 @@ static API_FOLDER_ID: std::sync::OnceLock<std::sync::RwLock<String>> = std::sync
 static API_SCOPE: std::sync::OnceLock<std::sync::RwLock<String>> = std::sync::OnceLock::new();
 
 /// Пресеты облачного провайдера, которые понимает движок.
-pub const API_PRESETS: [&str; 3] = ["yandex", "gigachat", "openai"];
+pub const API_PRESETS: [&str; 4] = ["yandex", "gigachat", "evolution", "openai"];
 
 /// Нормализация пресета: пробелы и регистр не должны ломать выбор, а
 /// неизвестный пресет — молча уводить запросы в чужой API.
@@ -127,7 +127,7 @@ pub fn normalize_preset(preset: &str) -> Result<String> {
         Ok(normalized)
     } else {
         anyhow::bail!(
-            "Неизвестный пресет облака «{preset}» — доступны: yandex|gigachat|openai"
+            "Неизвестный пресет облака «{preset}» — доступны: yandex|gigachat|evolution|openai"
         )
     }
 }
@@ -454,8 +454,9 @@ mod tests {
         assert_eq!(normalize_preset(" GigaChat ").unwrap(), "gigachat");
         assert_eq!(normalize_preset("YANDEX").unwrap(), "yandex");
         assert_eq!(normalize_preset("openai").unwrap(), "openai");
+        assert_eq!(normalize_preset(" Evolution ").unwrap(), "evolution");
         // Неизвестный пресет — с явным списком доступных.
         let err = normalize_preset("gpt4").unwrap_err().to_string();
-        assert!(err.contains("yandex|gigachat|openai"), "{err}");
+        assert!(err.contains("yandex|gigachat|evolution|openai"), "{err}");
     }
 }

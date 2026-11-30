@@ -452,10 +452,16 @@ pub fn fuzzy_app_match(want: &str, candidates: &[String]) -> Option<String> {
             best_sim = best_sim.max(sim);
         }
         // Сильный одиночный токен считается за два: «фаер фокс» имеет одно
-        // честное совпадение (fox), но его достаточно для выбора цели.
+        // честное совпадение (fox → «foks» в «firefoks», точное), и его
+        // достаточно для выбора цели.
+        //
+        // Порог здесь строгий (0.8): совпадение по середине имени —
+        // случайность, а не имя. «окс» внутри «books» даёт 0.75, и на
+        // «файт фокс» открывались «Книги» вместо Firefox. Честный отказ
+        // («приложение не найдено») лучше открытого не того.
         // Реальные попадания сохраняются отдельно — маржа против близкого
         // второго кандидата оценивается по ним.
-        let effective = if best_sim >= 0.72 { hits.max(2) } else { hits };
+        let effective = if best_sim >= 0.8 { hits.max(2) } else { hits };
         let single_strong = want_tokens.len() == 1 && best_sim >= 0.8;
         if effective >= 2 || single_strong {
             scored.push((effective, best_sim, hits, candidate));
@@ -685,6 +691,14 @@ mod fuzzy_tests {
                 "«{said}» не должно ни во что превращаться"
             );
         }
+    }
+
+    #[test]
+    fn coincidence_inside_a_name_is_not_a_match() {
+        // «окс» внутри «books» — совпадение 0.75, но это не имя. Раньше
+        // «файт фокс» открывал «Книги», когда Firefox не установлен.
+        let apps = vec!["Books".to_string(), "Safari".to_string()];
+        assert_eq!(fuzzy_app_match("файт фокс", &apps), None);
     }
 
     #[test]

@@ -445,12 +445,8 @@ pub fn extract_search_query(full_text: &str, trigger_words: &[String]) -> String
         }
     }
 
-    let noise_words = ["пожалуйста", "джарвис", "открой", "быстро", "да сэр", "сэр"];
-    clean_str = clean_str
-        .split_whitespace()
-        .filter(|word| !noise_words.contains(word))
-        .collect::<Vec<_>>()
-        .join(" ");
+    // Обвязка убирается общим словарём: «в интернете» — не часть запроса.
+    clean_str = crate::request::clean_value(&clean_str);
 
     clean_text(&clean_str)
 }

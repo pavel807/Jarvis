@@ -18,6 +18,31 @@ use super::*;
 
 
     #[test]
+    fn message_request_carries_the_named_contact_to_the_tool() {
+        // Детали запроса доходят до инструмента: имя контакта, названное в
+        // фразе, не теряется по дороге — Джарвис спросит только текст.
+        let call = plan_system_command_with("напиши сообщение Вове", |_| None);
+        assert_eq!(
+            call,
+            Some(crate::tools::ToolCall::SendMessage {
+                to: "Вове".to_string(),
+                text: String::new(),
+                channel: None,
+            })
+        );
+        // С каналом: «в телеграме» — канал, а не часть имени.
+        let call = plan_system_command_with("отправь в телеграме Вове привет", |_| None);
+        assert_eq!(
+            call,
+            Some(crate::tools::ToolCall::SendMessage {
+                to: "Вове".to_string(),
+                text: "привет".to_string(),
+                channel: Some("telegram".to_string()),
+            })
+        );
+    }
+
+    #[test]
     fn browser_marker_is_stripped_from_target() {
         // «открой браузер файт фокс» = «открой Firefox»: маркер не часть имени.
         let lookup = |want: &str| {

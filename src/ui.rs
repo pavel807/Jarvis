@@ -268,6 +268,7 @@ fn default_api_model(preset: &str) -> &'static str {
     match preset {
         "gigachat" => jarvis_core::llm::endpoints::GIGACHAT_DEFAULT_MODEL,
         "yandex" => jarvis_core::llm::endpoints::YANDEX_DEFAULT_MODEL,
+        "evolution" => jarvis_core::llm::endpoints::EVOLUTION_DEFAULT_MODEL,
         _ => "",
     }
 }
@@ -365,7 +366,7 @@ pub struct JarvisView {
     extra_open: bool,
     /// Развёрнут ли блок настройки облачного провайдера.
     api_open: bool,
-    /// Пресет облачного провайдера: yandex | gigachat | openai.
+    /// Пресет облачного провайдера: yandex | gigachat | evolution | openai.
     api_preset: String,
     /// Поля формы API: адрес и ключ.
     api_base_state: Entity<InputState>,
@@ -2293,9 +2294,10 @@ impl JarvisView {
     }
 
     /// Пресеты облачного провайдера: (идентификатор, подпись, адрес).
-    const API_PRESETS: [(&'static str, &'static str, &'static str); 3] = [
+    const API_PRESETS: [(&'static str, &'static str, &'static str); 4] = [
         ("yandex", "Yandex", "https://llm.api.cloud.yandex.net/v1"),
         ("gigachat", "GigaChat", "https://api.giga.chat/v1"),
+        ("evolution", "Evolution", "https://foundation-models.api.cloud.ru/v1"),
         ("openai", "OpenAI", "https://api.openai.com/v1"),
     ];
 

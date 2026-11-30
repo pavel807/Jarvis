@@ -123,6 +123,8 @@ pub fn warm_startup() {
     plugins::warm();
 }
 pub mod prompt_budget;
+// Разбор деталей запроса: что пользователь уже назвал в самой фразе.
+pub mod request;
 pub mod router;
 pub mod schedule;
 pub mod settings;

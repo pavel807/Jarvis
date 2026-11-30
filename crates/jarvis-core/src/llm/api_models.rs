@@ -15,7 +15,7 @@
 //! что именно не так.
 
 use super::api_backend::models_request;
-use super::endpoints::{GIGACHAT_BASE_URL, YANDEX_BASE_URL};
+use super::endpoints::{EVOLUTION_BASE_URL, GIGACHAT_BASE_URL, YANDEX_BASE_URL};
 use anyhow::{Result, bail};
 
 pub use super::model_list::{ModelEntry, is_chat, model_family, model_rank, parse_models};
@@ -48,6 +48,7 @@ pub fn list_models(
     let base = if base_url.trim().is_empty() {
         match preset.as_str() {
             "gigachat" => GIGACHAT_BASE_URL,
+            "evolution" => EVOLUTION_BASE_URL,
             _ => YANDEX_BASE_URL,
         }
     } else {
@@ -80,6 +81,10 @@ pub fn default_model_for(preset: &str, models: &[ModelEntry]) -> String {
             .first()
             .map(|m| m.id.clone())
             .unwrap_or_else(|| super::endpoints::YANDEX_DEFAULT_MODEL.to_string()),
+        "evolution" => models
+            .first()
+            .map(|m| m.id.clone())
+            .unwrap_or_else(|| crate::llm::endpoints::EVOLUTION_DEFAULT_MODEL.to_string()),
         _ => models.first().map(|m| m.id.clone()).unwrap_or_default(),
     }
 }
@@ -142,6 +147,10 @@ pub fn resolve_model_name(preset: &str, configured: &str, models: &[String]) -> 
             .first()
             .cloned()
             .unwrap_or_else(|| super::endpoints::YANDEX_DEFAULT_MODEL.to_string()),
+        "evolution" => models
+            .first()
+            .cloned()
+            .unwrap_or_else(|| crate::llm::endpoints::EVOLUTION_DEFAULT_MODEL.to_string()),
         _ => models.first().cloned().unwrap_or_default(),
     }
 }
@@ -195,6 +204,20 @@ mod tests {
         assert_eq!(
             resolve_model("gigachat", "GigaChat-Такой-Нет", &models),
             "GigaChat-3-Pro"
+        );
+    }
+
+    #[test]
+    fn evolution_preset_has_its_own_default_model() {
+        // У Cloud.ru Evolution свой адрес и своя модель по умолчанию — как у
+        // Яндекса и GigaChat.
+        assert_eq!(
+            default_model_for("evolution", &[]),
+            crate::llm::endpoints::EVOLUTION_DEFAULT_MODEL
+        );
+        assert_eq!(
+            resolve_model_name("evolution", "", &[]),
+            crate::llm::endpoints::EVOLUTION_DEFAULT_MODEL
         );
     }
 

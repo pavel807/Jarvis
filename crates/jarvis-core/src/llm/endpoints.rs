@@ -11,6 +11,15 @@ pub const YANDEX_BASE_URL: &str = "https://llm.api.cloud.yandex.net/v1";
 /// Модель Яндекса по умолчанию (легче и быстрее старшей).
 pub const YANDEX_DEFAULT_MODEL: &str = "yandexgpt-lite";
 
+/// Cloud.ru Evolution Foundation Models: OpenAI-совместимый эндпоинт.
+/// Ключ из консоли Foundation Models идёт прямо как Bearer — обмен токеном
+/// не нужен, в отличие от GigaChat.
+pub const EVOLUTION_BASE_URL: &str = "https://foundation-models.api.cloud.ru/v1";
+/// Модель по умолчанию. Имена в каталоге Evolution — в формате
+/// «поставщик/модель». Если такой модели у провайдера нет, движок сам
+/// подставит доступную из списка.
+pub const EVOLUTION_DEFAULT_MODEL: &str = "GigaChat/GigaChat-3-Pro";
+
 /// GigaChat: актуальный хост. Сбер выводит из обращения домен
 /// `gigachat.devices.sberbank.ru`, новый — `api.giga.chat`.
 pub const GIGACHAT_BASE_URL: &str = "https://api.giga.chat/v1";

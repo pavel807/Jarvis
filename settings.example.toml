@@ -13,8 +13,10 @@ llm_backend = "api"
 llm_temperature = 0.6
 llm_max_tokens = 0
 
-# Облачный провайдер: "yandex", "openai", "gigachat".
-api_preset = "openai"
+# Облачный провайдер: "yandex", "gigachat", "evolution", "openai".
+# "evolution" — Cloud.ru Evolution Foundation Models: адрес и модель уже
+# проставлены, ключ берётся в консоли Foundation Models (идёт как Bearer).
+api_preset = "evolution"
 api_base_url = "https://foundation-models.api.cloud.ru/v1"
 api_key = ""
 api_model = "GigaChat/GigaChat-4-708B-A41"

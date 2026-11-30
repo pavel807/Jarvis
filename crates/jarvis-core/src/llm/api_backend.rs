@@ -15,8 +15,8 @@
 //! отдаются в TTS по предложениям — общие помощники из `streaming.rs`.
 
 use super::endpoints::{
-    GIGACHAT_BASE_URL, GIGACHAT_DEFAULT_MODEL, GIGACHAT_DEFAULT_SCOPE, GIGACHAT_OAUTH_URL,
-    YANDEX_BASE_URL, YANDEX_DEFAULT_MODEL,
+    EVOLUTION_BASE_URL, EVOLUTION_DEFAULT_MODEL, GIGACHAT_BASE_URL, GIGACHAT_DEFAULT_MODEL,
+    GIGACHAT_DEFAULT_SCOPE, GIGACHAT_OAUTH_URL, YANDEX_BASE_URL, YANDEX_DEFAULT_MODEL,
 };
 use super::streaming;
 use super::template::ChatTurn;
@@ -54,7 +54,7 @@ pub struct ApiEngine {
     /// Для GigaChat не используется — там Bearer access-токена живёт своей
     /// жизнью (см. `auth_header`).
     auth_value: String,
-    /// Пресет: "yandex" | "openai" | "gigachat".
+    /// Пресет: "yandex" | "openai" | "gigachat" | "evolution".
     preset: String,
     /// Только GigaChat: ключ авторизации (Basic …) для выдачи access-токена.
     basic_key: String,
@@ -124,34 +124,54 @@ impl ApiEngine {
                 model = format!("gpt://{}/{model}{version}", folder.trim());
             }
         }
-        // GigaChat: дефолты адреса и модели, если поля пустые.
-        let (base_url, model) = if preset == "gigachat" {
-            // Пустой адрес ИЛИ ещё не тронутый дефолт Яндекса → актуальный
-            // хост GigaChat. Явный адрес пользователя (в т.ч. старый
-            // devices.sberbank.ru) уважаем: по нему ключ тоже работает.
-            let base = if base_url.trim().is_empty() || base_url.trim() == YANDEX_BASE_URL {
-                GIGACHAT_BASE_URL.to_string()
-            } else {
-                base_url
-            };
-            // Модель из настроек: если пусто или остался старый дефолт Яндекса —
-            // берём модель GigaChat. Молчаливая подмена путает (пользователь
-            // думает, что говорит с той моделью, которую выбрал) — пишем в лог.
-            let model = if model.trim().is_empty() || model == YANDEX_DEFAULT_MODEL {
-                if !model.trim().is_empty() {
-                    let _ = events.send(JarvisEvent::Log {
-                        message: format!(
-                            "Модель «{model}» для GigaChat не подходит — беру {GIGACHAT_DEFAULT_MODEL}"
-                        ),
-                    });
-                }
-                GIGACHAT_DEFAULT_MODEL.to_string()
-            } else {
-                model
-            };
-            (base, model)
-        } else {
-            (base_url, model)
+        // Дефолты адреса и модели, если поля пустые.
+        let (base_url, model) = match preset.as_str() {
+            "gigachat" => {
+                // Пустой адрес ИЛИ ещё не тронутый дефолт Яндекса → актуальный
+                // хост GigaChat. Явный адрес пользователя (в т.ч. старый
+                // devices.sberbank.ru) уважаем: по нему ключ тоже работает.
+                let base = if base_url.trim().is_empty() || base_url.trim() == YANDEX_BASE_URL {
+                    GIGACHAT_BASE_URL.to_string()
+                } else {
+                    base_url
+                };
+                // Модель из настроек: если пусто или остался старый дефолт
+                // Яндекса — берём модель GigaChat. Молчаливая подмена путает
+                // (пользователь думает, что говорит с той моделью, которую
+                // выбрал) — пишем в лог.
+                let model = if model.trim().is_empty() || model == YANDEX_DEFAULT_MODEL {
+                    if !model.trim().is_empty() {
+                        let _ = events.send(JarvisEvent::Log {
+                            message: format!(
+                                "Модель «{model}» для GigaChat не подходит — беру {GIGACHAT_DEFAULT_MODEL}"
+                            ),
+                        });
+                    }
+                    GIGACHAT_DEFAULT_MODEL.to_string()
+                } else {
+                    model
+                };
+                (base, model)
+            }
+            "evolution" => {
+                // Cloud.ru Evolution Foundation Models: свой адрес, но та же
+                // Bearer-авторизация — ключ из консоли идёт прямо.
+                let base = if base_url.trim().is_empty() || base_url.trim() == YANDEX_BASE_URL {
+                    EVOLUTION_BASE_URL.to_string()
+                } else {
+                    base_url
+                };
+                // Модель из настроек: если пусто или остался дефолт Яндекса —
+                // берём модель Evolution. Если её у провайдера нет, движок
+                // сам подставит доступную из его списка.
+                let model = if model.trim().is_empty() || model == YANDEX_DEFAULT_MODEL {
+                    EVOLUTION_DEFAULT_MODEL.to_string()
+                } else {
+                    model
+                };
+                (base, model)
+            }
+            _ => (base_url, model),
         };
         Ok(Self {
             base_url: base_url.trim_end_matches('/').to_string(),

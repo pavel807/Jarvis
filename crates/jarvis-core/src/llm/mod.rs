@@ -350,7 +350,8 @@ impl LlmEngine {
 pub struct BackendInfo {
     /// "uzu" | "candle" | "api".
     pub backend: String,
-    /// Пресет облака ("yandex" | "gigachat" | "openai"), пусто для локальных.
+    /// Пресет облака ("yandex" | "gigachat" | "evolution" | "openai"), пусто
+    /// для локальных.
     pub preset: String,
     /// Имя модели: локальный каталог или модель у провайдера.
     pub model: String,
@@ -1967,7 +1968,14 @@ fn run_action(
     // Наблюдение до действия: агент видит окна, плеер, буфер и счётчики,
     // а не угадывает состояние системы по названию просьбы.
     let observe_now = || crate::observe::brief(&crate::observe::snapshot());
-    let mut user_msg = format!("{}\n\n{}", prompt, observe_now());
+    // Детали просьбы: что пользователь уже назвал. Модель видит их и не
+    // переспрашивает то, что сказано, — правило работает для любой команды.
+    let note = crate::request::details_of(prompt).note();
+    let mut user_msg = if note.is_empty() {
+        format!("{}\n\n{}", prompt, observe_now())
+    } else {
+        format!("{}\n{}\n\n{}", prompt, note, observe_now())
+    };
     // Промпт шага не постоянен: после веб-поиска переключаемся на веб-промпт
     // (ответ строго по результатам), иначе модель продолжает «задачу».
     let mut active_system: String = system.to_string();
