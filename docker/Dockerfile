@@ -67,7 +67,7 @@ RUN mkdir -p /opt/audiocpp \
 FROM --platform=linux/arm64 debian:bookworm-slim AS audiocpp-arm64
 ARG AUDIOCPP_COMMIT
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential cmake curl ca-certificates git perl \
+        build-essential cmake curl ca-certificates git perl clang \
     && rm -rf /var/lib/apt/lists/*
 RUN git clone --quiet https://github.com/0xShug0/audio.cpp /src/audio.cpp \
     && cd /src/audio.cpp \
