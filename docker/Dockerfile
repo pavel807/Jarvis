@@ -31,7 +31,7 @@ ARG RUST_IMAGE=rust:1-slim-bookworm
 # ============================================================
 FROM ${RUST_IMAGE} AS builder-base
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        pkg-config build-essential file curl ca-certificates unzip cmake perl \
+        pkg-config build-essential file curl ca-certificates unzip cmake perl git \
         libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev \
         libfontconfig-dev libasound2-dev \
         libssl-dev \
@@ -46,8 +46,8 @@ ARG AUDIOCPP_COMMIT
 RUN git clone --quiet https://github.com/0xShug0/audio.cpp /src/audio.cpp \
     && cd /src/audio.cpp \
     && git checkout --quiet "${AUDIOCPP_COMMIT}" \
-    && cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-        -DAUDIOCPP_BUILD_C_API=ON -DENGINE_ENABLE_OPENMP=OFF \
+    && CC=clang CXX=clang++ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+        -DAUDIOCPP_BUILD_C_API=ON -DENGINE_ENABLE_OPENMP=OFF -DGGML_NATIVE=OFF \
     && cmake --build build --target audiocpp -j "$(nproc)" \
     && mkdir -p /opt/audiocpp/libs /opt/audiocpp/include \
     && find build -name 'libaudiocpp.so*' -exec cp {} /opt/audiocpp/libs/ \; \
@@ -72,8 +72,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN git clone --quiet https://github.com/0xShug0/audio.cpp /src/audio.cpp \
     && cd /src/audio.cpp \
     && git checkout --quiet "${AUDIOCPP_COMMIT}"
-RUN cmake -S /src/audio.cpp -B /src/audio.cpp/build -DCMAKE_BUILD_TYPE=Release \
-        -DAUDIOCPP_BUILD_C_API=ON -DENGINE_ENABLE_OPENMP=OFF \
+RUN CC=clang CXX=clang++ cmake -S /src/audio.cpp -B /src/audio.cpp/build -DCMAKE_BUILD_TYPE=Release \
+        -DAUDIOCPP_BUILD_C_API=ON -DENGINE_ENABLE_OPENMP=OFF -DGGML_NATIVE=OFF \
     && cmake --build /src/audio.cpp/build --target audiocpp -j "$(nproc)" \
     && mkdir -p /opt/audiocpp/libs /opt/audiocpp/include \
     && find /src/audio.cpp/build -name 'libaudiocpp.so*' -exec cp {} /opt/audiocpp/libs/ \; \
