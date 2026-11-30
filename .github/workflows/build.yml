@@ -135,8 +135,10 @@ jobs:
     if: >-
       github.event_name == 'push' ||
       inputs.platforms == 'all' || inputs.platforms == 'macos'
-    # macos-15 — это arm64 (метка macos-14 снята с поддержки 2 ноября 2026).
-    runs-on: macos-15
+    # macos-26 — это arm64 с Xcode 26: Metal-шейдеры uzu собираются со
+    # стандартом metal4.0, а на macos-15 (Xcode 16) максимум metal3.2.
+    # Метка macos-14 снята с поддержки 2 ноября 2026.
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
