@@ -75,14 +75,6 @@ fn main() -> Result<()> {
                         println!("❗ {summary}")
                     }
                 }
-                JarvisEvent::VoiceCheck { ok, overlap, transcript } => {
-                    println!(
-                        "🎙️ Диктант {}: совпадение {:.0}% — «{}»",
-                        if ok { "принят" } else { "отклонён" },
-                        overlap * 100.0,
-                        transcript
-                    )
-                }
                 JarvisEvent::TopicResumed { topic } => println!("🧠 Возврат к теме: {}", topic),
                 JarvisEvent::LlmChunk { text } => print!("🤖 {}", text),
                 JarvisEvent::LlmDone { text } => println!("🤖 [готово] {}", text),
@@ -102,8 +94,8 @@ fn main() -> Result<()> {
                         format!(" «{label}»")
                     };
                     let what = match kind {
-                        jarvis_core::timers::TimerKind::Alarm => "Будильник",
-                        jarvis_core::timers::TimerKind::Timer => "Таймер",
+                        jarvis_core::events::TimerKind::Alarm => "Будильник",
+                        jarvis_core::events::TimerKind::Timer => "Таймер",
                     };
                     println!("⏰ {what}{name} — время вышло, звонит рингтон")
                 }
@@ -120,11 +112,6 @@ fn main() -> Result<()> {
                         );
                     }
                 }
-                JarvisEvent::TrainProgress { epoch, total, loss } => {
-                    println!("🏋️ Эпоха {}/{} (loss {:.4})", epoch, total, loss)
-                }
-                JarvisEvent::TrainDone { path } => println!("🏋️ Модель обучена: {}", path),
-                JarvisEvent::RecordSaved { path } => println!("💾 Сэмпл записан: {}", path),
                 // AudioLevel приходит ~20 раз в секунду — в консоль не льём.
                 JarvisEvent::AudioLevel { .. } => {}
                 JarvisEvent::DownloadProgress { what, percent } => {
@@ -145,7 +132,9 @@ fn main() -> Result<()> {
                 JarvisEvent::ToolParseFailed { reason, raw } => {
                     println!("⚠️ Tool не разобран: {reason}; ответ: {raw}")
                 }
-                JarvisEvent::ChoiceRequested { prompt, options, .. } => {
+                JarvisEvent::ChoiceRequested {
+                    prompt, options, ..
+                } => {
                     let list = options
                         .iter()
                         .map(|option| format!("{} — {}", option.index + 1, option.label))
@@ -193,8 +182,6 @@ fn main() -> Result<()> {
         Arc::clone(&tts_failed),
         Arc::clone(&is_speaking),
         Arc::clone(&stop_audio_flag),
-        Arc::clone(&shared_llm),
-        Arc::clone(&settings),
     );
 
     // LLM: фоновая загрузка Qwen3.
@@ -204,17 +191,27 @@ fn main() -> Result<()> {
     let model = if say_mode {
         None
     } else {
-        println!("📥 Загрузка FastConformer (ASR)...");
+        println!("📥 Загрузка GigaAM-v4 (ASR)...");
         Some(Stt::load(&models_dir)?)
     };
 
-    // Фильтр говорящего: как в Tauri-приложении; профиль строим сразу.
-    let speaker_gate = jarvis_core::speaker::load_gate(&events_tx);
-    let (speaker_tx, speaker_rx) = jarvis_core::speaker::spawn_speaker_worker(
-        speaker_gate,
-        Arc::new(AtomicBool::new(false)),
-    );
-    let _ = speaker_tx.send(jarvis_core::speaker::SpeakerQuery::Rebuild);
+    // Фильтр говорящего: пайплайн speakrs грузится только когда фильтр
+    // включён (в Tauri-приложении так же) — в выключенном состоянии он
+    // не нужен, а модель грузить — лишние секунды и мегабайты.
+    let speaker_filter_on = settings
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .speaker_filter;
+    let speaker_gate = if speaker_filter_on {
+        jarvis_core::speaker::load_gate(&events_tx)
+    } else {
+        None
+    };
+    let (speaker_tx, speaker_rx) =
+        jarvis_core::speaker::spawn_speaker_worker(speaker_gate, Arc::new(AtomicBool::new(false)));
+    if speaker_filter_on {
+        let _ = speaker_tx.send(jarvis_core::speaker::SpeakerQuery::Rebuild);
+    }
 
     println!("🚀 Джарвис готов к работе!");
 

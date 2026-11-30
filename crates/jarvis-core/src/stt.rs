@@ -1,32 +1,88 @@
-//! STT: NVIDIA FastConformer-Hybrid Large RU (CC-BY-4.0) — собственная
-//! реализация на candle (см. [`crate::asr`]).
+//! STT: GigaAM-v4 RNN-T через audio.cpp (C API) — фасад для движка.
 //!
-//! Фасад для движка: тот же контракт, что был у старого GigaAM-бэкенда
-//! (`load` + `transcribe`), чтобы интеграция не менялась.
+//! Модель — один GGUF с двумя RNN-T-головами: e2e (с пунктуацией и
+//! регистром — основная, работает везде) и raw (дословный текст — только
+//! для диагностики и сравнения). Декодирование офлайн: буфер 16 кГц mono
+//! на вход, текст на выход.
 
-use crate::asr::model::FastConformer;
-use anyhow::Result;
+use crate::asr::audiocpp::{GigaAmAsr, Head, gguf_path};
+use anyhow::{Context, Result, bail};
 use std::path::Path;
 
+/// Распознаватель речи поверх audio.cpp.
 pub struct Stt {
-    model: FastConformer,
+    model: GigaAmAsr,
 }
 
 impl Stt {
-    /// Скачивает модель при необходимости и загружает её (Metal на macOS).
+    /// Готовит модель при необходимости и поднимает её.
     pub fn load(models_dir: &Path) -> Result<Self> {
-        let model = FastConformer::load(models_dir)?;
+        crate::model_fetch::ensure_gigaam().context("Не удалось подготовить модель GigaAM-v4")?;
+        Self::load_local(models_dir)
+    }
+
+    /// Поднять без скачивания (пакет GigaAM-v4 должен быть на месте).
+    pub fn load_local(models_dir: &Path) -> Result<Self> {
+        let gguf = gguf_path(models_dir);
+        if !gguf.exists() {
+            bail!("Нет пакета GigaAM-v4: {}", gguf.display());
+        }
+        let model = GigaAmAsr::load(&gguf, &backend_name(), worker_threads())
+            .with_context(|| {
+                format!(
+                    "Не поднять GigaAM-v4 (audio.cpp) из {}. Нужна библиотека audio.cpp \
+                     с поддержкой GigaAM-v4: prebuilt v0.9.6 её не умеет — \
+                     бери сборку из ветки main (см. models/audiocpp)",
+                    gguf.display()
+                )
+            })?;
         Ok(Self { model })
     }
 
-    /// Распознавание готового буфера 16 кГц mono f32 (RNN-T greedy).
-    pub fn transcribe(&mut self, samples: &[f32]) -> Result<String> {
-        let transcript = self.model.transcribe(samples)?;
-        Ok(transcript.text.trim().to_string())
+    /// Загрузить на CPU — для wake-детектора: он считает окна непрерывно, и
+    /// отдельный экземпляр на CPU не мешает основному распознаванию.
+    pub fn load_cpu(models_dir: &Path) -> Result<Self> {
+        let gguf = gguf_path(models_dir);
+        if !gguf.exists() {
+            bail!("Нет пакета GigaAM-v4: {}", gguf.display());
+        }
+        let model = GigaAmAsr::load(&gguf, "cpu", worker_threads())
+            .with_context(|| format!("Не поднять GigaAM-v4 (audio.cpp) из {}", gguf.display()))?;
+        Ok(Self { model })
     }
 
-    /// Доступ к полной модели (декодеры, словарь Jarvis, тайминги).
-    pub fn model(&self) -> &FastConformer {
-        &self.model
+    /// Распознавание готового буфера 16 кГц mono f32.
+    ///
+    /// Везде используется e2e-голова: она ставит пунктуацию и регистр, а
+    /// командный разбор и wake-матчинг сами нормализуют текст (регистр,
+    /// знаки, транслитерация), поэтому текст с пунктуацией им не мешает.
+    pub fn transcribe(&mut self, samples: &[f32]) -> Result<String> {
+        Ok(self.model.transcribe(samples, Head::E2e)?.trim().to_string())
     }
+
+    /// Raw-голова — дословный текст без пунктуации. Только для диагностики
+    /// и сравнения голов (пример stt_smoke), в работе не используется.
+    pub fn transcribe_raw(&mut self, samples: &[f32]) -> Result<String> {
+        Ok(self.model.transcribe(samples, Head::Raw)?.trim().to_string())
+    }
+}
+
+/// Имя бэкенда audio.cpp для ASR: Metal на macOS, CPU на остальных.
+/// JARVIS_ASR_DEVICE=cpu принудительно возвращает CPU.
+fn backend_name() -> String {
+    if std::env::var_os("JARVIS_ASR_DEVICE").is_some_and(|v| v == "cpu") {
+        return "cpu".into();
+    }
+    match std::env::consts::OS {
+        "macos" => "metal".into(),
+        _ => "cpu".into(),
+    }
+}
+
+/// Потоки движка: половина ядер — модель небольшая, а систему не блокируем.
+fn worker_threads() -> i32 {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    (cores.max(2) / 2).max(1) as i32
 }

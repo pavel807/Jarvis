@@ -8,24 +8,15 @@
 //! Сигнал — собственный WAV-рингтон (раздельный для таймера и будильника),
 //! играет циклом до остановки голосом или кнопкой. Никакого AppleScript.
 
-use crate::events::{EventTx, JarvisEvent};
+use crate::events::{EventTx, JarvisEvent, TimerKind};
 use crate::paths;
 use crate::tts::{self, AudioMessage};
-use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
-
-/// Чем является запись: обычный таймер или будильник (разные рингтоны).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TimerKind {
-    Timer,
-    Alarm,
-}
 
 #[derive(Debug, Clone)]
 pub struct ActiveTimer {

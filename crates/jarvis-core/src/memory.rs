@@ -152,35 +152,6 @@ pub fn parse_facts(reply: &str) -> Vec<String> {
     serde_json::from_str::<Vec<String>>(&trimmed[start..end]).unwrap_or_default()
 }
 
-/// Фоновая экстракция из завершённого обмена: никогда не паникуем и не
-/// блокируем диалог — ошибки просто пишутся в stderr.
-pub fn extract_async(shared: crate::llm::SharedLlm, user: String, assistant: String) {
-    // Пустая реплика или слишком короткая — модели делать нечего.
-    if user.trim().chars().count() < 8 {
-        return;
-    }
-    std::thread::spawn(move || {
-        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let Ok(reply) = crate::llm::generate_blocking(
-            &shared,
-            EXTRACT_SYSTEM_PROMPT,
-            &[],
-            &format!("Реплика пользователя: {user}\nОтвет ассистента: {assistant}"),
-            &cancel,
-        ) else {
-            return; // модель занята/недоступна — память в этот раз не пополняется
-        };
-        let facts = parse_facts(&reply);
-        if facts.is_empty() {
-            return;
-        }
-        let added = add_facts(&facts);
-        if added > 0 {
-            println!("🧠 Память: +{added} факт(ов)");
-        }
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

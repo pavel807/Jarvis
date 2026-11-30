@@ -1,0 +1,207 @@
+//! FFI-привязки к C API audio.cpp (`include/audiocpp.h`, ABI 0.x).
+//!
+//! Единая точка объявлений для всего, что в проекте зовёт audio.cpp:
+//! OmniVoice (TTS) и GigaAM-v4 (ASR). Договорённости ABI (из доков): каждый
+//! вызов возвращает `audiocpp_status`; детали последней ошибки на этом
+//! потоке — `audiocpp_last_error()`; хендлы держат родителей живыми,
+//! поэтому порядок освобождения свободный; возвращённые указатели заимствованы
+//! до освобождения владельца.
+
+use anyhow::{Result, bail};
+use std::ffi::{CStr, CString};
+use std::os::raw::{c_char, c_float, c_int, c_void};
+
+// -- Типы ABI ---------------------------------------------------------------
+
+pub type Status = c_int;
+pub type Size = usize;
+
+pub const AUDIOCPP_OK: Status = 0;
+pub const AUDIOCPP_ERR_NOT_AVAILABLE: Status = 7;
+
+#[repr(C)]
+pub struct Registry {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct Model {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct Session {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct Request {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct AbiResult {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct Options {
+    _private: [u8; 0],
+}
+
+/// `audiocpp_model_config`: family_hint, config_id, weight_id,
+/// model_spec_override — все поля могут быть NULL.
+#[repr(C)]
+pub struct ModelConfig {
+    pub family_hint: *const c_char,
+    pub config_id: *const c_char,
+    pub weight_id: *const c_char,
+    pub model_spec_override: *const c_char,
+}
+
+/// `audiocpp_backend_config`: имя бэкенда, устройство, потоки.
+#[repr(C)]
+pub struct BackendConfig {
+    pub backend: *const c_char,
+    pub device: c_int,
+    pub threads: c_int,
+}
+
+// -- Внешние функции --------------------------------------------------------
+
+/// Уровни логов audio.cpp: NONE=0, DEBUG=1, INFO=2, WARN=3, ERROR=4.
+pub type LogLevel = c_int;
+
+/// Колбэк логов audio.cpp: движок и GGML отдают сюда свои сообщения.
+pub type LogCallback =
+    extern "C" fn(level: LogLevel, text: *const c_char, user_data: *mut c_void);
+
+unsafe extern "C" {
+    pub fn audiocpp_abi_version() -> u32;
+
+    /// Направить логи библиотеки в колбэк вместо stderr.
+    pub fn audiocpp_log_set(log_callback: Option<LogCallback>, user_data: *mut c_void);
+
+    pub fn audiocpp_registry_create(
+        config_path: *const c_char,
+        out_registry: *mut *mut Registry,
+    ) -> Status;
+    pub fn audiocpp_registry_free(registry: *mut Registry);
+
+    pub fn audiocpp_model_load(
+        registry: *mut Registry,
+        model_path: *const c_char,
+        config: *const ModelConfig,
+        options: *const c_void, // audiocpp_options, не используем
+        out_model: *mut *mut Model,
+    ) -> Status;
+    pub fn audiocpp_model_free(model: *mut Model);
+
+    pub fn audiocpp_session_create(
+        model: *mut Model,
+        task: *const c_char,
+        mode: *const c_char,
+        backend_config: *const BackendConfig,
+        options: *const c_void, // audiocpp_options (--session-option)
+        out_session: *mut *mut Session,
+    ) -> Status;
+    pub fn audiocpp_session_free(session: *mut Session);
+
+    pub fn audiocpp_request_create() -> *mut Request;
+    pub fn audiocpp_request_free(request: *mut Request);
+    pub fn audiocpp_request_set_text(
+        request: *mut Request,
+        text: *const c_char,
+        language: *const c_char,
+    ) -> Status;
+    pub fn audiocpp_request_set_audio(
+        request: *mut Request,
+        samples: *const c_float,
+        frames: usize,
+        sample_rate: c_int,
+        channels: c_int,
+    ) -> Status;
+    pub fn audiocpp_request_set_voice_audio(
+        request: *mut Request,
+        samples: *const c_float,
+        frames: usize,
+        sample_rate: c_int,
+        channels: c_int,
+    ) -> Status;
+    pub fn audiocpp_request_set_option(
+        request: *mut Request,
+        key: *const c_char,
+        value: *const c_char,
+    ) -> Status;
+
+    pub fn audiocpp_session_run(
+        session: *mut Session,
+        request: *const Request,
+        out_result: *mut *mut AbiResult,
+    ) -> Status;
+
+    pub fn audiocpp_result_free(result: *mut AbiResult);
+    pub fn audiocpp_result_audio(
+        result: *const AbiResult,
+        out_samples: *mut *const c_float,
+        out_frames: *mut usize,
+        out_sample_rate: *mut c_int,
+        out_channels: *mut c_int,
+    ) -> Status;
+    pub fn audiocpp_result_text(
+        result: *const AbiResult,
+        out_text: *mut *const c_char,
+        out_language: *mut *const c_char,
+    ) -> Status;
+
+    pub fn audiocpp_options_create() -> *mut Options;
+    pub fn audiocpp_options_set(options: *mut Options, key: *const c_char, value: *const c_char) -> Status;
+    pub fn audiocpp_options_free(options: *mut Options);
+
+    pub fn audiocpp_last_error() -> *const c_char;
+}
+
+// -- Безопасные обёртки -----------------------------------------------------
+
+/// Ошибка с текстом из `audiocpp_last_error()`.
+pub fn last_error(context: &str) -> anyhow::Error {
+    let detail = unsafe {
+        CStr::from_ptr(audiocpp_last_error())
+            .to_string_lossy()
+            .into_owned()
+    };
+    anyhow::anyhow!("{context}: {detail}")
+}
+
+/// Проверить статус вызова: 0 — успех, иначе ошибка с деталями.
+pub fn check(status: Status, context: &str) -> Result<()> {
+    if status == AUDIOCPP_OK {
+        Ok(())
+    } else {
+        Err(last_error(context))
+    }
+}
+
+/// Владеет C-строкой: держит буфер живым до конца вызова.
+pub struct CStrPtr(CString);
+
+impl CStrPtr {
+    pub fn new(s: &str) -> Self {
+        Self(CString::new(s.replace('\0', "")).unwrap_or_else(|_| CString::new("").unwrap()))
+    }
+
+    pub fn as_ptr(&self) -> *const c_char {
+        self.0.as_ptr()
+    }
+}
+
+/// Основной ABI audio.cpp должен совпасть: минорные обновления совместимы,
+/// мажорные ломают раскладку вызовов.
+pub fn check_abi() -> Result<()> {
+    const EXPECTED_MAJOR: u32 = 0;
+    let abi = unsafe { audiocpp_abi_version() };
+    if (abi >> 16) != EXPECTED_MAJOR {
+        bail!(
+            "audio.cpp ABI {}.{}.{} несовместим с ожидаемым мажором {EXPECTED_MAJOR}",
+            abi >> 16,
+            (abi >> 8) & 0xff,
+            abi & 0xff
+        );
+    }
+    Ok(())
+}

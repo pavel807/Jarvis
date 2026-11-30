@@ -1,0 +1,3750 @@
+//! Jarvis UI: голосовой режим с реактором и оформленными листами.
+//!
+//! Реактор не обрезается: кадр прозрачный сам по себе, круглой маски нет.
+//! Все кнопки кита перекрашены кастомным вариантом — дефолтная бирюза не всплывает.
+
+use std::time::Duration;
+
+use gpui_kit::actions;
+use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
+use gpui_kit::component::collapsible::Collapsible;
+use gpui_kit::component::dialog::{DialogClose, DialogFooter};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::progress::Progress;
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, Sizable as _, Theme, WindowExt as _, h_flex, v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, AnyWindowHandle, AppContext as _, Context, Entity, FocusHandle, Focusable as _,
+    WindowControlArea,
+    FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
+    MouseMoveEvent, ObjectFit,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Task, Window, div, img, linear_color_stop, linear_gradient, px, relative,
+    rems,
+};
+
+use crate::core3d;
+use crate::icons::Icon as AppIcon;
+use crate::logic::{Logic, ModelCard, Role as TurnRole, Status, TaskRow, Turn};
+use crate::scene::Scene;
+use crate::theme::Theme as Tokens;
+use crate::tray::TrayCommand;
+use crate::vector;
+
+// ============================================================================
+// Действия
+// ============================================================================
+
+actions!(
+    jarvis,
+    [
+        ToggleChat,
+        ToggleTasks,
+        ToggleModels,
+        ToggleSettings,
+        PauseListening,
+        StopSpeech,
+        CancelDownload,
+        Quit
+    ]
+);
+
+pub const MIN_WINDOW_WIDTH: f32 = 360.;
+pub const MIN_WINDOW_HEIGHT: f32 = 540.;
+
+const FRAME: Duration = Duration::from_millis(8);
+const PUMP: Duration = Duration::from_millis(40);
+
+/// Доля ширины окна под реактор.
+const REACTOR_FIT: f32 = 0.42;
+/// Доля высоты окна под реактор.
+const REACTOR_FIT_H: f32 = 0.46;
+/// Минимальный размер реактора.
+const REACTOR_MIN: f32 = 170.;
+
+// ============================================================================
+// Стадии, листы, кнопки дока
+// ============================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Stage {
+    Seed,
+    Charge,
+    Bloom,
+    Ready,
+}
+
+impl Stage {
+    fn shows_app(self) -> bool {
+        matches!(self, Self::Bloom | Self::Ready)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Sheet {
+    None,
+    Chat,
+    Tasks,
+    Models,
+    Settings,
+}
+
+impl Sheet {
+    fn is_open(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Sheet::Chat => "Чат",
+            Sheet::Tasks => "Задачи",
+            Sheet::Models => "Модели",
+            Sheet::Settings => "Настройки",
+            Sheet::None => "",
+        }
+    }
+
+    fn scene(self) -> Option<Scene> {
+        match self {
+            Sheet::Chat => Some(Scene::Journal),
+            Sheet::Tasks => Some(Scene::Tasks),
+            Sheet::Models => Some(Scene::Utils),
+            Sheet::Settings => Some(Scene::Settings),
+            Sheet::None => None,
+        }
+    }
+
+    fn icon(self) -> AppIcon {
+        match self {
+            Sheet::Chat => AppIcon::Lucide(Lucide::MessageCircle),
+            Sheet::Tasks => AppIcon::Lucide(Lucide::ListTodo),
+            Sheet::Models => AppIcon::Lucide(Lucide::Brain),
+            _ => AppIcon::Lucide(Lucide::Settings),
+        }
+    }
+}
+
+/// Группа моделей в листе «Модели». Qwen3.5 — семейство, и его модели
+/// сворачиваются в одну строку; остальные локальные веса — в другую.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ModelGroup {
+    Qwen,
+    Extra,
+}
+
+impl ModelGroup {
+    /// Идентичность пружинного раскрытия: стабильный ключ, по которому
+    /// анимация продолжается с текущего значения, а не начинается заново.
+    fn motion_id(self) -> &'static str {
+        match self {
+            ModelGroup::Qwen => "jarvis-qwen-group",
+            ModelGroup::Extra => "jarvis-extra-models",
+        }
+    }
+
+    fn is_open(self, view: &JarvisView) -> bool {
+        match self {
+            ModelGroup::Qwen => view.qwen_open,
+            ModelGroup::Extra => view.extra_open,
+        }
+    }
+
+    fn toggle(self, view: &mut JarvisView) {
+        match self {
+            ModelGroup::Qwen => view.qwen_open = !view.qwen_open,
+            ModelGroup::Extra => view.extra_open = !view.extra_open,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Chip {
+    Mic,
+    Chat,
+    Tasks,
+    Models,
+    Settings,
+}
+
+// ============================================================================
+// Layout и Skin
+// ============================================================================
+
+#[derive(Clone, Copy, Debug)]
+struct Layout {
+    reactor: f32,
+    label: f32,
+    chip: f32,
+    gap: f32,
+    pad_top: f32,
+    pad_bottom: f32,
+    /// Вертикальный «телефонный» режим: окно уже, чем выше, интерфейс
+    /// собран как экран смартфона — статус-бар сверху, вкладки снизу.
+    phone: bool,
+}
+
+/// Высота верхней панели в «телефонном» режиме: часы, статус и зона
+/// перетаскивания окна.
+const PHONE_STATUS_H: f32 = 42.;
+/// Высота нижней панели вкладок в «телефонном» режиме.
+const PHONE_TABS_H: f32 = 62.;
+
+impl Layout {
+    fn for_window(width: f32, height: f32) -> Self {
+        let phone = width < 560. && height > width;
+        let reactor = if phone {
+            // «Паспортный» формат (480×690): реактор крупный — почти две
+            // трети ширины окна, но не выше 44% высоты сцены.
+            (width * 0.68).min(height * 0.44).clamp(REACTOR_MIN, 320.)
+        } else {
+            (width * REACTOR_FIT)
+                .min(height * REACTOR_FIT_H)
+                .clamp(REACTOR_MIN, 1600.)
+        };
+        let scale = reactor / 320.;
+        Self {
+            reactor,
+            label: if phone {
+                23.
+            } else {
+                (32.0 * scale).clamp(15., 64.)
+            },
+            chip: if phone { 44. } else { (44.0 * scale).clamp(30., 104.) },
+            gap: if phone { 0.9 } else { 1.6 * scale },
+            // Контент центрируется в обоих режимах — отступы симметричные.
+            pad_top: if phone { 0.6 } else { 1.6 * scale },
+            pad_bottom: if phone { 0.6 } else { 1.8 * scale },
+            phone,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Skin {
+    bg: Hsla,
+    fg: Hsla,
+    muted: Hsla,
+    faint: Hsla,
+    accent: Hsla,
+    accent_light: Hsla,
+    secondary: Hsla,
+    success: Hsla,
+    amber: Hsla,
+    danger: Hsla,
+    glass: Hsla,
+    elevated: Hsla,
+    hairline: Hsla,
+    hairline_strong: Hsla,
+    scrim: Hsla,
+}
+
+fn skin(theme: &Theme) -> Skin {
+    let c = &theme.colors;
+    Skin {
+        bg: c.background,
+        fg: c.foreground,
+        muted: c.muted_foreground,
+        faint: Tokens::text_faint(),
+        accent: c.primary,
+        accent_light: c.primary_hover,
+        secondary: Tokens::secondary(),
+        success: Tokens::success(),
+        amber: Tokens::amber(),
+        danger: Tokens::danger(),
+        glass: Tokens::glass(),
+        elevated: Tokens::elevated(),
+        hairline: Tokens::hairline(),
+        hairline_strong: Tokens::hairline_strong(),
+        scrim: Tokens::scrim(),
+    }
+}
+
+// Штатная модель облака — когда в списке провайдера ничего не выбрано.
+fn default_api_model(preset: &str) -> &'static str {
+    match preset {
+        "gigachat" => jarvis_core::llm::endpoints::GIGACHAT_DEFAULT_MODEL,
+        "yandex" => jarvis_core::llm::endpoints::YANDEX_DEFAULT_MODEL,
+        _ => "",
+    }
+}
+
+// Какую модель выбрать в списке провайдера: сохранённую, если она у него
+// есть, иначе первую из его списка. Модель чужого облака (например,
+// «yandexgpt-lite» у GigaChat) в списке не найдётся — и выбрать её нельзя.
+fn pick_api_model(current: &str, models: &[String]) -> Option<String> {
+    if !current.trim().is_empty() && models.iter().any(|m| m == current) {
+        return Some(current.to_string());
+    }
+    models.first().cloned()
+}
+
+// Тени и кольцо фокуса берём из дизайн-системы (Tokens), чтобы лист, док
+// и поле ввода светились одинаково.
+
+/// Нейтральная кнопка в нашей палитре.
+fn ghost_button(id: impl Into<gpui_kit::ElementId>, s: &Skin, cx: &gpui_kit::App) -> Button {
+    let variant = ButtonCustomVariant::new(cx)
+        .color(s.fg.opacity(0.0))
+        .foreground(s.muted)
+        .hover(s.fg.opacity(0.08))
+        .active(s.fg.opacity(0.12));
+    Button::new(id).custom(variant)
+}
+
+/// Главное действие: магента.
+fn accent_button(id: impl Into<gpui_kit::ElementId>, s: &Skin, cx: &gpui_kit::App) -> Button {
+    let variant = ButtonCustomVariant::new(cx)
+        .color(s.accent)
+        .foreground(s.accent_light)
+        .hover(s.accent.opacity(0.30))
+        .active(s.accent.opacity(0.42));
+    Button::new(id).custom(variant)
+}
+
+/// Разрушающее действие: красный только на hover.
+fn danger_button(id: impl Into<gpui_kit::ElementId>, s: &Skin, cx: &gpui_kit::App) -> Button {
+    // Разрушающее действие должно читаться как кнопка, а не как обычный
+    // текст: слегка подкрашенная подложка и красная надпись.
+    let variant = ButtonCustomVariant::new(cx)
+        .color(s.danger.opacity(0.10))
+        .foreground(s.danger)
+        .hover(s.danger.opacity(0.22))
+        .active(s.danger.opacity(0.32));
+    Button::new(id).custom(variant)
+}
+
+/// Снимок голосового состояния.
+struct VoiceSnapshot {
+    listening: bool,
+    processing: bool,
+    speaking: bool,
+    mic_granted: bool,
+    paused: bool,
+    engine_running: bool,
+    transcript: String,
+    streaming: String,
+    last_error: Option<String>,
+    llm_status: String,
+    tts_ready: bool,
+    /// Текущая загрузка модели: (что, процент).
+    download: Option<(String, u8)>,
+}
+
+// ============================================================================
+// JarvisView
+// ============================================================================
+
+pub struct JarvisView {
+    logic: Entity<Logic>,
+    focus_handle: FocusHandle,
+    stage: Stage,
+    seed: f32,
+    progress: u8,
+    /// Угол бегущей точки по кольцу загрузки (0..1 — полный оборот).
+    spin: f32,
+    bloom: f32,
+    reveal: f32,
+    sheet: Sheet,
+    sheet_t: f32,
+    sheet_target: f32,
+    hover_chip: f32,
+    hover_chip_target: f32,
+    pulse: f32,
+    veil: f32,
+    veil_on: bool,
+    reactor_blend: f32,
+    breath: f32,
+    chat_input_state: Entity<InputState>,
+    /// Развёрнута ли группа локальных моделей Qwen3.5.
+    qwen_open: bool,
+    /// Развёрнута ли группа прочих локальных моделей.
+    extra_open: bool,
+    /// Развёрнут ли блок настройки облачного провайдера.
+    api_open: bool,
+    /// Пресет облачного провайдера: yandex | gigachat | openai.
+    api_preset: String,
+    /// Поля формы API: адрес и ключ.
+    api_base_state: Entity<InputState>,
+    api_key_state: Entity<InputState>,
+    /// Модель выбирают из списка провайдера, а не вводят руками.
+    /// Выбранная модель (из списка).
+    api_model: String,
+    /// Модели текущего провайдера (из его /models).
+    api_models: Vec<String>,
+    /// Раскрыт ли список выбора модели.
+    api_models_open: bool,
+    /// Ключ, по которому последний раз брали список моделей.
+    api_models_key: String,
+    /// Запрос списка моделей в полёте: второй раз не запускаем.
+    api_models_pending: bool,
+    micro_running: bool,
+    /// Команды из трея: показать окно, свернуть, выйти.
+    tray_rx: std::sync::mpsc::Receiver<TrayCommand>,
+    /// Ручка окна: трею нужно знать, что показать или свернуть.
+    pub window_handle: Option<AnyWindowHandle>,
+    /// Время в статус-баре: «09:57».
+    clock: String,
+    /// Нажатие на зоне перетаскивания: окно поедет, когда мышь двинется.
+    drag_pending: bool,
+    /// Первый запуск: поверх всего показано приветственное меню.
+    first_run: bool,
+    _boot: Task<()>,
+    _pump: Task<()>,
+    _micro: Task<()>,
+}
+
+impl JarvisView {
+    pub fn new(
+        logic: Entity<Logic>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        tray_rx: std::sync::mpsc::Receiver<TrayCommand>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+
+        // Поле чата — обычный Input из кита: IME, вставка, выделение и
+        // позиция курсора достаются бесплатно. Отправка — по Enter
+        // (PressEnter) или по кнопке.
+        let chat_input_state = cx.new(|cx| {
+            InputState::new(&mut *window, cx).placeholder("Спроси что-нибудь…")
+        });
+        cx.subscribe_in(&chat_input_state, window, {
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.send_chat(window, cx),
+                // Кольцо фокуса, подсказка и кнопка «Отправить» зависят
+                // от фокуса и содержимого поля.
+                _ => cx.notify(),
+            }
+        })
+        .detach();
+
+        // Приветствие показывается до записи маркера первого запуска.
+        let first_run = logic.read_with(cx, |l, _| l.is_first_run());
+
+        // Поля формы облачного провайдера живут в своих состояниях: их
+        // содержимое читается при отрисовке и сохраняется по кнопке.
+        let (preset, base, key, model) = logic.read_with(cx, |l, _| l.api_config());
+        let api_base_state = cx.new(|cx| {
+            InputState::new(&mut *window, cx)
+                .placeholder("https://llm.api.cloud.yandex.net/v1")
+                .default_value(base)
+        });
+        let api_key_state = cx.new(|cx| {
+            InputState::new(&mut *window, cx)
+                .placeholder("Ключ провайдера")
+                .default_value(key)
+        });
+        // Модель — из списка провайдера: список приходит ответом /models,
+        // а пока он не пришёл, выбор пустой (имя из настроек показываем
+        // подписью поля).
+
+        let pump_logic = logic.clone();
+        let pump = cx.spawn(async move |this, cx| {
+            loop {
+                let outcome = this.update(cx, |view, cx| {
+                    pump_logic.update(cx, |state, cx_l| {
+                        state.tick(cx_l);
+                    });
+                    // Список моделей облака обновляем сами, как только
+                    // пользователь вставил свой ключ: сразу получаем
+                    // перечень доступных моделей — выбрать можно из списка.
+                    view.sync_api_key_models(cx);
+                    // Часы в статус-баре: обновляем, когда сменилась минута.
+                    let now = chrono::Local::now().format("%H:%M").to_string();
+                    if view.clock != now {
+                        view.clock = now;
+                        cx.notify();
+                    }
+                    // Команда трея (показать/свернуть/выход) — одна за такт.
+                    view.tray_rx.try_recv().ok()
+                });
+                let Ok(command) = outcome else {
+                    return;
+                };
+                if let Some(command) = command {
+                    let handle = this.read_with(&*cx, |view, _| view.window_handle);
+                    if let Ok(Some(handle)) = handle {
+                        let _ = handle.update(cx, |_root, window, _app| match command {
+                            TrayCommand::Show => window.activate_window(),
+                            TrayCommand::Hide => window.minimize_window(),
+                            // Выход без аварии: ggml при завершении процесса
+                            // требует, чтобы все Metal-ресурсы моделей уже были
+                            // освобождены, а они живут в потоках движка и TTS и
+                            // не успевают завершиться. Через app.quit() macOS
+                            // уходит в NSApplication terminate → exit() → ggml
+                            // падает с GGML_ASSERT и показывает «приложение
+                            // завершилось аварийно». Завершаем процесс сами.
+                            TrayCommand::Quit => crate::quit_now(),
+                        });
+                    }
+                }
+                cx.background_executor().timer(PUMP).await;
+            }
+        });
+
+        let boot = cx.spawn(async move |this, cx| {
+            let mut t = 0.0f32;
+            loop {
+                cx.background_executor().timer(FRAME).await;
+                t = (t + 0.008 / 0.44).min(1.0);
+                let done = this
+                    .update(cx, |state, cx| {
+                        state.seed = ease_out_back(t);
+                        cx.notify();
+                        t >= 1.0
+                    })
+                    .unwrap_or(true);
+                if done {
+                    break;
+                }
+            }
+
+            let _ = this.update(cx, |state, cx| {
+                state.seed = 1.0;
+                state.stage = Stage::Charge;
+                cx.notify();
+            });
+
+            // Кольцо загрузки: ждём реального запекания 3D-реактора и
+            // показываем настоящий прогресс, а не счётчик в вакуум.
+            let mut spin = 0.0f32;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(40))
+                    .await;
+                spin = (spin + 0.035) % 1.0;
+                let finished = core3d::is_finished();
+                let progress = core3d::progress();
+                let done = this
+                    .update(cx, |state, cx| {
+                        state.spin = spin;
+                        state.progress = if finished { 100 } else { progress };
+                        cx.notify();
+                        finished
+                    })
+                    .unwrap_or(true);
+                if done {
+                    break;
+                }
+            }
+
+            cx.background_executor()
+                .timer(Duration::from_millis(240))
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                state.stage = Stage::Bloom;
+                cx.notify();
+            });
+
+            let mut b = 0.0f32;
+            loop {
+                cx.background_executor().timer(FRAME).await;
+                b = (b + 0.008 / 0.72).min(1.0);
+                let done = this
+                    .update(cx, |state, cx| {
+                        state.bloom = ease_in_out_cubic(b);
+                        state.reveal = ease_out_cubic(((b - 0.42) / 0.58).clamp(0.0, 1.0));
+                        cx.notify();
+                        b >= 1.0
+                    })
+                    .unwrap_or(true);
+                if done {
+                    break;
+                }
+            }
+
+            let _ = this.update(cx, |state, cx| {
+                state.stage = Stage::Ready;
+                state.bloom = 1.0;
+                state.reveal = 1.0;
+                cx.notify();
+            });
+        });
+
+        Self {
+            logic,
+            focus_handle,
+            stage: Stage::Seed,
+            seed: 0.0,
+            progress: 0,
+            spin: 0.0,
+            bloom: 0.0,
+            reveal: 0.0,
+            sheet: Sheet::None,
+            sheet_t: 0.0,
+            sheet_target: 0.0,
+            hover_chip: 0.0,
+            hover_chip_target: 0.0,
+            pulse: 1.0,
+            veil: 0.0,
+            veil_on: false,
+            reactor_blend: 0.0,
+            breath: 0.0,
+            chat_input_state,
+            qwen_open: false,
+            extra_open: false,
+            api_open: false,
+            api_preset: preset,
+            api_base_state,
+            api_key_state,
+            api_model: model,
+            api_models: Vec::new(),
+            api_models_open: false,
+            api_models_key: String::new(),
+            api_models_pending: false,
+            micro_running: false,
+            tray_rx,
+            window_handle: None,
+            clock: String::new(),
+            drag_pending: false,
+            first_run,
+            _boot: boot,
+            _pump: pump,
+            _micro: Task::ready(()),
+        }
+    }
+
+    fn set_sheet(&mut self, sheet: Sheet, cx: &mut Context<Self>) {
+        let prev = self.sheet;
+        self.sheet = sheet;
+        self.sheet_target = if sheet.is_open() { 1.0 } else { 0.0 };
+        if prev != sheet {
+            self.pulse = 0.0;
+            if sheet.is_open() {
+                self.veil = 0.0;
+                self.veil_on = true;
+            }
+            match sheet {
+                Sheet::Tasks => {
+                    self.logic.update(cx, |l, cx_l| l.tasks_reload(cx_l));
+                }
+                Sheet::Models => {
+                    self.logic.update(cx, |l, _| l.refresh_models());
+                }
+                Sheet::Settings => {
+                    self.logic.update(cx, |l, _| l.refresh_voices());
+                }
+                _ => {}
+            }
+        }
+        self.kick_micro(cx);
+        cx.notify();
+    }
+
+    fn toggle_sheet(&mut self, sheet: Sheet, cx: &mut Context<Self>) {
+        if self.sheet == sheet {
+            self.set_sheet(Sheet::None, cx);
+        } else {
+            self.set_sheet(sheet, cx);
+        }
+    }
+
+    fn kick_micro(&mut self, cx: &mut Context<Self>) {
+        if self.micro_running {
+            return;
+        }
+        self.micro_running = true;
+        let logic = self.logic.clone();
+        self._micro = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(FRAME).await;
+                let active = this
+                    .update(cx, |state, cx| {
+                        let mut active = false;
+
+                        let d = state.sheet_target - state.sheet_t;
+                        if d.abs() > 0.002 {
+                            state.sheet_t += d * 0.22;
+                            active = true;
+                        } else {
+                            state.sheet_t = state.sheet_target;
+                        }
+
+                        let d = state.hover_chip_target - state.hover_chip;
+                        if d.abs() > 0.002 {
+                            state.hover_chip += d * 0.20;
+                            active = true;
+                        } else {
+                            state.hover_chip = state.hover_chip_target;
+                        }
+
+                        if state.pulse < 1.0 {
+                            state.pulse = (state.pulse + 0.075).min(1.0);
+                            active = true;
+                        }
+
+                        if state.veil_on {
+                            state.veil += 0.055;
+                            if state.veil >= 1.0 {
+                                state.veil = 0.0;
+                                state.veil_on = false;
+                            }
+                            active = true;
+                        }
+
+                        let (target, breath_target) = logic.read_with(cx, |l, _| {
+                            let lit = (l.voice_blend).max(l.speaking_blend * 0.85).clamp(0.0, 1.0);
+                            let br = (l.audio_smooth * 0.35).clamp(0.0, 1.0);
+                            (lit, br)
+                        });
+
+                        let d = target - state.reactor_blend;
+                        if d.abs() > 0.002 {
+                            state.reactor_blend += d * 0.18;
+                            active = true;
+                        } else {
+                            state.reactor_blend = target;
+                        }
+
+                        let d = breath_target - state.breath;
+                        if d.abs() > 0.002 {
+                            state.breath += d * 0.12;
+                            active = true;
+                        } else {
+                            state.breath = breath_target;
+                        }
+
+                        if active {
+                            cx.notify();
+                        }
+                        active
+                    })
+                    .unwrap_or(false);
+                if !active {
+                    break;
+                }
+            }
+            let _ = this.update(cx, |state, _| state.micro_running = false);
+        });
+    }
+
+    fn snapshot(&self, cx: &Context<Self>) -> VoiceSnapshot {
+        self.logic.read_with(cx, |l, _| VoiceSnapshot {
+            listening: l.listening,
+            processing: l.processing,
+            speaking: l.speaking,
+            mic_granted: l.mic_granted,
+            paused: l.status.paused,
+            engine_running: l.status.engine_running,
+            transcript: l.transcript.clone(),
+            streaming: l.streaming.clone(),
+            last_error: l.last_error.clone(),
+            llm_status: l.status.llm_status.clone(),
+            tts_ready: l.status.tts_ready,
+            download: l.download.clone(),
+        })
+    }
+
+    fn skin(&self, cx: &Context<Self>) -> Skin {
+        skin(cx.theme())
+    }
+
+    fn state_or_bake_label() -> String {
+        core3d::state_label().unwrap_or_else(|| "Инициализация реактора…".into())
+    }
+
+    // ── Seed ────────────────────────────────────────────────────────────
+
+    fn render_seed(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.skin(cx);
+        let viewport = window.viewport_size();
+        let w = viewport.width.as_f32().max(1.);
+        let h = viewport.height.as_f32().max(1.);
+
+        // Диаметр круга загрузки: настоящий круг на любой стадии, а не
+        // «скруглённый квадрат», меняющий форму по ходу анимации.
+        let diameter = ((w.min(h) * 0.44).max(150.0)).min(292.0);
+        let bloom = self.bloom;
+
+        // Seed — круг растёт от нуля; Bloom — раскрывается ореолом на весь
+        // экран и растворяется.
+        let dial = diameter * self.seed.max(0.0);
+        let diagonal = (w * w + h * h).sqrt() * 1.3;
+        let halo_size = dial + (diagonal - dial) * bloom;
+        let halo_radius = halo_size * 0.5 * (1.0 - bloom);
+        let shell_opacity = 1.0 - smoothstep(0.26, 0.86, bloom);
+        let dial_left = (w - dial) * 0.5;
+        let dial_top = (h - dial) * 0.5;
+
+        let aura = div()
+            .absolute()
+            .left(px((w - halo_size) * 0.5))
+            .top(px((h - halo_size) * 0.5))
+            .w(px(halo_size))
+            .h(px(halo_size))
+            .rounded(px(halo_radius))
+            .opacity(shell_opacity)
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(s.accent, 0.).opacity(0.05 + 0.18 * (self.progress as f32 / 100.0)),
+                linear_color_stop(s.accent, 1.).opacity(0.),
+            ));
+
+        // Стеклянный диск-круг.
+        let shell = div()
+            .absolute()
+            .left(px(dial_left))
+            .top(px(dial_top))
+            .w(px(dial))
+            .h(px(dial))
+            .rounded_full()
+            .bg(s.glass)
+            .opacity(shell_opacity)
+            .border_1()
+            .border_color(s.hairline)
+            .shadow(Tokens::panel_shadow());
+
+        // Кольцо прогресса: та же геометрия, что и у диска.
+        let ring = img(loading_ring_svg(self.progress, &s).source())
+            .absolute()
+            .left(px(dial_left))
+            .top(px(dial_top))
+            .w(px(dial))
+            .h(px(dial))
+            .object_fit(ObjectFit::Fill)
+            .opacity(shell_opacity);
+
+        // Бегущая точка по кольцу: позиция считается на лету, поэтому растр
+        // не перерисовывается на каждом кадре.
+        let ring_radius = dial * 0.5 * (RING_RADIUS / 120.0);
+        let angle = self.spin * std::f32::consts::TAU;
+        let dot_x = dial_left + dial * 0.5 + ring_radius * angle.cos();
+        let dot_y = dial_top + dial * 0.5 + ring_radius * angle.sin();
+        let sweep = div()
+            .absolute()
+            .left(px(dot_x - 3.0))
+            .top(px(dot_y - 3.0))
+            .size(px(6.0))
+            .rounded_full()
+            .bg(s.accent_light)
+            .opacity(shell_opacity)
+            .shadow(Tokens::glow(s.accent, 0.85, 12.));
+
+        let percent = div()
+            .font_family(Tokens::MONO)
+            .text_size(rems(2.2))
+            .line_height(relative(1.))
+            .font_weight(FontWeight::BOLD)
+            .text_color(s.fg)
+            .child(format!("{}%", self.progress.min(100)));
+
+        let caption = div()
+            .max_w(px(dial * 0.58))
+            .text_size(px(10.5))
+            .line_height(relative(1.25))
+            .text_center()
+            .text_color(s.muted)
+            .child(Self::state_or_bake_label());
+
+        // Процент и подпись — отдельным слоем, отцентрованным по кругу:
+        // раньше текст выдавливался из-под кольца наружу.
+        let inner = v_flex()
+            .absolute()
+            .left(px(dial_left))
+            .top(px(dial_top))
+            .w(px(dial))
+            .h(px(dial))
+            .items_center()
+            .justify_center()
+            .gap(px(5.))
+            .opacity(shell_opacity)
+            .child(percent)
+            .child(caption);
+
+        div()
+            .absolute()
+            .inset_0()
+            .overflow_hidden()
+            .child(aura)
+            .child(shell)
+            .child(ring)
+            .child(sweep)
+            .child(inner)
+            .into_any_element()
+    }
+
+    // ── Голосовая сцена ─────────────────────────────────────────────────
+
+    fn render_voice_stage(
+        &self,
+        layout: Layout,
+        snap: &VoiceSnapshot,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let s = self.skin(cx);
+        let reactor_size = layout.reactor * (1.0 + 0.03 * self.breath);
+        let halo_size = reactor_size * 1.22;
+        let halo_opacity = 0.40 + 0.35 * self.reactor_blend + 0.12 * self.breath;
+        let quiet_opacity = 1.0 - self.reactor_blend;
+        let lit_opacity = self.reactor_blend;
+        let (label, hint) = self.describe_state(snap);
+
+        // Ореол — assets/backgrounds/orb-glow.svg: мягкое радиальное
+        // свечение. Оно отделяет тёмный низ корпуса реактора от тёмного
+        // фона: без ореола нижняя четверть реактора «теряется» и кажется
+        // срезанной по горизонтали.
+        let orb = vector::from_disk(
+            "jarvis-orb",
+            "backgrounds/orb-glow.svg",
+            420.,
+            420.,
+            vector::Fit::Square,
+        );
+        let halo = div()
+            .absolute()
+            .left(px((reactor_size - halo_size) * 0.5))
+            .top(px((reactor_size - halo_size) * 0.5))
+            .w(px(halo_size))
+            .h(px(halo_size))
+            .opacity(halo_opacity)
+            .when_some(orb, |el, image| {
+                el.child(
+                    img(image.source())
+                        .size_full()
+                        .object_fit(ObjectFit::Fill),
+                )
+            });
+
+        // Без круглой маски и без overflow_hidden: кадр прозрачный, модель не режется.
+        let quiet = div().absolute().inset_0().opacity(quiet_opacity).child(
+            img(core3d::source(false))
+                .size_full()
+                .object_fit(ObjectFit::Contain),
+        );
+
+        let lit = div().absolute().inset_0().opacity(lit_opacity).child(
+            img(core3d::source(true))
+                .size_full()
+                .object_fit(ObjectFit::Contain),
+        );
+
+        let reactor = div()
+            .relative()
+            .w(px(reactor_size))
+            .h(px(reactor_size))
+            .child(halo)
+            .child(quiet)
+            .child(lit);
+
+        let headline = div()
+            .font_family(Tokens::SANS)
+            .text_size(px(layout.label))
+            .line_height(relative(1.05))
+            .font_weight(FontWeight::LIGHT)
+            .text_color(s.fg)
+            .text_center()
+            .child(label);
+
+        let hint_line = div()
+            .max_w(rems(30.))
+            .font_family(Tokens::MONO)
+            .text_size(px(10.))
+            .text_center()
+            .text_color(s.muted)
+            .child(hint.clone());
+
+        // В «телефонном» режиме док не нужен: внизу висит панель вкладок.
+        let dock = if layout.phone {
+            None
+        } else {
+            Some(self.render_dock(layout, snap, cx))
+        };
+
+        let mut stage = v_flex()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .items_center()
+            .justify_center()
+            .gap(rems(layout.gap))
+            .px(rems(1.5))
+            .pt(rems(layout.pad_top))
+            .pb(rems(layout.pad_bottom))
+            .child(reactor)
+            .child(headline)
+            .when(!hint.is_empty(), |this| this.child(hint_line));
+
+        if let Some(dock) = dock {
+            stage = stage.child(dock);
+        }
+
+        stage.into_any_element()
+    }
+
+    fn describe_state(&self, snap: &VoiceSnapshot) -> (String, String) {
+        if !snap.mic_granted {
+            return (
+                "Нет доступа к микрофону".into(),
+                "Откройте настройки и разрешите доступ к микрофону.".into(),
+            );
+        }
+        if let Some(err) = &snap.last_error {
+            return ("Ошибка".into(), shorten(err, 120));
+        }
+        if snap.paused {
+            return (
+                "Пауза".into(),
+                "Прослушивание остановлено. Нажмите микрофон, чтобы продолжить.".into(),
+            );
+        }
+        if !snap.streaming.is_empty() {
+            return ("Отвечаю".into(), shorten(&snap.streaming, 96));
+        }
+        if snap.speaking {
+            return ("Говорю".into(), "Ассистент озвучивает ответ.".into());
+        }
+        if snap.processing {
+            return ("Думаю".into(), "Обрабатываю запрос.".into());
+        }
+        if snap.listening {
+            return (
+                "Слушаю".into(),
+                "Скажите «эй Джарвис» или нажмите «Чат», чтобы написать.".into(),
+            );
+        }
+        if !snap.transcript.is_empty() {
+            return (shorten(&snap.transcript, 42), String::new());
+        }
+        // «Загружаю модель» показываем только при живом движке: без него
+        // (JARVIS_NO_ENGINE=1) llm_status навсегда «loading» и честнее
+        // сказать «Готов», чем вечно обещать загрузку.
+        match (snap.engine_running, snap.llm_status.as_str()) {
+            (true, "loading") => (
+                "Загружаю модель".into(),
+                "Это может занять несколько секунд.".into(),
+            ),
+            (true, "failed") => (
+                "Модель не загрузилась".into(),
+                "Откройте настройки, чтобы перезагрузить LLM.".into(),
+            ),
+            _ => ("Готов".into(), "Скажите «эй Джарвис» или откройте чат.".into()),
+        }
+    }
+
+    // ── Сцена ───────────────────────────────────────────────────────────
+
+    const DECK_ASPECT: f32 = 260. / 1600.;
+
+    fn render_scene(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.skin(cx);
+        let viewport = window.viewport_size();
+        let w = viewport.width.as_f32().max(1.);
+        let h = viewport.height.as_f32().max(1.);
+        let sky = vector::cover_center("jarvis-sky", Scene::Reactor.sky(), w, h);
+        let deck = vector::band("jarvis-deck", Scene::Reactor.deck(), w, Self::DECK_ASPECT);
+        let sheet_t = ease_out_cubic(self.sheet_t);
+        let sheet_sky = self.sheet.scene().and_then(|scene| {
+            let id = SharedString::from(format!("jarvis-sky-{}", scene_name(scene)));
+            vector::cover_center(id, scene.sky(), w, h)
+        });
+
+        let top_veil = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .h(px(180.))
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(gpui_kit::black(), 0.).opacity(0.70),
+                linear_color_stop(gpui_kit::black(), 1.).opacity(0.),
+            ));
+
+        let bottom_veil = div()
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .right_0()
+            .h(px(280.))
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(gpui_kit::black(), 0.).opacity(0.),
+                linear_color_stop(gpui_kit::black(), 1.).opacity(0.92),
+            ));
+
+        let dim = div()
+            .absolute()
+            .inset_0()
+            .bg(s.scrim)
+            .opacity(sheet_t * 0.35);
+
+        div()
+            .absolute()
+            .inset_0()
+            .overflow_hidden()
+            .when_some(sky, |el, image| {
+                el.child(
+                    img(image.source())
+                        .absolute()
+                        .inset_0()
+                        .w(px(w))
+                        .h(px(h))
+                        .object_fit(ObjectFit::Fill),
+                )
+            })
+            .when_some(sheet_sky, |el, image| {
+                el.child(
+                    img(image.source())
+                        .absolute()
+                        .inset_0()
+                        .w(px(w))
+                        .h(px(h))
+                        .object_fit(ObjectFit::Fill)
+                        .opacity(sheet_t * 0.9),
+                )
+            })
+            .when_some(deck, |el, image| {
+                el.child(
+                    img(image.source())
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .w(px(image.width()))
+                        .h(px(image.height()))
+                        .object_fit(ObjectFit::Fill),
+                )
+            })
+            .child(top_veil)
+            .child(bottom_veil)
+            .when(sheet_t > 0.001, |el| el.child(dim))
+            .into_any_element()
+    }
+
+    fn render_brand_bar(
+        &self,
+        snap: &VoiceSnapshot,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let s = self.skin(cx);
+
+        let version = div()
+            .font_family(Tokens::MONO)
+            .text_size(px(9.5))
+            .text_color(s.muted)
+            .px(px(6.))
+            .py(px(2.))
+            .rounded(px(Tokens::RADIUS_XS))
+            .bg(s.fg.opacity(0.06))
+            .border_1()
+            .border_color(s.hairline)
+            .child("v6.3.0");
+
+        let status = self.render_status_line(snap, &s, compact);
+
+        h_flex()
+            .id(SharedString::from("brand-bar"))
+            .window_control_area(WindowControlArea::Drag)
+            .w_full()
+            .items_center()
+            .gap(px(9.))
+            .pl(px(84.))
+            .pr(px(22.))
+            .py(px(13.))
+            // Широкая панель — тоже зона перетаскивания окна.
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, _| {
+                this.drag_begin(window);
+            }))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                this.drag_move(event, window, cx);
+            }))
+            .child(AppIcon::Custom("icons/reactor.svg").view(17., s.accent))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(s.accent)
+                    .child("J.A.R.V.I.S"),
+            )
+            .when(!compact, |this| this.child(version))
+            .child(div().flex_1())
+            .child(status)
+            .into_any_element()
+    }
+
+    /// Цвета индикаторов системы: движок, микрофон, голос, wake-слово.
+    fn status_colors(&self, snap: &VoiceSnapshot, s: &Skin) -> [Hsla; 4] {
+        [
+            if snap.engine_running {
+                s.success
+            } else {
+                s.danger
+            },
+            if snap.mic_granted {
+                s.secondary
+            } else {
+                s.danger
+            },
+            if snap.tts_ready {
+                s.success
+            } else {
+                s.fg.opacity(0.45)
+            },
+            if snap.listening {
+                s.secondary
+            } else {
+                s.fg.opacity(0.45)
+            },
+        ]
+    }
+
+    /// Верхняя панель «телефонного» режима: логотип, индикаторы системы и
+    /// часы. Вся панель работает зоной перетаскивания окна.
+    fn render_phone_status_bar(&self, snap: &VoiceSnapshot, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.skin(cx);
+        let colors = self.status_colors(snap, &s);
+
+        let dots = h_flex()
+            .items_center()
+            .gap(px(5.))
+            .children(colors.iter().map(|color| {
+                div()
+                    .size(px(5.))
+                    .rounded_full()
+                    .bg(*color)
+                    .shadow(Tokens::glow(*color, 0.55, 7.))
+            }));
+
+        let clock = div()
+            .font_family(Tokens::MONO)
+            .text_size(px(11.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(s.fg)
+            .child(if self.clock.is_empty() {
+                "--:--".to_string()
+            } else {
+                self.clock.clone()
+            });
+
+        h_flex()
+            .id(SharedString::from("phone-status"))
+            .window_control_area(WindowControlArea::Drag)
+            .w_full()
+            .h(px(PHONE_STATUS_H))
+            .items_center()
+            .gap(px(8.))
+            .pl(px(84.))
+            .pr(px(14.))
+            // Перетаскивание: нажатие только запоминается, окно едет на
+            // первом движении мыши — иначе обычный клик дёрнул бы окно.
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, _| {
+                this.drag_begin(window);
+            }))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                this.drag_move(event, window, cx);
+            }))
+            .child(AppIcon::Custom("icons/reactor.svg").view(15., s.accent))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(s.accent)
+                    .child("J.A.R.V.I.S"),
+            )
+            .child(div().flex_1())
+            .child(dots)
+            .child(clock)
+            .into_any_element()
+    }
+
+    fn render_status_line(&self, snap: &VoiceSnapshot, s: &Skin, compact: bool) -> AnyElement {
+        let colors = self.status_colors(snap, s);
+
+        h_flex()
+            .items_center()
+            .gap(px(if compact { 10. } else { 16. }))
+            .child(self.render_status_chip("ДВИЖОК", colors[0], compact, s))
+            .child(self.render_status_chip("МИКРОФОН", colors[1], compact, s))
+            .child(self.render_status_chip("ГОЛОС", colors[2], compact, s))
+            .child(self.render_status_chip("WAKE", colors[3], compact, s))
+            .into_any_element()
+    }
+
+    fn render_status_chip(&self, label: &str, color: Hsla, compact: bool, s: &Skin) -> AnyElement {
+        let dot = div()
+            .size(px(5.))
+            .rounded_full()
+            .bg(color)
+            .shadow(Tokens::glow(color, 0.55, 7.));
+
+        let text = div()
+            .font_family(Tokens::MONO)
+            .text_size(px(9.5))
+            .text_color(s.muted)
+            .child(label.to_string());
+
+        h_flex()
+            .items_center()
+            .gap(px(6.))
+            .child(dot)
+            .when(!compact, |this| this.child(text))
+            .into_any_element()
+    }
+
+    // ── Док ─────────────────────────────────────────────────────────────
+
+    fn render_dock(
+        &self,
+        layout: Layout,
+        snap: &VoiceSnapshot,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let s = self.skin(cx);
+        let items = [
+            (Chip::Mic, "Микрофон"),
+            (Chip::Chat, "Чат"),
+            (Chip::Tasks, "Задачи"),
+            (Chip::Models, "Модели"),
+            (Chip::Settings, "Настройки"),
+        ]
+        .map(|(chip, label)| self.render_dock_item(layout, chip, label, snap, cx));
+
+        h_flex()
+            .items_center()
+            .gap(px(2.))
+            .px(px(10.))
+            .py(px(8.))
+            .rounded(px(Tokens::RADIUS_PILL))
+            .bg(s.glass)
+            .border_1()
+            .border_color(s.hairline)
+            .shadow(Tokens::dock_shadow())
+            .children(items)
+            .into_any_element()
+    }
+
+    fn render_dock_item(
+        &self,
+        layout: Layout,
+        chip: Chip,
+        label: &'static str,
+        snap: &VoiceSnapshot,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let s = self.skin(cx);
+        let size = layout.chip * (1.0 + 0.04 * self.hover_chip);
+        let icon_size = size * 0.42;
+
+        let active = self.chip_active(chip, snap);
+        let tone = Self::chip_tone(chip, snap, active, &s);
+
+        // Как и во вкладках телефона: разрешение на микрофон — не
+        // активность, горим только когда слушаем или на паузе.
+        let engaged = match chip {
+            Chip::Mic => snap.listening || snap.paused,
+            _ => active,
+        };
+
+        let icon = AppIcon::Lucide(chip_icon(chip, snap));
+
+        let id = match chip {
+            Chip::Mic => "dock-mic",
+            Chip::Chat => "dock-chat",
+            Chip::Tasks => "dock-tasks",
+            Chip::Models => "dock-models",
+            Chip::Settings => "dock-settings",
+        };
+
+        let circle_bg = if engaged { tone.opacity(0.14) } else { s.glass };
+        let circle_border = if engaged {
+            tone.opacity(0.60)
+        } else {
+            s.hairline
+        };
+        let icon_color = if engaged { tone } else { s.fg };
+        let label_color = if engaged { tone } else { s.muted };
+        let hover_bg = s.fg.opacity(0.05);
+
+        let circle = div()
+            .w(px(size))
+            .h(px(size))
+            .rounded(px(size * 0.5))
+            .bg(circle_bg)
+            .border_1()
+            .border_color(circle_border)
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(engaged, |el| el.shadow(Tokens::glow(tone, 0.35, 18.)))
+            .child(icon.view(icon_size, icon_color));
+
+        let caption = div()
+            .font_family(Tokens::MONO)
+            .text_size(px(9.))
+            .text_color(label_color)
+            .child(label.to_string());
+
+        div()
+            .id(SharedString::from(id))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(4.))
+            .px(px(12.))
+            .py(px(6.))
+            .rounded(px(20.))
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover_bg))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.on_chip(chip, cx);
+                cx.notify();
+            }))
+            .child(circle)
+            .child(caption)
+            .into_any_element()
+    }
+
+    // ── Нижняя панель вкладок (телефонный режим) ───────────────────────
+
+    /// Нижняя панель — как в мобильном приложении: пять равных пунктов,
+    /// активный подсвечен акцентом.
+    fn render_tab_bar(&self, snap: &VoiceSnapshot, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.skin(cx);
+        let items = [
+            (Chip::Mic, "Микрофон"),
+            (Chip::Chat, "Чат"),
+            (Chip::Tasks, "Задачи"),
+            (Chip::Models, "Модели"),
+            (Chip::Settings, "Настройки"),
+        ]
+        .map(|(chip, label)| self.render_tab_item(chip, label, snap, cx));
+
+        h_flex()
+            .w_full()
+            .h(px(PHONE_TABS_H))
+            .items_center()
+            .gap(px(2.))
+            .px(px(6.))
+            .pb(px(8.))
+            .border_t_1()
+            .border_color(s.hairline)
+            .bg(s.glass)
+            .children(items)
+            .into_any_element()
+    }
+
+    /// Пункт нижней панели: иконка в «капсуле» и подпись.
+    fn render_tab_item(
+        &self,
+        chip: Chip,
+        label: &'static str,
+        snap: &VoiceSnapshot,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let s = self.skin(cx);
+        let active = self.chip_active(chip, snap);
+        let tone = Self::chip_tone(chip, snap, active, &s);
+        // Микрофон горит, только когда реально используется: слушает
+        // (циан) или стоит на паузе (янтарь). Само по себе разрешение —
+        // не активность: иначе вкладка всегда выглядит включённой кнопкой.
+        let engaged = match chip {
+            Chip::Mic => snap.listening || snap.paused,
+            _ => active,
+        };
+
+        // Цвет подсветки — тот же тон, что и у состояния: пауза янтарная,
+        // слушание циановое, остальные вкладки — фирменная магента.
+        let engaged_tone = match chip {
+            Chip::Mic => tone,
+            _ => s.accent,
+        };
+
+        let badge = div()
+            .w(px(46.))
+            .h(px(28.))
+            .rounded(px(10.))
+            .bg(if engaged {
+                engaged_tone.opacity(0.14)
+            } else {
+                s.bg.opacity(0.)
+            })
+            .border_1()
+            .border_color(if engaged {
+                engaged_tone.opacity(0.38)
+            } else {
+                s.hairline.opacity(0.)
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(AppIcon::Lucide(chip_icon(chip, snap)).view(18., if engaged {
+                engaged_tone
+            } else {
+                s.fg
+            }));
+
+        let caption = div()
+            .font_family(Tokens::MONO)
+            .text_size(px(9.))
+            .text_color(if engaged { tone } else { s.muted })
+            .child(label.to_string());
+
+        div()
+            .id(SharedString::from(chip_id(chip)))
+            .flex_1()
+            // Без display:flex items_center не работает: иконка и подпись
+            // липли к левому краю ячейки вместо центрирования.
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(3.))
+            .cursor_pointer()
+            .hover(|style| style.bg(s.fg.opacity(0.05)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.on_chip(chip, cx);
+                cx.notify();
+            }))
+            .child(badge)
+            .child(caption)
+            .into_any_element()
+    }
+
+    /// Активен ли пункт навигации.
+    fn chip_active(&self, chip: Chip, snap: &VoiceSnapshot) -> bool {
+        match chip {
+            Chip::Mic => snap.paused,
+            Chip::Chat => self.sheet == Sheet::Chat,
+            Chip::Tasks => self.sheet == Sheet::Tasks,
+            Chip::Models => self.sheet == Sheet::Models,
+            Chip::Settings => self.sheet == Sheet::Settings,
+        }
+    }
+
+    /// Цвет пункта навигации: состояние системы или акцент активного пункта.
+    fn chip_tone(chip: Chip, snap: &VoiceSnapshot, active: bool, s: &Skin) -> Hsla {
+        match chip {
+            Chip::Mic => {
+                if !snap.mic_granted {
+                    s.danger
+                } else if snap.paused {
+                    s.amber
+                } else if snap.listening {
+                    s.secondary
+                } else {
+                    s.fg
+                }
+            }
+            _ => {
+                if active {
+                    s.accent
+                } else {
+                    s.fg
+                }
+            }
+        }
+    }
+
+    /// Нажатие в зоне перетаскивания: запоминаем, что окно можно везти.
+    /// Сам переезд стартует на первом движении (см. drag_move): вызов
+    /// start_window_move прямо в mouse-down на macOS не даёт системного
+    /// драга, а зона помечена WindowControlArea::Drag — двойной клик по ней
+    /// разворачивает окно штатно.
+    fn drag_begin(&mut self, _window: &mut Window) {
+        self.drag_pending = true;
+    }
+
+    /// Движение мыши: первое же движение с зажатой кнопкой уводит окно.
+    fn drag_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.drag_pending {
+            return;
+        }
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.drag_pending = false;
+            return;
+        }
+        self.drag_pending = false;
+        // Гасим активный драг GPUI (например, выделение текста), иначе
+        // системный перенос окна не начнётся.
+        cx.stop_active_drag(window);
+        window.start_window_move();
+    }
+
+    /// Действие пункта навигации: микрофон или переключение листа.
+    fn on_chip(&mut self, chip: Chip, cx: &mut Context<Self>) {
+        match chip {
+            Chip::Mic => {
+                self.logic.update(cx, |l, _| {
+                    if !l.mic_granted {
+                        l.mic_request();
+                    } else {
+                        let p = !l.status.paused;
+                        l.status.paused = p;
+                        l.set_paused(p);
+                    }
+                });
+            }
+            Chip::Chat => self.toggle_sheet(Sheet::Chat, cx),
+            Chip::Tasks => self.toggle_sheet(Sheet::Tasks, cx),
+            Chip::Models => self.toggle_sheet(Sheet::Models, cx),
+            Chip::Settings => self.toggle_sheet(Sheet::Settings, cx),
+        }
+    }
+
+    // ── Лист ────────────────────────────────────────────────────────────
+
+    fn render_sheet(
+        &self,
+        window: &mut Window,
+        snap: &VoiceSnapshot,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.sheet == Sheet::None && self.sheet_t < 0.001 {
+            return div().into_any_element();
+        }
+
+        let s = self.skin(cx);
+        let viewport = window.viewport_size();
+        let layout = Layout::for_window(
+            viewport.width.as_f32().max(1.),
+            viewport.height.as_f32().max(1.),
+        );
+        let phone = layout.phone;
+        let pad = if phone { 16. } else { 20. };
+        let t = ease_out_cubic(self.sheet_t);
+        let offset = (1.0 - t) * 140.0;
+        // В телефонном режиме лист — полноэкранная страница: она выезжает
+        // снизу целиком, поэтому ход анимации равен высоте окна.
+        let slide = (1.0 - t) * viewport.height.as_f32();
+
+        let (n_turns, n_tasks, n_done, n_models, n_installed) = self.logic.read_with(cx, |l, _| {
+            (
+                l.turns.len(),
+                l.tasks.len(),
+                l.tasks.iter().filter(|t| t.done).count(),
+                l.models.len(),
+                l.models.iter().filter(|m| m.installed).count(),
+            )
+        });
+
+        let subtitle = match self.sheet {
+            Sheet::Chat => format!("{n_turns} сообщений"),
+            Sheet::Tasks => format!("{n_done}/{n_tasks} выполнено"),
+            Sheet::Models => format!("{n_installed}/{n_models} установлено"),
+            Sheet::Settings => "состояние систем".to_string(),
+            Sheet::None => String::new(),
+        };
+
+        let body: AnyElement = match self.sheet {
+            Sheet::Chat => self.render_chat_body(snap, cx),
+            Sheet::Tasks => self.render_tasks_body(cx),
+            Sheet::Models => self.render_models_body(window, cx),
+            Sheet::Settings => self.render_settings_body(snap, cx),
+            Sheet::None => div().into_any_element(),
+        };
+
+        let content: AnyElement = if self.sheet == Sheet::Chat {
+            let scroll = div()
+                .id("chat-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px(px(pad))
+                .py(px(12.))
+                .child(body);
+
+            let input_bar = div()
+                .px(px(pad))
+                .pt(px(8.))
+                .pb(px(14.))
+                .border_t_1()
+                .border_color(s.hairline)
+                .child(self.render_chat_input(window, cx));
+
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .child(scroll)
+                .child(input_bar)
+                .into_any_element()
+        } else {
+            div()
+                .id("sheet-body")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px(px(pad))
+                .py(px(12.))
+                .child(body)
+                .into_any_element()
+        };
+
+        let grabber = div()
+            .id("sheet-grabber")
+            .w_full()
+            .flex()
+            .justify_center()
+            .py(px(4.))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.set_sheet(Sheet::None, cx);
+            }))
+            .child(
+                div()
+                    .w(px(40.))
+                    .h(px(4.))
+                    .rounded(px(2.))
+                    .bg(s.muted.opacity(0.5)),
+            );
+
+        let titles = v_flex()
+            .gap(px(2.))
+            .child(
+                div()
+                    .font_family(Tokens::SANS)
+                    .text_size(px(15.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(s.fg)
+                    .child(self.sheet.title().to_string()),
+            )
+            .child(
+                div()
+                    .font_family(Tokens::MONO)
+                    .text_size(px(9.5))
+                    .text_color(s.muted)
+                    .child(subtitle),
+            );
+
+        let refresh = ghost_button("models-refresh", &s, cx)
+            .small()
+            .label("Обновить")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.logic.update(cx, |l, _| l.refresh_models());
+                cx.notify();
+            }));
+
+        let close = ghost_button("close-sheet", &s, cx)
+            .icon(Icon::new(IconName::Close).with_size(px(22.)))
+            .accessibility_label("Закрыть")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.set_sheet(Sheet::None, cx);
+            }));
+
+        // Кнопка «назад» — в телефонном режиме страница возвращается
+        // на домашний экран, как в мобильном приложении.
+        let back = div()
+            .id(SharedString::from("sheet-back"))
+            .size(px(30.))
+            .rounded(px(9.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|style| style.bg(s.fg.opacity(0.08)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.set_sheet(Sheet::None, cx);
+            }))
+            .child(AppIcon::CHEVRON_LEFT.view(18., s.fg));
+
+        let header = h_flex()
+            .w_full()
+            .px(px(pad))
+            .pt(px(6.))
+            .pb(px(10.))
+            .items_center()
+            .gap(px(10.))
+            .when(phone, |this| this.child(back))
+            .child(self.sheet.icon().view(18., s.accent))
+            .child(titles)
+            .child(div().flex_1())
+            .when(self.sheet == Sheet::Models, |this| this.child(refresh))
+            .child(close);
+
+        let divider = div().h(px(1.)).w_full().bg(s.hairline);
+
+        if phone {
+            // Страница выезжает снизу и останавливается над панелью вкладок:
+            // навигация остаётся на месте, как в мобильном приложении.
+            return v_flex()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(px(PHONE_STATUS_H + slide))
+                .bottom(px(PHONE_TABS_H - slide))
+                .rounded_tl(px(20.))
+                .rounded_tr(px(20.))
+                .bg(s.glass)
+                .border_t_1()
+                .border_color(s.hairline_strong)
+                .shadow(Tokens::panel_shadow())
+                .pt(px(6.))
+                .opacity(t)
+                .child(header)
+                .child(divider)
+                .child(content)
+                .into_any_element();
+        }
+
+        v_flex()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom(px(-offset))
+            .h(relative(0.68))
+            .rounded_tl(px(22.))
+            .rounded_tr(px(22.))
+            .bg(s.glass)
+            .border_t_1()
+            .border_color(s.hairline_strong)
+            .shadow(Tokens::panel_shadow())
+            .pt(px(8.))
+            .opacity(t)
+            .child(grabber)
+            .child(header)
+            .child(divider)
+            .child(content)
+            .into_any_element()
+    }
+
+    // ── Чат ─────────────────────────────────────────────────────────────
+
+    fn render_chat_body(&self, snap: &VoiceSnapshot, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.skin(cx);
+        let turns = self.logic.read_with(cx, |l, _| l.turns.clone());
+        let streaming = snap.streaming.clone();
+        let mut col = v_flex().w_full().gap(px(10.));
+
+        if turns.is_empty() && streaming.is_empty() {
+            col = col.child(empty_state(
+                AppIcon::Lucide(Lucide::MessageCircle),
+                "Пока тихо",
+                "Скажите «эй Джарвис» или напишите ниже.",
+                &s,
+            ));
+        }
+
+        for turn in &turns {
+            col = col.child(self.render_turn(turn, s));
+        }
+
+        if !streaming.is_empty() {
+            let bubble = div()
+                .max_w(relative(0.92))
+                .px(px(12.))
+                .py(px(8.))
+                .rounded(px(14.))
+                .rounded_tl(px(4.))
+                .bg(s.secondary.opacity(0.08))
+                .border_1()
+                .border_color(s.secondary.opacity(0.35))
+                .text_size(px(13.))
+                .line_height(relative(1.45))
+                .text_color(s.fg)
+                .child(format!("{streaming}▌"));
+
+            let block = v_flex()
+                .w_full()
+                .items_start()
+                .gap(px(4.))
+                .child(role_label("ДЖАРВИС", s.secondary))
+                .child(bubble);
+
+            col = col.child(block);
+        }
+
+        col.into_any_element()
+    }
+
+    fn render_turn(&self, turn: &Turn, s: Skin) -> AnyElement {
+        let (label, tone, align_end) = match turn.role {
+            TurnRole::User => ("ВЫ", s.accent, true),
+            TurnRole::Assistant => ("ДЖАРВИС", s.secondary, false),
+            TurnRole::Note => ("СИСТЕМА", s.muted, false),
+        };
+
+        let bubble = match turn.role {
+            TurnRole::User => div()
+                .bg(s.accent.opacity(0.12))
+                .border_1()
+                .border_color(s.accent.opacity(0.25))
+                .rounded(px(14.))
+                .rounded_br(px(4.))
+                .text_color(s.fg),
+            TurnRole::Assistant => div()
+                .bg(s.glass)
+                .border_1()
+                .border_color(s.hairline)
+                .rounded(px(14.))
+                .rounded_tl(px(4.))
+                .text_color(s.fg),
+            TurnRole::Note => div()
+                .bg(s.elevated)
+                .border_1()
+                .border_color(s.hairline)
+                .rounded(px(10.))
+                .text_color(s.muted),
+        };
+
+        let bubble = bubble
+            .px(px(12.))
+            .py(px(8.))
+            .text_size(px(13.))
+            .line_height(relative(1.45))
+            .child(turn.text.clone());
+
+        let block = v_flex()
+            .max_w(relative(0.92))
+            .items_start()
+            .gap(px(4.))
+            .child(role_label(label, tone))
+            .child(bubble);
+
+        if align_end {
+            h_flex()
+                .w_full()
+                .justify_end()
+                .child(block)
+                .into_any_element()
+        } else {
+            h_flex().w_full().child(block).into_any_element()
+        }
+    }
+
+    fn render_chat_input(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.skin(cx);
+        let focused = self
+            .chat_input_state
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let text = self.chat_input_state.read(cx).value().to_string();
+        let send_enabled = !text.trim().is_empty();
+
+        let border = if focused {
+            s.accent.opacity(0.65)
+        } else {
+            s.hairline
+        };
+
+        let send_button = accent_button("send-chat", &s, cx)
+            .small()
+            .rounded(px(10.))
+            .label("Отправить")
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.send_chat(window, cx);
+            }));
+
+        // Само поле — Input из кита без собственной рамки: оформление
+        // (стекло, волосяная граница, кольцо фокуса) рисует подложка.
+        let row = h_flex()
+            .gap(px(8.))
+            .items_center()
+            .child(
+                Input::new(&self.chat_input_state)
+                    .appearance(false)
+                    .bordered(false)
+                    .w_full()
+                    .aria_label("Сообщение Джарвису"),
+            )
+            .when(send_enabled, move |this| this.child(send_button));
+
+        let input = div()
+            .id("chat-input")
+            .w_full()
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(14.))
+            .bg(s.elevated)
+            .border_1()
+            .border_color(border)
+            .when(focused, |el| el.shadow(Tokens::focus_ring(s.accent)))
+            .cursor_text()
+            // Клик по подложке мимо текста тоже ставит фокус в поле.
+            .on_click(cx.listener(|this, _, window, cx| {
+                let handle = this.chat_input_state.read(cx).focus_handle(cx);
+                handle.focus(window, cx);
+            }))
+            .child(row);
+
+        let hint = div()
+            .font_family(Tokens::MONO)
+            .text_size(px(9.))
+            .text_color(s.faint)
+            .child("Enter — отправить · Esc — закрыть");
+
+        v_flex()
+            .gap(px(6.))
+            .child(input)
+            .when(focused, |this| this.child(hint))
+            .into_any_element()
+    }
+
+    /// Отправить текст из поля чата движку и очистить поле.
+    fn send_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.chat_input_state.read(cx).value().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        self.logic.update(cx, |l, _| l.send_chat(&text));
+        self.chat_input_state
+            .update(cx, |st, cx| st.replace_all("", window, cx));
+        cx.notify();
+    }
+
+    // ── Задачи ──────────────────────────────────────────────────────────
+
+    fn render_tasks_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.skin(cx);
+        let tasks: Vec<TaskRow> = self.logic.read_with(cx, |l, _| l.tasks.clone());
+        let total = tasks.len();
+        let done = tasks.iter().filter(|t| t.done).count();
+        let mut col = v_flex().w_full().gap(px(8.));
+
+        if tasks.is_empty() {
+            col = col.child(empty_state(
+                AppIcon::Lucide(Lucide::ListTodo),
+                "Задач пока нет",
+                "Список синхронизируется с tasks.md.",
+                &s,
+            ));
+        } else {
+            let progress = done as f32 / total as f32;
+
+            let summary_head = h_flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .font_family(Tokens::MONO)
+                        .text_size(px(10.))
+                        .text_color(s.muted)
+                        .child("ПРОГРЕСС"),
+                )
+                .child(
+                    div()
+                        .font_family(Tokens::MONO)
+                        .text_size(px(10.))
+                        .text_color(s.accent)
+                        .child(format!("{done}/{total}")),
+                );
+
+            let bar_fill = div()
+                .h_full()
+                .w(relative(progress.max(0.004)))
+                .rounded_full()
+                .bg(s.accent)
+                .shadow(Tokens::glow(s.accent, 0.45, 10.));
+
+            let bar = div()
+                .h(px(4.))
+                .w_full()
+                .rounded_full()
+                .bg(s.fg.opacity(0.07))
+                .child(bar_fill);
+
+            let summary = v_flex()
+                .w_full()
+                .gap(px(8.))
+                .px(px(12.))
+                .py(px(10.))
+                .rounded(px(Tokens::RADIUS_MD))
+                .bg(s.glass)
+                .border_1()
+                .border_color(s.hairline)
+                .child(summary_head)
+                .child(bar);
+
+            col = col.child(summary);
+
+            let mut ordered: Vec<&TaskRow> = tasks.iter().filter(|t| !t.done).collect();
+            ordered.extend(tasks.iter().filter(|t| t.done));
+
+            for task in ordered {
+                let id = task.id;
+                let is_done = task.done;
+                let label = task.text.clone();
+
+                let check_border = if is_done {
+                    s.accent.opacity(0.65)
+                } else {
+                    s.hairline_strong
+                };
+                let check_bg = if is_done {
+                    s.accent.opacity(0.30)
+                } else {
+                    s.elevated
+                };
+
+                let checkbox = div()
+                    .id(SharedString::from(format!("task-{id}")))
+                    .w(px(20.))
+                    .h(px(20.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(check_border)
+                    .bg(check_bg)
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(|style| style.border_color(s.accent))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.logic.update(cx, |l, cx_l| {
+                            l.tasks_set_done(id, !is_done, cx_l);
+                        });
+                        cx.notify();
+                    }))
+                    .when(is_done, |this| this.child(AppIcon::CHECK.view(12., s.fg)));
+
+                let text_color = if is_done { s.muted } else { s.fg };
+                let label_el = div()
+                    .flex_1()
+                    .text_size(px(13.))
+                    .line_height(relative(1.4))
+                    .text_color(text_color)
+                    .child(label);
+
+                let remove = danger_button(SharedString::from(format!("del-task-{id}")), &s, cx)
+                    .icon(Icon::new(IconName::Close).with_size(px(16.)))
+                    .accessibility_label("Удалить задачу")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.logic.update(cx, |l, cx_l| {
+                            l.tasks_remove(id, cx_l);
+                        });
+                        cx.notify();
+                    }));
+
+                let card = h_flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(Tokens::RADIUS_MD))
+                    .bg(s.glass)
+                    .border_1()
+                    .border_color(s.hairline)
+                    .opacity(if is_done { 0.7 } else { 1.0 })
+                    .child(checkbox)
+                    .child(label_el)
+                    .child(remove);
+
+                col = col.child(card);
+            }
+        }
+
+        let open_file = ghost_button("open-tasks-file", &s, cx)
+            .small()
+            .label("Открыть tasks.md")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.logic.update(cx, |l, _| l.tasks_open());
+            }));
+
+        let footer = h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .pt(px(8.))
+            .child(
+                div()
+                    .font_family(Tokens::MONO)
+                    .text_size(px(9.))
+                    .text_color(s.faint)
+                    .child("Файл: tasks.md"),
+            )
+            .child(open_file);
+
+        col.child(footer).into_any_element()
+    }
+
+    // ── Модели ──────────────────────────────────────────────────────────
+
+    fn render_models_body(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.skin(cx);
+        let models = self.logic.read_with(cx, |l, _| l.models.clone());
+        let download = self.logic.read_with(cx, |l, _| l.download.clone());
+
+        let mut col = v_flex().w_full().gap(px(10.));
+
+        col = col.child(self.render_llm_source(cx));
+        col = col.child(self.render_models_actions(cx));
+
+        if models.is_empty() {
+            col = col.child(empty_state(
+                AppIcon::Lucide(Lucide::Brain),
+                "Каталог пуст",
+                "Нажмите «Обновить», чтобы загрузить список моделей.",
+                &s,
+            ));
+        }
+
+        // Локальные модели мозга из семейства Qwen3.5 — их десяток, и по
+        // одной карточке на каждую список превращается в шум. Поэтому они
+        // лежат в свёрнутой группе и раскрываются по клику.
+        let qwen: Vec<&ModelCard> = models
+            .iter()
+            .filter(|m| m.kind == "llm" && is_qwen_family(&m.name))
+            .collect();
+        let extra: Vec<&ModelCard> = models
+            .iter()
+            .filter(|m| m.kind == "llm" && !is_qwen_family(&m.name))
+            .collect();
+        let speech: Vec<&ModelCard> = models.iter().filter(|m| m.kind == "asr").collect();
+        let voice: Vec<&ModelCard> = models.iter().filter(|m| m.kind == "tts").collect();
+
+        if !qwen.is_empty() {
+            col = col.child(self.render_model_group(
+                ModelGroup::Qwen,
+                "Qwen3.5",
+                &format!("{} · локальные веса", kind_label("llm")),
+                qwen.len(),
+                &qwen,
+                cx,
+            ));
+        }
+        if !extra.is_empty() {
+            col = col.child(self.render_model_group(
+                ModelGroup::Extra,
+                "Другие модели",
+                &format!("{} · прочие веса", kind_label("llm")),
+                extra.len(),
+                &extra,
+                cx,
+            ));
+        }
+        if !speech.is_empty() {
+            col = col.child(self.render_section_head("asr", "Распознавание речи", speech.len(), cx));
+            let mut group = v_flex().w_full().gap(px(6.));
+            for m in &speech {
+                group = group.child(self.render_model_card(m, cx));
+            }
+            col = col.child(group);
+        }
+        if !voice.is_empty() {
+            col = col.child(self.render_section_head("tts", "Озвучка", voice.len(), cx));
+            let mut group = v_flex().w_full().gap(px(6.));
+            for m in &voice {
+                group = group.child(self.render_model_card(m, cx));
+            }
+            col = col.child(group);
+        }
+
+        col = col.child(self.render_api_section(cx));
+        col = col.child(self.render_models_footer(download.as_ref(), cx));
+
+        col.into_any_element()
+    }
+
+    /// Источник модели: локальные веса или облако.
+    ///
+    /// Раньше облачные параметры менялись, а бэкенд оставался прежним —
+    /// и выбранный GigaChat молча уступал локальной модели. Теперь выбор
+    /// источника здесь же, и видно, кто отвечает прямо сейчас.
+    fn render_llm_source(&self, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.skin(cx);
+        let (backend, model) = self.logic.read_with(cx, |l, _| l.llm_source());
+        let cloud = backend == "api";
+        let local = ghost_button("src-local", &s, cx)
+            .small()
+            .label("Локальные веса")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.logic.update(cx, |l, _| l.set_llm_source("local"));
+                cx.notify();
+            }));
+        let cloud_button = if cloud {
+            accent_button("src-cloud", &s, cx).small().label("Облако")
+        } else {
+            ghost_button("src-cloud", &s, cx).small().label("Облако")
+        }
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.logic.update(cx, |l, _| l.set_llm_source("api"));
+            cx.notify();
+        }));
+        let (source, name) = if cloud {
+            let (preset, _, _, api_model) = self.logic.read_with(cx, |l, _| l.api_config());
+            let name = if api_model.trim().is_empty() {
+                "модель не выбрана".to_string()
+            } else {
+                api_model
+            };
+            (format!("облако {preset}"), name)
+        } else {
+            (
+                format!("локально · {backend}"),
+                if model.trim().is_empty() {
+                    "модель не выбрана".to_string()
+                } else {
+                    model
+                },
+            )
+        };
+        v_flex()
+            .w_full()
+            .gap(px(6.))
+            .child(
+                div()
+                    .font_family(Tokens::MONO)
+                    .text_size(px(9.))
+                    .text_color(s.muted)
+                    .child("Источник модели"),
+            )
+            .child(h_flex().gap(px(6.)).child(local).child(cloud_button))
+            .child(
+                div()
+                    .font_family(Tokens::MONO)
+                    .text_size(px(9.))
+                    .text_color(s.faint)
+                    .child(format!("Сейчас отвечает: {source} · {name}")),
+            )
+            .into_any_element()
+    }
+
+    /// Пресеты облачного провайдера: (идентификатор, подпись, адрес).
+    const API_PRESETS: [(&'static str, &'static str, &'static str); 3] = [
+        ("yandex", "Yandex", "https://llm.api.cloud.yandex.net/v1"),
+        ("gigachat", "GigaChat", "https://api.giga.chat/v1"),
+        ("openai", "OpenAI", "https://api.openai.com/v1"),
+    ];
+
+    /// Точка входа: главное действие (загрузка) и настройка облака.
+    fn render_models_actions(&self, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.skin(cx);
+        let download = accent_button("models-download", &s, cx)
+            .small()
+            .label("Загрузить модель…")
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_download_dialog(window, cx);
+            }));
+        let api = ghost_button("models-api", &s, cx)
+            .small()
+            .label("Настроить API")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.api_open = !this.api_open;
+                cx.notify();
+            }));
+        h_flex()
+            .w_full()
+            .gap(px(8.))
+            .child(download)
+            .child(api)
+            .into_any_element()
+    }
+
+    /// Свёрнутая группа моделей с пружинным раскрытием.
+    fn render_model_group(
+        &self,
+        group: ModelGroup,
+        title: &'static str,
+        hint: &str,
+        count: usize,
+        cards: &[&ModelCard],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let s = self.skin(cx);
+        let open = group.is_open(self);
+        let chevron = if open {
+            Lucide::ChevronDown
+        } else {
+            Lucide::ChevronRight
+        };
+
+        let header = h_flex()
+            .id(SharedString::from(group.motion_id()))
+            .w_full()
+            .items_center()
+            .gap(px(8.))
+            .px(px(10.))
+            .py(px(9.))
+            .rounded(px(Tokens::RADIUS_MD))
+            .bg(s.glass)
+            .border_1()
+            .border_color(s.hairline)
+            .cursor_pointer()
+            .hover(|style| style.bg(s.elevated))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                group.toggle(this);
+                cx.notify();
+            }))
+            .child(AppIcon::Lucide(chevron).view(14., s.accent))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(s.fg)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .font_family(Tokens::MONO)
+                    .text_size(px(9.))
+                    .text_color(s.faint)
+                    .child(hint.to_string()),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .font_family(Tokens::MONO)
+                    .text_size(px(9.))
+                    .text_color(s.muted)
+                    .child(format!("{count}")),
+            );
+
+        let mut body = v_flex().w_full().gap(px(6.));
+        for m in cards {
+            body = body.child(self.render_model_card(m, cx));
+        }
+
+        Collapsible::new()
+            .motion_id(group.motion_id())
+            .open(open)
+            .child(header)
+            .content(body)
+            .into_any_element()
+    }
+
+    /// Заголовок раздела списка: иконка, название и количество.
+    fn render_section_head(
+        &self,
+        kind: &str,
+        title: &str,
+        count: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let s = self.skin(cx);
+        h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(8.))
+            .pt(px(4.))
+            .pb(px(2.))
+            .child(kind_icon(kind).view(14., s.muted))
+            .child(
+                div()
+                    .font_family(Tokens::MONO)
+                    .text_size(px(10.))
+                    .text_color(s.muted)
+                    .child(title.to_uppercase()),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .font_family(Tokens::MONO)
+                    .text_size(px(9.))
+                    .text_color(s.faint)
+                    .child(format!("{count}")),
+            )
+            .into_any_element()
+    }
+
+    /// Карточка модели: имя, состояние, размер и действия.
+    fn render_model_card(&self, m: &ModelCard, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.skin(cx);
+        let installed = m.installed;
+        let downloadable = m.downloadable;
+        let removable = m.removable;
+
+        let size_label = m
+            .size_mb
+            .map(|sz| format!("{sz} МБ"))
+            .unwrap_or_else(|| "размер неизвестен".into());
+
+        let (pill_text, pill_color) = if installed {
+            ("готова", s.success)
+        } else {
+            ("не установлена", s.muted)
+        };
+
+        let pill = div()
+            .font_family(Tokens::MONO)
+            .text_size(px(9.))
+            .text_color(pill_color)
+            .px(px(8.))
+            .py(px(3.))
+            .rounded(px(Tokens::RADIUS_PILL))
+            .bg(pill_color.opacity(0.12))
+            .border_1()
+            .border_color(pill_color.opacity(0.40))
+            .child(pill_text.to_string());
+
+        let title_row = h_flex()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(s.fg)
+                    .child(m.title.clone()),
+            )
+            .child(pill);
+
+        let mut actions = h_flex().items_center().gap(px(8.)).child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .font_family(Tokens::MONO)
+                .text_size(px(10.))
+                .text_color(s.muted)
+                .child(size_label),
+        );
+
+        if downloadable && !installed {
+            let nm = m.name.clone();
+            let kd = m.kind.clone();
+            let download = accent_button(SharedString::from(format!("dl-{}", m.name)), &s, cx)
+                .small()
+                .label("Скачать")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.logic.update(cx, |l, _| {
+                        if kd == "llm" {
+                            l.download_llm_model(&nm);
+                        } else {
+                            l.download_speech_model(&nm);
+                        }
+                    });
+                    cx.notify();
+                }));
+            actions = actions.child(download);
+        }
+
+        // Локальные веса мозга: кнопка «Включить» — переключает ассистента
+        // на эту модель (и уводит с облака, если оно отвечало).
+        if m.kind == "llm" && installed {
+            let nm = m.name.clone();
+            let use_button = accent_button(SharedString::from(format!("use-{}", m.name)), &s, cx)
+                .small()
+                .label("Включить")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.logic.update(cx, |l, _| l.set_local_model(&nm));
+                    cx.notify();
+                }));
+            actions = actions.child(use_button);
+        }
+
+        if removable && installed {
+            let nm = m.name.clone();
+            let remove = danger_button(SharedString::from(format!("rm-{}", m.name)), &s, cx)
+                .small()
+                .label("Удалить")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.logic.update(cx, |l, _| l.model_remove(&nm));
+                    cx.notify();
+                }));
+            actions = actions.child(remove);
+        }
+
+        v_flex()
+            .w_full()
+            .gap(px(8.))
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(Tokens::RADIUS_MD))
+            .bg(s.glass)
+            .border_1()
+            .border_color(s.hairline)
+            .hover(|style| style.bg(s.elevated).border_color(s.hairline_strong))
+            .child(title_row)
+            .child(actions)
+            .into_any_element()
+    }
+
+    /// Блок настройки облачного провайдера: пресет, адрес, ключ, модель.
+    fn render_api_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.skin(cx);
+        let open = self.api_open;
+        let chevron = if open {
+            Lucide::ChevronDown
+        } else {
+            Lucide::ChevronRight
+        };
+
+        let header = h_flex()
+            .id(SharedString::from("jarvis-api-group"))
+            .w_full()
+            .items_center()
+            .gap(px(8.))
+            .px(px(10.))
+            .py(px(9.))
+            .rounded(px(Tokens::RADIUS_MD))
+            .bg(s.glass)
+            .border_1()
+            .border_color(s.hairline)
+            .cursor_pointer()
+            .hover(|style| style.bg(s.elevated))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.api_open = !this.api_open;
+                cx.notify();
+            }))
+            .child(AppIcon::Lucide(chevron).view(14., s.accent))
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(s.fg)
+                    .child("Облачный провайдер"),
+            )
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .font_family(Tokens::MONO)
+                    .text_size(px(9.))
+                    .text_color(s.faint)
+                    .child("Облако вместо локальных весов"),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .font_family(Tokens::MONO)
+                    .text_size(px(9.))
+                    .text_color(s.muted)
+                    .child(self.api_preset.clone()),
+            );
+
+        let mut presets = h_flex().gap(px(6.));
+        for (id, label, base) in Self::API_PRESETS {
+            let selected = self.api_preset == id;
+            let button = if selected {
+                accent_button(id, &s, cx).small().label(label)
+            } else {
+                ghost_button(id, &s, cx).small().label(label)
+            }
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.api_preset = id.to_string();
+                let addr = base.to_string();
+                this.api_base_state.update(cx, |st, cx| {
+                    st.replace_all(addr, &mut *window, cx)
+                });
+                // Модель прежнего облака в новом списке быть не может:
+                // список очищаем, выбор сбрасываем.
+                this.api_model.clear();
+                this.api_models.clear();
+                this.api_models_open = false;
+                // Список моделей нового провайдера запрашиваем сразу —
+                // но только если ключ уже введён.
+                let key = this.api_key_state.read(cx).value().to_string();
+                if !key.trim().is_empty() {
+                    let preset = this.api_preset.clone();
+                    let base = this.api_base_state.read(cx).value().to_string();
+                    this.api_models_key = key.trim().to_string();
+                    this.api_models_pending = true;
+                    this.logic
+                        .update(cx, |l, _| l.refresh_api_models(preset, base, key));
+                }
+                cx.notify();
+            }));
+            presets = presets.child(button);
+        }
+
+        let save = accent_button("api-save", &s, cx)
+            .small()
+            .label("Сохранить")
+            .on_click(cx.listener(|this, _, _, cx| {
+                let base = this.api_base_state.read(cx).value().to_string();
+                let key = this.api_key_state.read(cx).value().to_string();
+                let preset = this.api_preset.clone();
+                // Модель — из списка провайдера: сохранённую оставляем, если
+                // она у него есть, иначе берём лучшую из того, что он
+                // отдал по введённому ключу.
+                let model = {
+                    let picked = jarvis_core::llm::api_models::resolve_model_name(
+                        &preset,
+                        &this.api_model,
+                        &this.api_models,
+                    );
+                    if picked.trim().is_empty() {
+                        default_api_model(&preset).to_string()
+                    } else {
+                        picked
+                    }
+                };
+                this.logic
+                    .update(cx, |l, _| l.save_api_config(preset, base, key, model));
+                cx.notify();
+            }));
+
+        let check = ghost_button("api-check", &s, cx)
+            .small()
+            .label("Проверить API")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.logic.update(cx, |l, _| l.llm_api_test());
+                cx.notify();
+            }));
+
+        let refresh = ghost_button("api-models-refresh", &s, cx)
+            .small()
+            .label("Обновить список")
+            .on_click(cx.listener(|this, _, _, cx| {
+                let base = this.api_base_state.read(cx).value().to_string();
+                let key = this.api_key_state.read(cx).value().to_string();
+                let preset = this.api_preset.clone();
+                this.api_models_key = key.trim().to_string();
+                this.api_models_pending = true;
+                this.logic
+                    .update(cx, |l, _| l.refresh_api_models(preset, base, key));
+                cx.notify();
+            }));
+
+        let form = v_flex()
+            .w_full()
+            .gap(px(10.))
+            .px(px(10.))
+            .pb(px(12.))
+            .child(presets)
+            .child(self.render_api_field("Адрес API", &self.api_base_state, cx))
+            .child(self.render_api_field("Ключ", &self.api_key_state, cx))
+            .child(self.render_api_models(cx))
+            .child(h_flex().gap(px(8.)).child(save).child(check).child(refresh));
+
+        Collapsible::new()
+            .motion_id("jarvis-api-group")
+            .open(open)
+            .child(header)
+            .content(form)
+            .into_any_element()
+    }
+
+    /// Поле формы: подпись сверху, ввод снизу.
+    fn render_api_field(
+        &self,
+        label: &'static str,
+        state: &Entity<InputState>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let s = self.skin(cx);
+        v_flex()
+            .w_full()
+            .gap(px(4.))
+            .child(
+                div()
+                    .font_family(Tokens::MONO)
+                    .text_size(px(9.))
+                    .text_color(s.muted)
+                    .child(label),
+            )
+            .child(Input::new(state).w_full().small().aria_label(label))
+            .into_any_element()
+    }
+
+    /// Поле «Модель»: кнопка выбора и раскрывающийся список моделей,
+    /// которые отдал API.
+    ///
+    /// Список приходит от провайдера (`/models`), поэтому модель руками не
+    /// вводят: у Яндекса и GigaChat разные имена, и модель чужого облака
+    /// в запросе даёт 404.
+    fn render_api_models(&self, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.skin(cx);
+        let error = self.logic.read_with(cx, |l, _| l.api_models_error.clone());
+        let current = if self.api_model.is_empty() {
+            "не выбрана".to_string()
+        } else {
+            self.api_model.clone()
+        };
+        let toggle = ghost_button("api-models-toggle", &s, cx)
+            .small()
+            .label(format!("Выбрать модель: {current}"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.api_models_open = !this.api_models_open;
+                cx.notify();
+            }));
+        let mut col = v_flex()
+            .w_full()
+            .gap(px(4.))
+            .child(
+                div()
+                    .font_family(Tokens::MONO)
+                    .text_size(px(9.))
+                    .text_color(s.muted)
+                    .child("Модель"),
+            )
+            .child(toggle);
+        if self.api_models_open {
+            col = col.child(self.render_api_model_list(cx));
+        }
+        // Ошибку показываем текстом: чаще всего она означает неверный ключ.
+        if let Some(err) = error {
+            col = col.child(
+                div()
+                    .font_family(Tokens::MONO)
+                    .text_size(px(9.))
+                    .text_color(s.danger)
+                    .child(err),
+            );
+        }
+        col.into_any_element()
+    }
+
+    /// Раскрытый список моделей провайдера: выбор из того, что он отдал.
+    fn render_api_model_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.skin(cx);
+        let mut list = v_flex()
+            .w_full()
+            .gap(px(2.))
+            .max_h(px(180.))
+            .overflow_y_scrollbar()
+            .px(px(4.))
+            .py(px(4.))
+            .rounded(px(Tokens::RADIUS_MD))
+            .border_1()
+            .border_color(s.hairline)
+            .bg(s.glass);
+        if self.api_models.is_empty() {
+            list = list.child(
+                div()
+                    .font_family(Tokens::MONO)
+                    .text_size(px(9.))
+                    .text_color(s.faint)
+                    .child("Список пуст — нажмите «Обновить список»"),
+            );
+        }
+        for model in &self.api_models {
+            let selected = *model == self.api_model;
+            let name = model.clone();
+            let id = format!("api-model-{model}");
+            let button = if selected {
+                accent_button(id, &s, cx).small().label(name.clone())
+            } else {
+                ghost_button(id, &s, cx).small().label(name.clone())
+            };
+            list = list.child(button.on_click(cx.listener(move |this, _, _, cx| {
+                this.api_model = name.clone();
+                this.api_models_open = false;
+                cx.notify();
+            })));
+        }
+        list.into_any_element()
+    }
+
+    /// Ключ в поле изменился — обновляем список моделей у провайдера.
+    ///
+    /// Так пользователь вставляет свой ключ и сразу получает перечень
+    /// моделей, которые у него доступны: выбрать можно из списка, а не
+    /// знать имя заранее.
+    fn sync_api_key_models(&mut self, cx: &mut Context<Self>) {
+        let key = self.api_key_state.read(cx).value().to_string();
+        let trimmed = key.trim().to_string();
+        if trimmed.is_empty() {
+            // Ключ снесли — список прежнего облака больше не в счёт.
+            if !self.api_models_key.is_empty() {
+                self.api_models_key.clear();
+                self.api_models.clear();
+                self.api_models_open = false;
+                cx.notify();
+            }
+            return;
+        }
+        if trimmed == self.api_models_key || self.api_models_pending {
+            return;
+        }
+        self.api_models_key = trimmed;
+        self.api_models_pending = true;
+        let preset = self.api_preset.clone();
+        let base = self.api_base_state.read(cx).value().to_string();
+        self.logic
+            .update(cx, |l, _| l.refresh_api_models(preset, base, key));
+        cx.notify();
+    }
+
+    /// Список моделей от провайдера: ответ пришёл в логику — переносим его
+    /// в список выбора.
+    fn sync_api_models(&mut self, cx: &mut Context<Self>) {
+        let (models, preset) = self
+            .logic
+            .read_with(cx, |l, _| (l.api_models.clone(), l.api_models_preset.clone()));
+        // Ответ запоздал и относится к прежнему пресету — игнорируем.
+        if preset != self.api_preset {
+            self.api_models.clear();
+            return;
+        }
+        // Ответ пришёл: запрос больше не в полёте.
+        self.api_models_pending = false;
+        if models == self.api_models {
+            return;
+        }
+        // Сохранённой модели у нового провайдера может не быть (имя из другого
+        // облака) — тогда выбираем первую из его списка.
+        if let Some(pick) = pick_api_model(&self.api_model, &models) {
+            self.api_model = pick;
+        }
+        self.api_models = models;
+    }
+
+    /// Подвал: прогресс загрузки и отмена.
+    fn render_models_footer(
+        &self,
+        download: Option<&(String, u8)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let s = self.skin(cx);
+        let cancel = ghost_button("cancel-download", &s, cx)
+            .small()
+            .label("Отменить загрузку")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.logic.update(cx, |l, _| l.download_cancel());
+                cx.notify();
+            }));
+
+        let mut row = h_flex().w_full().items_center().justify_between();
+        if let Some((what, percent)) = download {
+            row = row.child(
+                v_flex()
+                    .flex_1()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .font_family(Tokens::MONO)
+                            .text_size(px(9.))
+                            .text_color(s.muted)
+                            .child(format!("{what} · {percent}%")),
+                    )
+                    .child(
+                        Progress::new("model-download-progress")
+                            .value(*percent as f32 / 100.)
+                            .color(s.accent)
+                            .w_full(),
+                    ),
+            );
+        } else {
+            row = row.child(
+                div()
+                    .font_family(Tokens::MONO)
+                    .text_size(px(9.))
+                    .text_color(s.faint)
+                    .child("Модели хранятся локально"),
+            );
+        }
+        row = row.child(cancel);
+        row.into_any_element()
+    }
+
+    /// Диалог загрузки: что приложение умеет качать сам и куда положить своё.
+    fn open_download_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let logic = self.logic.clone();
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            dialog
+                .title("Загрузить модель")
+                .w(px(460.))
+                .content({
+                    let logic = logic.clone();
+                    move |content, _window, cx| {
+                    let s = skin(cx.theme());
+                    let mut list = v_flex().w_full().gap(px(8.));
+                    list = list.child(download_row(
+                        "Qwen3.5 0.8B",
+                        "Мозг (LLM) · ~1,1 ГБ",
+                        "qwen3.5-0.8b",
+                        "llm",
+                        &logic,
+                        &s,
+                        cx,
+                    ));
+                    list = list.child(download_row(
+                        "GigaAM-v4 RNN-T",
+                        "Распознавание речи · ~490 МБ",
+                        "gigaam",
+                        "speech",
+                        &logic,
+                        &s,
+                        cx,
+                    ));
+                    list = list.child(download_row(
+                        "OmniVoice 0.6B Q8",
+                        "Озвучка · ~1,3 ГБ",
+                        "omnivoice",
+                        "speech",
+                        &logic,
+                        &s,
+                        cx,
+                    ));
+                    list = list.child(
+                        div()
+                            .font_family(Tokens::MONO)
+                            .text_size(px(9.))
+                            .text_color(s.faint)
+                            .child("Свою модель положите в каталог models/ — она появится в списке сама."),
+                    );
+                    content.gap(px(8.)).child(list)
+                    }
+                })
+                .footer(
+                    DialogFooter::new().child(DialogClose::new().trigger(|button| {
+                        button.small().label("Закрыть")
+                    })),
+                )
+        });
+    }
+    // ── Настройки ───────────────────────────────────────────────────────
+
+    fn render_settings_body(&self, snap: &VoiceSnapshot, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.skin(cx);
+        let status: Status = self.logic.read_with(cx, |l, _| l.status.clone());
+        let (llm_label, llm_color) = llm_pill(&status.llm_status, &s);
+
+        let engine_value = if status.engine_running {
+            "запущен"
+        } else {
+            "остановлен"
+        };
+        let engine_color = if status.engine_running {
+            s.success
+        } else {
+            s.danger
+        };
+        let listen_value = if snap.paused {
+            "пауза"
+        } else {
+            "активно"
+        };
+        let listen_color = if snap.paused { s.amber } else { s.secondary };
+        let tts_value = if status.tts_ready {
+            "готов"
+        } else {
+            "нет"
+        };
+        let tts_color = if status.tts_ready { s.success } else { s.muted };
+        let mic_value = if snap.mic_granted {
+            "разрешён"
+        } else {
+            "нет доступа"
+        };
+        let mic_color = if snap.mic_granted {
+            s.success
+        } else {
+            s.danger
+        };
+
+        let cwd = if status.cwd.is_empty() {
+            "—".to_string()
+        } else {
+            status.cwd.clone()
+        };
+
+        let open_dir = ghost_button("open-models-dir", &s, cx)
+            .small()
+            .label("Открыть каталог моделей")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.logic.update(cx, |l, _| l.open_models_dir());
+            }));
+
+        let catalog = v_flex()
+            .w_full()
+            .gap(px(8.))
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(Tokens::RADIUS_MD))
+            .bg(s.glass)
+            .border_1()
+            .border_color(s.hairline)
+            .child(
+                div()
+                    .font_family(Tokens::MONO)
+                    .text_size(px(10.))
+                    .text_color(s.muted)
+                    .child(cwd),
+            )
+            .child(h_flex().w_full().justify_end().child(open_dir));
+
+        let mic_request = accent_button("mic-request", &s, cx)
+            .small()
+            .label("Запросить микрофон")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.logic.update(cx, |l, _| l.mic_request());
+                cx.notify();
+            }));
+
+        let llm_reload = ghost_button("llm-reload", &s, cx)
+            .small()
+            .label("Перезагрузить LLM")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.logic.update(cx, |l, _| l.llm_reload());
+                cx.notify();
+            }));
+
+        let api_test = ghost_button("api-test", &s, cx)
+            .small()
+            .label("Проверить API")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.logic.update(cx, |l, _| l.llm_api_test());
+                cx.notify();
+            }));
+
+        let stop_speech = ghost_button("stop-speech", &s, cx)
+            .small()
+            .label("Остановить речь")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.logic.update(cx, |l, _| l.stop_speech());
+                cx.notify();
+            }));
+
+        let actions = h_flex()
+            .w_full()
+            .flex_wrap()
+            .gap(px(8.))
+            .child(mic_request)
+            .child(llm_reload)
+            .child(api_test)
+            .when(snap.speaking, |this| this.child(stop_speech));
+
+        // Фраза-активация: пресеты из ядра, активный подсвечен. Выбор
+        // сохраняется сразу и пересобирает детектор на ходу — перезапуск
+        // приложения не нужен.
+        let mut wake_row = h_flex().w_full().flex_wrap().gap(px(8.));
+        for (idx, (label, value)) in jarvis_core::settings::WAKE_PHRASES.iter().enumerate() {
+            let id = SharedString::from(format!("wake-phrase-{}", idx));
+            let selected = jarvis_core::settings::same_wake_phrase(&status.wake_word, value);
+            let button = if selected {
+                accent_button(id, &s, cx).small().label(*label)
+            } else {
+                ghost_button(id, &s, cx).small().label(*label)
+            };
+            let phrase = value.to_string();
+            wake_row = wake_row.child(button.on_click(cx.listener(move |this, _, _, cx| {
+                this.logic.update(cx, |l, _| l.set_wake_phrase(&phrase));
+                cx.notify();
+            })));
+        }
+        let wake_hint = div()
+            .font_family(Tokens::MONO)
+            .text_size(px(9.))
+            .text_color(s.muted)
+            .child("Фраза, на которую откликается Джарвис. Смена пересобирает детектор сразу.");
+
+        v_flex()
+            .w_full()
+            .gap(px(8.))
+            .child(section_title("СОСТОЯНИЕ", &s))
+            .child(status_row("Движок", engine_value, engine_color, &s))
+            .child(status_row("Прослушивание", listen_value, listen_color, &s))
+            .child(status_row("LLM", &llm_label, llm_color, &s))
+            .child(status_row("TTS", tts_value, tts_color, &s))
+            .child(status_row("Микрофон", mic_value, mic_color, &s))
+            .child(section_title("ФРАЗА АКТИВАЦИИ", &s))
+            .child(wake_row)
+            .child(wake_hint)
+            .child(section_title("КАТАЛОГ", &s))
+            .child(catalog)
+            .child(section_title("ДЕЙСТВИЯ", &s))
+            .child(actions)
+            .into_any_element()
+    }
+
+    // ── Первый запуск ───────────────────────────────────────────────────
+
+    /// Приветственное меню первого запуска: что скачать и как начать.
+    /// Показывается поверх всего, пока не записан маркер первого запуска.
+    fn render_first_run(&self, snap: &VoiceSnapshot, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.skin(cx);
+
+        let headline = div()
+            .font_family(Tokens::SANS)
+            .text_size(px(26.))
+            .line_height(relative(1.1))
+            .font_weight(FontWeight::LIGHT)
+            .text_color(s.fg)
+            .text_center()
+            .child("Добро пожаловать");
+
+        let subtitle = div()
+            .font_family(Tokens::MONO)
+            .text_size(px(11.))
+            .line_height(relative(1.5))
+            .text_center()
+            .text_color(s.muted)
+            .max_w(px(340.))
+            .child(
+                "Я — Джарвис. Голос и распознавание речи работают на локальных                  моделях: скачай их сейчас или позже в разделе «Модели».",
+            );
+
+        let download = |id: &'static str, label: &'static str| -> Button {
+            accent_button(id, &s, cx).small().label(label)
+        };
+
+        let tts_btn = download("fr-download-tts", "Озвучка · 1,3 ГБ")
+            .icon(Icon::new(Lucide::Volume2).with_size(px(14.)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.logic.update(cx, |l, _| l.download_speech_model("omnivoice"));
+                cx.notify();
+            }));
+
+        let asr_btn = download("fr-download-asr", "Распознавание · 490 МБ")
+            .icon(Icon::new(Lucide::AudioLines).with_size(px(14.)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.logic.update(cx, |l, _| l.download_speech_model("gigaam"));
+                cx.notify();
+            }));
+
+        let (progress_row, downloads_running) = match &snap.download {
+            Some((what, pct)) => {
+                let row = v_flex()
+                    .w_full()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .font_family(Tokens::MONO)
+                            .text_size(px(10.))
+                            .text_color(s.accent)
+                            .child(format!("{what} · {pct}%")),
+                    )
+                    .child(
+                        Progress::new("first-run-progress")
+                            .value(*pct as f32 / 100.)
+                            .color(s.accent)
+                            .w_full(),
+                    );
+                (Some(row), true)
+            }
+            None => (None, false),
+        };
+
+        // «Начать» активна всегда: модели можно докачать и позже.
+        let start = accent_button("fr-start", &s, cx)
+            .label(if downloads_running {
+                "Продолжить в фоне"
+            } else {
+                "Начать"
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.logic.update(cx, |l, _| l.complete_first_run());
+                this.first_run = false;
+                cx.notify();
+            }));
+
+        let hint = div()
+            .font_family(Tokens::MONO)
+            .text_size(px(9.))
+            .text_color(s.faint)
+            .text_center()
+            .child("Голос: OmniVoice 0.6B через audio.cpp · Речь: GigaAM-v4 RNN-T");
+
+        v_flex()
+            .absolute()
+            .inset_0()
+            .bg(s.bg.opacity(0.94))
+            .items_center()
+            .justify_center()
+            .gap(px(18.))
+            .px(px(28.))
+            .child(
+                div()
+                    .child(AppIcon::Custom("icons/reactor.svg").view(44., s.accent)),
+            )
+            .child(headline)
+            .child(subtitle)
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .flex_wrap()
+                    .justify_center()
+                    .child(tts_btn)
+                    .child(asr_btn),
+            )
+            .children(progress_row)
+            .child(start)
+            .child(hint)
+            .into_any_element()
+    }
+
+    // ── Root ────────────────────────────────────────────────────────────
+
+    fn root(&self, window: &mut Window, cx: &mut Context<Self>, content: AnyElement) -> AnyElement {
+        let s = self.skin(cx);
+        let radii = gpui_kit::component::window_corner_radii(window, cx);
+
+        div()
+            .id("jarvis-root")
+            .key_context("Jarvis")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && this.sheet.is_open() {
+                    this.set_sheet(Sheet::None, cx);
+                    this.focus_handle.focus(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleChat, _, cx| {
+                this.toggle_sheet(Sheet::Chat, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTasks, _, cx| {
+                this.toggle_sheet(Sheet::Tasks, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleModels, _, cx| {
+                this.toggle_sheet(Sheet::Models, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSettings, _, cx| {
+                this.toggle_sheet(Sheet::Settings, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PauseListening, _, cx| {
+                this.logic.update(cx, |l, _| {
+                    let p = !l.status.paused;
+                    l.status.paused = p;
+                    l.set_paused(p);
+                });
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &StopSpeech, _, cx| {
+                this.logic.update(cx, |l, _| l.stop_speech());
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &CancelDownload, _, cx| {
+                this.logic.update(cx, |l, _| l.download_cancel());
+                cx.notify();
+            }))
+            .on_action(|_: &Quit, _, _| crate::quit_now())
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .rounded_tl(radii.top_left)
+            .rounded_tr(radii.top_right)
+            .rounded_bl(radii.bottom_left)
+            .rounded_br(radii.bottom_right)
+            .bg(s.bg)
+            .child(content)
+            .into_any_element()
+    }
+}
+
+// ============================================================================
+// Render
+// ============================================================================
+
+impl Render for JarvisView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Список моделей провайдера мог прийти из логики — переносим в меню.
+        self.sync_api_models(cx);
+        let s = self.skin(cx);
+        let viewport = window.viewport_size();
+        let layout = Layout::for_window(
+            viewport.width.as_f32().max(1.),
+            viewport.height.as_f32().max(1.),
+        );
+        let compact = viewport.width.as_f32() < 640.;
+        let snap = self.snapshot(cx);
+
+        let mut page = div().relative().size_full().overflow_hidden().bg(s.bg);
+
+        if self.stage.shows_app() {
+            let scene = self.render_scene(window, cx);
+            let voice = self.render_voice_stage(layout, &snap, cx);
+
+            let column = if layout.phone {
+                // Телефонный макет: статус-бар сверху (он же зона
+                // перетаскивания окна) и панель вкладок снизу.
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .flex_col()
+                    .opacity(self.reveal)
+                    .child(self.render_phone_status_bar(&snap, cx))
+                    .child(voice)
+                    .child(self.render_tab_bar(&snap, cx))
+            } else {
+                let brand = self.render_brand_bar(&snap, compact, cx);
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .flex_col()
+                    .opacity(self.reveal)
+                    .child(brand)
+                    .child(voice)
+            };
+
+            page = page.child(scene).child(column);
+
+            let sheet = self.render_sheet(window, &snap, cx);
+            page = page.child(sheet);
+        }
+
+        if self.stage != Stage::Ready {
+            let seed = self.render_seed(window, cx);
+            page = page.child(seed);
+        }
+
+        if self.veil_on {
+            let curve = (self.veil * std::f32::consts::PI).sin();
+            let veil = div().absolute().inset_0().bg(s.scrim).opacity(curve * 0.22);
+            page = page.child(veil);
+        }
+
+        // Приветствие первого запуска — поверх всего: и над сценой, и над
+        // листами, чтобы ничего нельзя было нажать мимо него.
+        if self.first_run {
+            let first_run = self.render_first_run(&snap, cx);
+            page = page.child(first_run);
+        }
+
+        let content = page.into_any_element();
+        self.root(window, cx, content)
+    }
+}
+
+// ============================================================================
+// Вспомогательные элементы
+// ============================================================================
+
+fn role_label(text: &str, color: Hsla) -> AnyElement {
+    div()
+        .font_family(Tokens::MONO)
+        .text_size(px(9.))
+        .text_color(color.opacity(0.85))
+        .child(text.to_string())
+        .into_any_element()
+}
+
+fn section_title(text: &str, s: &Skin) -> AnyElement {
+    div()
+        .font_family(Tokens::MONO)
+        .text_size(px(10.))
+        .text_color(s.muted)
+        .pt(px(8.))
+        .pb(px(2.))
+        .child(text.to_string())
+        .into_any_element()
+}
+
+fn status_row(label: &str, value: &str, color: Hsla, s: &Skin) -> AnyElement {
+    let dot = div()
+        .size(px(6.))
+        .rounded_full()
+        .bg(color)
+        .shadow(Tokens::glow(color, 0.5, 6.));
+
+    let left = h_flex().items_center().gap(px(8.)).child(dot).child(
+        div()
+            .text_size(px(12.))
+            .text_color(s.muted)
+            .child(label.to_string()),
+    );
+
+    let right = div()
+        .font_family(Tokens::MONO)
+        .text_size(px(11.))
+        .text_color(color)
+        .child(value.to_string());
+
+    h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .px(px(12.))
+        .py(px(10.))
+        .rounded(px(Tokens::RADIUS_MD))
+        .bg(s.glass)
+        .border_1()
+        .border_color(s.hairline)
+        .child(left)
+        .child(right)
+        .into_any_element()
+}
+
+fn empty_state(icon: AppIcon, title: &str, hint: &str, s: &Skin) -> AnyElement {
+    v_flex()
+        .w_full()
+        .items_center()
+        .gap(px(10.))
+        .py(px(40.))
+        .child(icon.view(34., s.faint))
+        .child(
+            div()
+                .text_size(px(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(s.fg)
+                .child(title.to_string()),
+        )
+        .child(
+            div()
+                .font_family(Tokens::MONO)
+                .text_size(px(10.))
+                .text_color(s.muted)
+                .text_center()
+                .child(hint.to_string()),
+        )
+        .into_any_element()
+}
+
+fn kind_label(kind: &str) -> &'static str {
+    match kind {
+        "llm" => "Языковая модель",
+        "speech" | "asr" => "Распознавание речи",
+        "tts" => "Синтез речи",
+        "wake" => "Wake-word",
+        "vad" => "VAD",
+        _ => "Модель",
+    }
+}
+
+fn kind_icon(kind: &str) -> AppIcon {
+    match kind {
+        "llm" => AppIcon::Lucide(Lucide::Brain),
+        "tts" => AppIcon::Lucide(Lucide::MessageCircle),
+        "speech" | "asr" | "wake" | "vad" => AppIcon::Lucide(Lucide::Mic),
+        _ => AppIcon::Lucide(Lucide::Brain),
+    }
+}
+
+/// Идентификатор пункта навигации: стабильный ключ для состояния кнопки.
+fn chip_id(chip: Chip) -> &'static str {
+    match chip {
+        Chip::Mic => "tab-mic",
+        Chip::Chat => "tab-chat",
+        Chip::Tasks => "tab-tasks",
+        Chip::Models => "tab-models",
+        Chip::Settings => "tab-settings",
+    }
+}
+
+/// Иконка пункта навигации: у микрофона она меняется на «выключен».
+fn chip_icon(chip: Chip, snap: &VoiceSnapshot) -> Lucide {
+    match chip {
+        Chip::Mic => {
+            if snap.paused {
+                Lucide::MicOff
+            } else {
+                Lucide::Mic
+            }
+        }
+        Chip::Chat => Lucide::MessageCircle,
+        Chip::Tasks => Lucide::ListTodo,
+        Chip::Models => Lucide::Brain,
+        Chip::Settings => Lucide::Settings,
+    }
+}
+
+/// Локальная модель мозга из семейства Qwen3.5 — их много, и в общем
+/// списке они превращаются в шум. Такие собираются в одну группу.
+fn is_qwen_family(name: &str) -> bool {
+    name.starts_with("qwen3.5") || name.starts_with("qwen3-5")
+}
+
+/// Строка каталога загрузки: название, пояснение и действие.
+fn download_row(
+    title: &'static str,
+    note: &'static str,
+    key: &'static str,
+    kind: &'static str,
+    logic: &Entity<Logic>,
+    s: &Skin,
+    cx: &mut gpui_kit::App,
+) -> AnyElement {
+    let logic = logic.clone();
+    let button = accent_button(SharedString::from(format!("dl-{key}")), s, cx)
+        .small()
+        .label("Скачать")
+        .on_click(move |_, _, cx| {
+            logic.update(cx, |l, _| {
+                if kind == "llm" {
+                    l.download_llm_model(key);
+                } else {
+                    l.download_speech_model(key);
+                }
+            });
+        });
+
+    h_flex()
+        .w_full()
+        .items_center()
+        .gap(px(12.))
+        .justify_between()
+        .child(
+            v_flex()
+                .flex_1()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(s.fg)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .font_family(Tokens::MONO)
+                        .text_size(px(9.))
+                        .text_color(s.muted)
+                        .child(note),
+                ),
+        )
+        .child(button)
+        .into_any_element()
+}
+
+fn llm_pill(status: &str, s: &Skin) -> (String, Hsla) {
+    match status {
+        "ready" => ("готов".into(), s.success),
+        "loading" => ("загрузка".into(), s.amber),
+        "failed" => ("ошибка".into(), s.danger),
+        other => (other.to_string(), s.muted),
+    }
+}
+
+fn scene_name(scene: Scene) -> &'static str {
+    match scene {
+        Scene::Reactor => "reactor",
+        Scene::Tasks => "tasks",
+        Scene::Utils => "utils",
+        Scene::Journal => "journal",
+        Scene::Settings => "settings",
+    }
+}
+
+fn shorten(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(max.saturating_sub(1)).collect();
+    format!("{cut}…")
+}
+
+// ============================================================================
+// Утилиты
+// ============================================================================
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
+
+fn ease_in_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        let u = -2.0 * t + 2.0;
+        1.0 - u * u * u / 2.0
+    }
+}
+
+fn ease_out_back(t: f32) -> f32 {
+    const C1: f32 = 1.70158;
+    const C3: f32 = C1 + 1.0;
+    let u = t.clamp(0.0, 1.0) - 1.0;
+    1.0 + C3 * u * u * u + C1 * u * u
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Радиус кольца прогресса в координатах SVG (viewBox 240x240).
+const RING_RADIUS: f32 = 104.;
+
+fn loading_ring_svg(progress: u8, s: &Skin) -> crate::vector::VectorImage {
+    const CIRCUMFERENCE: f32 = 2. * std::f32::consts::PI * RING_RADIUS;
+    // Шаг 2%: растр кольца перерисовывается редко, а не на каждый кадр.
+    let step = (progress.min(100) / 2) * 2;
+    let offset = CIRCUMFERENCE * (1. - step as f32 / 100.);
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" width="240" height="240">
+<defs><linearGradient id="ring" x1="0" y1="0" x2="1" y2="1">
+<stop offset="0" stop-color="{light}"/><stop offset="1" stop-color="{accent}"/>
+</linearGradient></defs>
+<circle cx="120" cy="120" r="{radius}" fill="none" stroke="{track}" stroke-width="6"/>
+<circle cx="120" cy="120" r="{radius}" fill="none" stroke="url(#ring)" stroke-width="6"
+stroke-linecap="round" stroke-dasharray="{circumference}" stroke-dashoffset="{offset}"
+transform="rotate(-90 120 120)"/>
+</svg>"#,
+        light = crate::vector::hex(s.accent_light),
+        accent = crate::vector::hex(s.accent),
+        track = crate::vector::hex(s.fg.opacity(0.14)),
+        radius = RING_RADIUS,
+        circumference = CIRCUMFERENCE,
+        offset = offset,
+    );
+    crate::vector::VectorImage::square(format!("jarvis-ring:{step}"), svg, 256.)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn easings_hit_their_endpoints() {
+        for f in [ease_out_cubic, ease_in_out_cubic, ease_out_back] {
+            assert!(f(0.0).abs() < 1e-4);
+            assert!((f(1.0) - 1.0).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn smoothstep_is_monotonic_and_bounded() {
+        assert_eq!(smoothstep(0.3, 0.9, 0.0), 0.0);
+        assert_eq!(smoothstep(0.3, 0.9, 1.0), 1.0);
+        assert!(smoothstep(0.3, 0.9, 0.5) < smoothstep(0.3, 0.9, 0.7));
+    }
+
+    #[test]
+    fn only_bloom_and_ready_show_the_app() {
+        assert!(!Stage::Seed.shows_app());
+        assert!(!Stage::Charge.shows_app());
+        assert!(Stage::Bloom.shows_app());
+        assert!(Stage::Ready.shows_app());
+    }
+
+    #[test]
+    fn layout_shrinks_monotonically_with_height() {
+        let heights = [820.0, 760.0, 620.0, 540.0, 480.0];
+        let layouts: Vec<Layout> = heights
+            .iter()
+            .map(|h| Layout::for_window(440., *h))
+            .collect();
+        for pair in layouts.windows(2) {
+            assert!(pair[1].reactor <= pair[0].reactor);
+            assert!(pair[1].label <= pair[0].label);
+            assert!(pair[1].chip <= pair[0].chip);
+            assert!(pair[1].gap <= pair[0].gap);
+        }
+    }
+
+    #[test]
+    fn smallest_layout_is_compact() {
+        let layout = Layout::for_window(360., MIN_WINDOW_HEIGHT);
+        // Узкое окно — телефонный режим: элементы компактнее.
+        assert!(layout.phone);
+        assert!(layout.chip <= 44.);
+    }
+
+    #[test]
+    fn sheets_map_to_scenes() {
+        assert_eq!(Sheet::Chat.scene(), Some(Scene::Journal));
+        assert_eq!(Sheet::Tasks.scene(), Some(Scene::Tasks));
+        assert_eq!(Sheet::Models.scene(), Some(Scene::Utils));
+        assert_eq!(Sheet::Settings.scene(), Some(Scene::Settings));
+        assert_eq!(Sheet::None.scene(), None);
+    }
+
+    #[test]
+    fn shorten_keeps_short_text() {
+        assert_eq!(shorten("привет", 10), "привет");
+        assert_eq!(shorten("abcdefghij", 5), "abcd…");
+    }
+
+    #[test]
+    fn kind_labels_are_human() {
+        assert_eq!(kind_label("llm"), "Языковая модель");
+        assert_eq!(kind_label("unknown"), "Модель");
+    }
+
+    #[test]
+    fn saved_model_survives_if_provider_has_it() {
+        let models = vec!["GigaChat-2".to_string(), "GigaChat-3-Pro".to_string()];
+        assert_eq!(
+            pick_api_model("GigaChat-3-Pro", &models),
+            Some("GigaChat-3-Pro".to_string())
+        );
+    }
+
+    #[test]
+    fn foreign_model_is_replaced_by_first_of_new_provider() {
+        // Модель от Яндекса не должна остаться в выборе у GigaChat.
+        let models = vec!["GigaChat-2".to_string(), "GigaChat-3-Pro".to_string()];
+        assert_eq!(
+            pick_api_model("yandexgpt-lite", &models),
+            Some("GigaChat-2".to_string())
+        );
+    }
+
+    #[test]
+    fn empty_list_leaves_no_selection() {
+        assert_eq!(pick_api_model("GigaChat", &[]), None);
+    }
+}

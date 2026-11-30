@@ -5,7 +5,7 @@ edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-# Голосовой стек: микрофон (cpal/CoreAudio), Silero TTS и FastConformer STT
+# Голосовой стек: микрофон (cpal/CoreAudio), Silero TTS и GigaAM-v4 RNN-T STT
 # на candle-CPU, wav-чтение (hound), токенизаторы. Всё это работает и на
 # iOS: tap-to-talk вместо wake-слова, модели качаются в отдельную папку.
 cpal.workspace = true
@@ -29,13 +29,14 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 regex.workspace = true
 redb.workspace = true
 minimp3 = "0.6.1"
+# Потоковый ресемплинг с антиалиасингом (см. crates/jarvis-core/src/resample.rs).
+rubato.workspace = true
 
 # spark (плагины с десктопной автоматизацией) и wake-слово (RustPotter) —
 # только не-iOS: на телефоне нет окон/клавиатуры/мыши, а слушание включается
 # кнопкой (tap-to-talk) без постоянного детектора фразы.
 [target.'cfg(not(target_os = "ios"))'.dependencies]
 spark = { path = "../spark" }
-rustpotter.workspace = true
 
 # iOS: активация аудио-сессии (микрофон + динамик) через AVFAudio.
 # objc2-* — собственная версия 0.3.x, совместимая с objc2 0.6;
@@ -67,9 +68,13 @@ objc2-foundation = { version = "0.3", features = [
     "NSAppleEventDescriptor",
     "NSThread",
 ] }
-uzu = { git = "https://github.com/trymirai/uzu", rev = "d76d468a1898cacc9c4920accf8f5ff099967107", default-features = false, features = [
-    "backend-cpu",
-    "backend-metal",
+# uzu — движок Mirai (github.com/trymirai/uzu, MIT). Взята последняя
+# версия ветки main (наследник релиза 0.7.5): в ней снят жёсткий пин
+# wasm-bindgen =0.2.129, из-за которого не собирался вместе с web-sys 0.3.107.
+# Точный коммит зафиксирован в Cargo.lock — сборка воспроизводима.
+uzu = { git = "https://github.com/trymirai/uzu", rev = "9b7528e964d1452fbe8a3f3021521120ee3672e3", default-features = false, features = [
+    "cpu",
+    "metal",
 ] }
 # Прямая зависимость для обёртки uzu_backend: свой multi-thread runtime
 # (Engine uzu требует tokio-контекст) и таймауты на сетевые операции.
@@ -91,6 +96,18 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "time"] }
 # Windows считает на CPU, как Linux: без этого speakrs падает на сборке
 # с «needs an inference backend».
 speakrs = { workspace = true, features = ["cpu"] }
+# UI Automation — Windows-эквивалент macOS Accessibility: чтение дерева
+# элементов UI, клики и ввод по именам элементов (ui_read/ui_click/ui_type/
+# ui_menu). xa11y уже в дереве зависимостей (autocore), провайдер
+# xa11y-windows добавляет UIA-бэкенд без новых тяжёлых зависимостей.
+xa11y = { version = "0.16", default-features = false }
+xa11y-windows = { version = "0.16", default-features = false }
+
+[build-dependencies]
+# Сборка линкует prebuilt-библиотеку audio.cpp: скачивание релиза и распаковка.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+flate2 = "1"
+tar = "0.4"
 
 [dev-dependencies]
 tempfile = "3"

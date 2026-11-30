@@ -1,7 +1,13 @@
-target
-dist-out
-node_modules
-.git
-*.log
-app/node_modules
-app/dist
+# В контекст сборки не должны попадать модели и локальный кеш.
+target/
+models/
+resources/
+assets/models/
+.git/
+.DS_Store
+*.blend
+*.wav
+*.gguf
+*.safetensors
+train/
+scripts/

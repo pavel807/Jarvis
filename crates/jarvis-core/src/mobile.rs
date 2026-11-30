@@ -4,7 +4,7 @@
 //! и честная работа с разрешениями): слушание включается кнопкой
 //! (tap-to-talk). Полный конвейер тот же, что на десктопе:
 //!
-//! микрофон (cpal/CoreAudio) → буфер 16 кГц → FastConformer STT
+//! микрофон (cpal/CoreAudio) → буфер 16 кГц → GigaAM STT
 //! (candle-CPU, модель качается в Documents/Jarvis/models) → гейты
 //! (дальше/шутка/факт/календарь/почитай) → [`crate::llm::ask`] → ZONOS3 TTS
 //! через [`crate::tts::spawn_audio_player`] (настоящий выходной поток,
@@ -89,14 +89,14 @@ struct ListenSession {
 }
 
 /// Разогнать движок: плеер уже создан (его делает инициализация в lib.rs
-/// вместе с загрузчиком TTS). Здесь в фоне грузится FastConformer: при
-/// первом запуске модель качается (~460 МБ) — печатаем прогресс в лог и
+/// вместе с загрузчиком TTS). Здесь в фоне грузится GigaAM: при
+/// первом запуске модель качается (~490 МБ) — печатаем прогресс в лог и
 /// событие, по готовности STT появляется сам.
 pub fn run(h: &MobileHandles) {
     let stt_slot = Arc::clone(&h.stt);
     let events = h.events.clone();
     std::thread::spawn(move || {
-        println!("🧠 Загрузка распознавания речи (FastConformer RU)...");
+        println!("🧠 Загрузка распознавания речи (GigaAM-v4 RNN-T)...");
         match Stt::load(&models_dir_for_stt()) {
             Ok(stt) => {
                 *stt_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(stt);
@@ -160,14 +160,9 @@ pub fn listen_start(h: &MobileHandles) -> String {
     let (mic_tx, mic_rx) = sync_channel::<Vec<f32>>(256);
     // Активацию сессии и открытие потока делаем в этом потоке: cpal вернёт
     // честную ошибку, если маршрут не выдан, — UI покажет её как есть.
-    let opened = audio::spawn_stream(mic_tx.clone())
-        .map(|(stream, sr)| (stream, sr))
-        .and_then(|(stream, sr)| {
-            stream
-                .play()
-                .context("Не удалось запустить микрофон")
-                .map(|_| (stream, sr))
-        });
+    // Поток уже запущен внутри spawn_stream (там же замеряется фактическая
+    // частота кадров — до запуска колбэк не идёт и замер был бы мёртвым).
+    let opened = audio::spawn_stream(mic_tx.clone()).map(|(stream, sr)| (stream, sr));
     let (stream, native_sr) = match opened {
         Ok(pair) => pair,
         Err(e) => return format!("denied:Микрофон не открылся: {e:#}"),
@@ -452,7 +447,7 @@ mod tests {
     }
 
     #[test]
-    fn stt_rate_matches_fastconformer() {
+    fn stt_rate_matches_gigaam() {
         assert_eq!(STT_SAMPLE_RATE, 16_000);
     }
 }

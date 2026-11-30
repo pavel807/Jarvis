@@ -29,7 +29,13 @@ pub(crate) mod test_support {
 pub mod agent;
 pub mod applescript;
 pub mod asr;
+/// FFI-привязки к C API audio.cpp: OmniVoice (TTS) и GigaAM-v4 (ASR).
+#[cfg(audiocpp_linked)]
+pub mod audiocpp_ffi;
+/// Тихие логи audio.cpp: Metal-шум уходит из stderr.
+pub mod audiocpp_log;
 pub mod audio;
+pub mod calc;
 pub mod choice;
 pub mod commands;
 pub mod db;
@@ -46,13 +52,13 @@ pub mod llm;
 pub mod logging;
 pub mod mcp;
 pub mod memory;
+pub mod messaging;
 pub mod model_fetch;
-pub mod nn;
 pub mod observe;
-pub mod omograph;
 pub mod paths;
 pub mod permissions;
 pub mod platform;
+pub mod resample;
 // Плагины Spark автоматизируют десктоп (окна, клавиатура, мышь) — на
 // iPhone/iPad им нечего автоматизировать, и крейт на iOS не собирается.
 #[cfg(not(target_os = "ios"))]
@@ -91,6 +97,11 @@ pub fn warm_startup() {
         // платформенного слоя, на диск пишем снимок для наблюдаемости.
         let apps = platform::app_db_entries();
         let file = paths::app_data_dir().join("app_db.json");
+        // Каталог может не существовать при первом запуске: модельные
+        // загрузки создают его позже и параллельно — не полагаемся на них.
+        if let Some(parent) = file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         let db = serde_json::json!({
             "обновлено": time_now_rfc3339(),
             "приложений": apps.len(),
@@ -116,7 +127,6 @@ pub mod router;
 pub mod schedule;
 pub mod settings;
 pub mod site_cache;
-pub mod stress;
 pub mod telegram;
 // Фильтр говорящего (speakrs) — десктопная фича: без постоянного
 // прослушивания на телефоне профилю голоса неоткуда взяться.
@@ -131,20 +141,21 @@ pub mod tools;
 pub mod topic;
 pub mod tts;
 pub mod tts_normalizer;
-pub mod tts_zonos;
+pub mod tts_omnivoice;
 pub mod auto;
 // Wake-слово (RustPotter) — десктоп: на iOS слушание включается кнопкой.
 #[cfg(not(target_os = "ios"))]
 pub mod wake;
 #[cfg(not(target_os = "ios"))]
 pub mod wake_ctc;
-#[cfg(not(target_os = "ios"))]
-pub mod wake_phrase;
-#[cfg(not(target_os = "ios"))]
 pub mod wake_train;
+#[cfg(not(target_os = "ios"))]
+#[cfg(not(target_os = "ios"))]
+#[cfg(not(target_os = "ios"))]
+pub mod wake_worker;
 pub mod weather;
 pub mod web;
-/// Мобильный движок iOS: tap-to-talk (микрофон → FastConformer → LLM →
+/// Мобильный движок iOS: tap-to-talk (микрофон → GigaAM → LLM →
 /// ZONOS3) на тех же моделях, что и десктоп, без wake-слова и автоматизации.
 #[cfg(target_os = "ios")]
 pub mod mobile;

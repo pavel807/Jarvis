@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use uzu::engine::{Engine, EngineConfig};
 use uzu::session::chat::{ChatSession, ChatSessionStreamChunk};
 use uzu::storage::DownloadPhase;
-use uzu::types::basic::{ReasoningEffort, SamplingMethod, SamplingPolicy};
+use uzu::types::basic::{ReasoningEffort, SamplingMethod, SamplingPolicy, SamplingSeed};
 use uzu::types::session::chat::{ChatConfig, ChatMessage, ChatReplyConfig};
 
 /// Таймаут на инициализацию движка (подъём каталога Mirai по сети).
@@ -48,12 +48,121 @@ pub fn registry_id(model_name: &str) -> Option<&'static str> {
 
 pub struct UzuEngine {
     rt: tokio::runtime::Runtime,
+    /// Движок держим рядом с сессией: сессия работает с уже загруженной
+    /// моделью, но сам `Engine` должен жить дольше сессии (в нём кэш
+    /// каталога и загрузчик).
+    #[allow(dead_code)]
     engine: Arc<Engine>,
     /// Долгоживущая сессия: держит веса и KV-кэш. Каждый `reply` передаёт
     /// полную историю — движок сам находит общий префикс и префиллит дельту.
     session: ChatSession,
     #[allow(dead_code)]
     model_id: String,
+}
+
+/// Каталог скачанной модели в кэше Mirai: ~/.cache/mirai/models/mirai/
+/// <имя-с-дефисами>/<hash>/config.json. Имя каталога — идентификатор
+/// модели с «:» → «-». Резолв по этому пути не ходит в сеть.
+fn mirai_cache_model_dir(uz_id: &str) -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let dash_id = uz_id.replace(':', "-");
+    let root = std::path::PathBuf::from(home)
+        .join(".cache")
+        .join("mirai")
+        .join("models")
+        .join("mirai")
+        .join(dash_id);
+    if !root.is_dir() {
+        return None;
+    }
+    // Весы лежат в hash-подкаталоге (config.json + safetensors). Если
+    // несколько версий — берём свежую по времени изменения.
+    let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+    for entry in std::fs::read_dir(&root).ok()?.flatten() {
+        let candidate = entry.path().join("config.json");
+        if candidate.is_file()
+            && let Ok(modified) = entry.metadata().and_then(|m| m.modified())
+            && best.as_ref().is_none_or(|(t, _)| modified > *t)
+        {
+            best = Some((modified, entry.path()));
+        }
+    }
+    let dir = best.map(|(_, p)| p).unwrap_or(root);
+    // Заглушка без весов (обрыв скачивания: config.json + README, но
+    // safetensors нет) не считается моделью: она затеняла каталог Mirai,
+    // и движок не докачивал веса — LLM падал «пуст или неполон»
+    // (репорт 2026-11-21: в кэше 128 КБ вместо ~2 ГБ).
+    if !mirai_weights_present(&dir) {
+        return None;
+    }
+    Some(dir)
+}
+
+/// Есть ли в каталоге модели сами веса: любой файл ≥ 50 МБ (safetensors/
+/// gguf/бин.), на любой глубине ≤ 3. Конфиг и README в расчёт не идут —
+/// их наличие не означает скачанную модель.
+fn mirai_weights_present(dir: &std::path::Path) -> bool {
+    const MIN_WEIGHT_BYTES: u64 = 50_000_000;
+    let mut stack = vec![(dir.to_path_buf(), 0u8)];
+    while let Some((cur, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_file() && meta.len() >= MIN_WEIGHT_BYTES {
+                return true;
+            }
+            if meta.is_dir() && depth < 3 {
+                stack.push((path, depth + 1));
+            }
+        }
+    }
+    false
+}
+
+/// Каталог кэша Mirai для модели по имени из настроек
+/// (name → идентификатор каталога → каталог с дефисами). None — модель не
+/// из каталога Mirai или весов нет (заглушка обрывом скачивания).
+pub fn mirai_model_dir_by_name(name: &str) -> Option<std::path::PathBuf> {
+    mirai_cache_model_dir(registry_id(name)?)
+}
+
+/// Удалить модель Mirai целиком: все версии в кэше `~/.cache/mirai` и
+/// локальную копию `models/uzu/<имя>`. Возвращает true, если что-то было
+/// удалено. Локальная копия uzu может лежать под идентификатором каталога
+/// (с дефисами) — удаляем и её, если найдена.
+pub fn mirai_model_remove(name: &str) -> anyhow::Result<bool> {
+    let Some(uz_id) = registry_id(name) else {
+        return Ok(false);
+    };
+    let dash = uz_id.replace(':', "-");
+    let mut removed = false;
+    if let Some(home) = std::env::var_os("HOME") {
+        let root = std::path::PathBuf::from(home)
+            .join(".cache")
+            .join("mirai")
+            .join("models")
+            .join("mirai")
+            .join(&dash);
+        if root.is_dir() {
+            std::fs::remove_dir_all(&root)
+                .with_context(|| format!("Не удалось удалить {}", root.display()))?;
+            removed = true;
+        }
+    }
+    for alias in [name, dash.as_str()] {
+        let local = crate::paths::models_dir().join("uzu").join(alias);
+        if local.is_dir() {
+            std::fs::remove_dir_all(&local)
+                .with_context(|| format!("Не удалось удалить {}", local.display()))?;
+            removed = true;
+        }
+    }
+    Ok(removed)
 }
 
 impl UzuEngine {
@@ -102,42 +211,80 @@ impl UzuEngine {
         println!("🧩 Uzu: движок готов за {:.1?}", started.elapsed());
 
         // Разрешение модели: сначала локальная копия (models/uzu/<имя>),
-        // затем каталог Mirai с скачиванием.
+        // затем кэш каталога Mirai на диске (~/.cache/mirai — резолв по
+        // пути, без сети), и только потом сам каталог с скачиванием.
+        // Сетевой запрос каталога стоил 15 секунд на каждый запуск.
         let started = Instant::now();
         let mut uz_id_for_download: Option<String> = None;
-        let mut model = rt
-            .block_on(async {
-                tokio::time::timeout(Duration::from_secs(60), engine.model(model_name.clone()))
-                    .await
-            })
-            .map_err(|_| anyhow!("Uzu: каталог не ответил за 60 c"))?
-            .context("Uzu: ошибка запроса каталога")?;
+        let mut model = None;
 
-        let source = if model.is_some() {
-            format!("локальная копия {}", local_root.join(&model_name).display())
-        } else {
-            let uz_id = registry_id_opt
-                .with_context(|| {
-                    format!(
-                        "Модель «{model_name}» не найдена ни в {}, ни в каталоге Mirai — \
-                         выбери qwen3.5-*-mirai-* или поставь llm_backend = \"candle\"",
-                        local_root.display()
-                    )
-                })?
-                .to_string();
-            let from_catalog = rt
-                .block_on(async {
-                    tokio::time::timeout(Duration::from_secs(60), engine.model(uz_id.clone())).await
-                })
-                .map_err(|_| anyhow!("Uzu: каталог не ответил за 60 c"))?
-                .context("Uzu: ошибка запроса каталога")?;
-            let found = from_catalog
-                .with_context(|| format!("Uzu: модель {uz_id} не найдена в каталоге Mirai"))?;
-            model = Some(found);
-            uz_id_for_download = Some(uz_id.clone());
-            format!("каталог Mirai ({uz_id})")
+        let mut source = String::new();
+        if let Some(uz_id) = registry_id_opt {
+            if let Some(dir) = mirai_cache_model_dir(uz_id) {
+                match rt
+                    .block_on(async {
+                        tokio::time::timeout(
+                            Duration::from_secs(15),
+                            engine.model(dir.to_string_lossy().into_owned()),
+                        )
+                        .await
+                    })
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .flatten()
+                {
+                    Some(m) => {
+                        model = Some(m);
+                        source = format!("кэш Mirai ({})", dir.display());
+                    }
+                    None => {}
+                }
+            }
+        }
+
+        let model = match model {
+            Some(m) => Some(m),
+            None => {
+                let resolved = rt
+                    .block_on(async {
+                        tokio::time::timeout(
+                            Duration::from_secs(60),
+                            engine.model(model_name.clone()),
+                        )
+                        .await
+                    })
+                    .map_err(|_| anyhow!("Uzu: каталог не ответил за 60 c"))?
+                    .context("Uzu: ошибка запроса каталога")?;
+                resolved
+            }
         };
-        let mut model = model.expect("модель разрешена в одной из ветвей");
+
+        let mut model = match model {
+            Some(m) => m,
+            None => {
+                let uz_id = registry_id_opt
+                    .with_context(|| {
+                        format!(
+                            "Модель «{model_name}» не найдена ни в {}, ни в кэше Mirai, ни в каталоге — \
+                             выбери qwen3.5-*-mirai-* или поставь llm_backend = \"candle\"",
+                            local_root.display()
+                        )
+                    })?
+                    .to_string();
+                let from_catalog = rt
+                    .block_on(async {
+                        tokio::time::timeout(Duration::from_secs(60), engine.model(uz_id.clone()))
+                            .await
+                    })
+                    .map_err(|_| anyhow!("Uzu: каталог не ответил за 60 c"))?
+                    .context("Uzu: ошибка запроса каталога")?;
+                let found = from_catalog
+                    .with_context(|| format!("Uzu: модель {uz_id} не найдена в каталоге Mirai"))?;
+                uz_id_for_download = Some(uz_id.clone());
+                source = format!("каталог Mirai ({uz_id})");
+                found
+            }
+        };
         let uz_id = uz_id_for_download.unwrap_or_else(|| model_name.clone());
         println!(
             "🧩 Uzu: источник модели: {source} (за {:.1?})",
@@ -300,6 +447,9 @@ impl UzuEngine {
             sampling_policy,
             grammar: None,
             tool_turn_limit: Some(0),
+            // Сид остаётся сессионным: детерминированность задаёт политика
+            // сэмплирования, а не фиксированное зерно.
+            sampling_seed: SamplingSeed::Default {},
         };
 
         let t_start = Instant::now();
@@ -387,15 +537,6 @@ impl UzuEngine {
         result
     }
 
-    /// Синхронный сброс сессии (на будущее; сейчас не нужен — reprefill
-    /// внутри uzu сам разбирается с расходящейся историей).
-    #[allow(dead_code)]
-    pub fn reset_session(&self) -> Result<()> {
-        let session = self.session.clone();
-        self.rt
-            .block_on(async { session.reset().await })
-            .map_err(|e| anyhow!("Uzu: не удалось сбросить сессию: {e:?}"))
-    }
 }
 
 /// Лимит генерации для uzu: `0` — без лимита (None у uzu означает
@@ -416,14 +557,6 @@ fn model_size_gb(model: &uzu::types::model::Model) -> f64 {
         }
     }
     1.1 // типичный размер 2B 4-бит; для лога точность не критична
-}
-
-/// Доступ к движку для тестов/диагностики (например, список моделей каталога).
-impl UzuEngine {
-    #[allow(dead_code)]
-    pub fn engine(&self) -> &Arc<Engine> {
-        &self.engine
-    }
 }
 
 #[cfg(test)]

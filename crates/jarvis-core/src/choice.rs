@@ -121,8 +121,35 @@ pub fn offer(
     events: EventTx,
     action: impl FnOnce(usize) -> ChoiceActionResult + Send + 'static,
 ) -> u64 {
+    offer_inner(prompt, Some(MAX_OPTIONS), options, audio_tx, events, action)
+}
+
+/// То же, но без обрезки списка: сколько вариантов нашли — столько и
+/// предлагаем. Контактов может быть сколько угодно, и молча выбрасывать
+/// лишние нельзя: выбор по номеру всё равно работает.
+pub fn offer_unlimited(
+    prompt: impl Into<String>,
+    options: Vec<ChoiceOption>,
+    audio_tx: Sender<AudioMessage>,
+    events: EventTx,
+    action: impl FnOnce(usize) -> ChoiceActionResult + Send + 'static,
+) -> u64 {
+    offer_inner(prompt, None, options, audio_tx, events, action)
+}
+
+fn offer_inner(
+    prompt: impl Into<String>,
+    limit: Option<usize>,
+    options: Vec<ChoiceOption>,
+    audio_tx: Sender<AudioMessage>,
+    events: EventTx,
+    action: impl FnOnce(usize) -> ChoiceActionResult + Send + 'static,
+) -> u64 {
     let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
-    let options: Vec<ChoiceOption> = options.into_iter().take(MAX_OPTIONS).collect();
+    let options: Vec<ChoiceOption> = match limit {
+        Some(limit) => options.into_iter().take(limit).collect(),
+        None => options.into_iter().collect(),
+    };
     let prompt = prompt.into();
     let pending = Pending {
         id,
@@ -396,6 +423,16 @@ fn parse_pick(text: &str, options: &[ChoiceOption]) -> Option<usize> {
         ("восемь", 7),
         ("девять", 8),
         ("десять", 9),
+        ("одиннадцать", 10),
+        ("двенадцать", 11),
+        ("тринадцать", 12),
+        ("четырнадцать", 13),
+        ("пятнадцать", 14),
+        ("шестнадцать", 15),
+        ("семнадцать", 16),
+        ("восемнадцать", 17),
+        ("девятнадцать", 18),
+        ("двадцать", 19),
     ];
     for (word, index) in CARDINALS {
         if *index < options.len() && text.split_whitespace().any(|token| token == *word) {
@@ -404,17 +441,37 @@ fn parse_pick(text: &str, options: &[ChoiceOption]) -> Option<usize> {
     }
 
     // Порядковые слова: «первое», «второй», «третью»…
-    const ORDINALS: &[&str] = &[
-        "перв", "втор", "трет", "четверт", "пят", "шест", "седьм", "восьм", "девят", "десят",
+    const ORDINALS: &[(&str, usize)] = &[
+        ("перв", 0),
+        ("втор", 1),
+        ("трет", 2),
+        ("четверт", 3),
+        ("пят", 4),
+        ("шест", 5),
+        ("седьм", 6),
+        ("восьм", 7),
+        ("девят", 8),
+        ("десят", 9),
+        ("одиннадцат", 10),
+        ("двенадцат", 11),
+        ("тринадцат", 12),
+        ("четырнадцат", 13),
+        ("пятнадцат", 14),
+        ("шестнадцат", 15),
+        ("семнадцат", 16),
+        ("восемнадцат", 17),
+        ("девятнадцат", 18),
+        ("двадцат", 19),
     ];
-    for (index, stem) in ORDINALS.iter().enumerate() {
+    // Основы — от длинных к коротким, иначе «пятнадцать» попадёт в «пятый»,
+    // а «девятнадцать» — в «девятый».
+    let mut ordinals: Vec<(&str, usize)> = ORDINALS.to_vec();
+    ordinals.sort_by_key(|item| std::cmp::Reverse(item.0.chars().count()));
+    for (stem, index) in ordinals {
         if index >= options.len() {
-            break;
+            continue;
         }
-        if text
-            .split_whitespace()
-            .any(|word| word.starts_with(stem))
-        {
+        if text.split_whitespace().any(|word| word.starts_with(stem)) {
             return Some(index);
         }
     }
@@ -573,6 +630,39 @@ mod tests {
         assert_eq!(resolve_text("расскажи шутку"), ChoiceResolution::Unrecognized);
         assert!(pending().is_none());
         assert_eq!(*calls.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn unlimited_offer_keeps_all_contacts() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (audio_tx, _audio_rx) = channel();
+        let (events, _event_rx) = channel();
+        let options: Vec<ChoiceOption> = (1..=15)
+            .map(|n| ChoiceOption::new(format!("Контакт {n}")))
+            .collect();
+        offer_unlimited(
+            "Кому писать?",
+            options,
+            audio_tx,
+            events,
+            |index| ChoiceActionResult::ok(format!("выбрано {index}")),
+        );
+        let pending = pending().expect("выбор должен ждать");
+        assert_eq!(pending.options.len(), 15);
+        // Номер больше девяти тоже выбирается.
+        match resolve_text("15") {
+            ChoiceResolution::Picked { index, .. } => assert_eq!(index, 14),
+            other => panic!("ожидался выбор, получено {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ordinal_beyond_nine_is_understood() {
+        let opts: Vec<ChoiceOption> = (1..=20).map(|n| ChoiceOption::new(format!("Вариант {n}"))).collect();
+        assert_eq!(parse_pick("пятнадцатый", &opts), Some(14));
+        assert_eq!(parse_pick("девятнадцать", &opts), Some(18));
+        assert_eq!(parse_pick("десятый", &opts), Some(9));
+        assert_eq!(parse_pick("пятнадцать", &opts), Some(14));
     }
 
     #[test]

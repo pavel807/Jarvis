@@ -40,9 +40,7 @@ impl Val {
                     f.to_string()
                 }
             }
-            Val::Bool(b) => {
-                if *b { "True" } else { "False" }.to_string()
-            }
+            Val::Bool(b) => if *b { "True" } else { "False" }.to_string(),
             Val::None => "None".to_string(),
             Val::List(items) => {
                 let parts: Vec<String> = items.iter().map(|v| v.display()).collect();
@@ -67,7 +65,11 @@ impl Val {
             Val::Int(n) => *n,
             Val::Float(f) => *f as i64,
             Val::Bool(b) => {
-                if *b { 1 } else { 0 }
+                if *b {
+                    1
+                } else {
+                    0
+                }
             }
             Val::Str(s) => s.trim().parse().unwrap_or(0),
             Val::None | Val::List(_) => 0,
@@ -185,7 +187,12 @@ impl<'a> Interp<'a> {
                 self.prints.push(v.display());
                 Ok(Flow::Normal)
             }
-            Stmt::If { condition, then_branch, elif_branches, else_branch } => {
+            Stmt::If {
+                condition,
+                then_branch,
+                elif_branches,
+                else_branch,
+            } => {
                 if self.eval(condition)?.truthy() {
                     return self.exec_block(then_branch);
                 }
@@ -209,7 +216,12 @@ impl<'a> Interp<'a> {
                 }
                 Ok(Flow::Normal)
             }
-            Stmt::For { var, iter, body, else_body } => {
+            Stmt::For {
+                var,
+                iter,
+                body,
+                else_body,
+            } => {
                 let items = self.iterable(iter)?;
                 let mut broke = false;
                 for item in items {
@@ -248,7 +260,12 @@ impl<'a> Interp<'a> {
             Stmt::Break => Ok(Flow::Break),
             Stmt::Continue => Ok(Flow::Continue),
             Stmt::Pass => Ok(Flow::Normal),
-            Stmt::Try { body, except_branches, else_branch, finally_body } => {
+            Stmt::Try {
+                body,
+                except_branches,
+                else_branch,
+                finally_body,
+            } => {
                 let outcome = self.exec_block(body);
                 match outcome {
                     Ok(flow) => {
@@ -265,29 +282,40 @@ impl<'a> Interp<'a> {
                     Err(e) => {
                         // except по типу исключения не различаем: Spark-скрипты
                         // пишут «except:» — ловим всё. Именованная переменная
-                        // ошибки не поддержана, честно отклоняем.
-                        let mut matched = false;
-                        for (kind, name, handler) in except_branches {
-                            if name.is_some() {
-                                return Err("as в except не поддержано интерпретатором".to_string());
-                            }
-                            if let Some(k) = kind {
-                                let k = k.to_lowercase();
-                                let known = ["exception", "error", "runtimeerror", "valueerror", "typeerror", "oserror", "ioerror"];
-                                if !known.contains(&k.as_str()) {
-                                    return Err(format!("неизвестный тип исключения: {k}"));
+                        // ошибки не поддержана, честно отклоняем. Ветка всегда
+                        // одна: любая ветка ловит всё, проверка типа — только
+                        // на известные имена, поэтому достаточно первой.
+                        match except_branches.first() {
+                            Some((kind, name, handler)) => {
+                                if name.is_some() {
+                                    return Err(
+                                        "as в except не поддержано интерпретатором".to_string()
+                                    );
                                 }
+                                if let Some(k) = kind {
+                                    let k = k.to_lowercase();
+                                    let known = [
+                                        "exception",
+                                        "error",
+                                        "runtimeerror",
+                                        "valueerror",
+                                        "typeerror",
+                                        "oserror",
+                                        "ioerror",
+                                    ];
+                                    if !known.contains(&k.as_str()) {
+                                        return Err(format!("неизвестный тип исключения: {k}"));
+                                    }
+                                }
+                                self.exec_block(handler)?;
+                                self.run_finally(finally_body)?;
+                                Ok(Flow::Normal)
                             }
-                            matched = true;
-                            self.exec_block(handler)?;
-                            break;
+                            None => {
+                                self.run_finally(finally_body)?;
+                                Err(e)
+                            }
                         }
-                        if !matched {
-                            self.run_finally(finally_body)?;
-                            return Err(e);
-                        }
-                        self.run_finally(finally_body)?;
-                        Ok(Flow::Normal)
                     }
                 }
             }
@@ -350,7 +378,9 @@ impl<'a> Interp<'a> {
             Val::List(items) => Ok(items),
             Val::Str(s) => Ok(s.chars().map(|c| Val::Str(c.to_string())).collect()),
             Val::None => Ok(Vec::new()),
-            other => Err(format!("нельзя итерировать {other:?} — нужен список, строка или range()")),
+            other => Err(format!(
+                "нельзя итерировать {other:?} — нужен список, строка или range()"
+            )),
         }
     }
 
@@ -438,7 +468,10 @@ impl<'a> Interp<'a> {
                 match (a, i.as_int()) {
                     (Val::Str(s), i) => {
                         let idx = norm_index(i, s.chars().count())?;
-                        Ok(s.chars().nth(idx).map(|c| Val::Str(c.to_string())).unwrap_or(Val::None))
+                        Ok(s.chars()
+                            .nth(idx)
+                            .map(|c| Val::Str(c.to_string()))
+                            .unwrap_or(Val::None))
                     }
                     (Val::List(items), i) => {
                         let idx = norm_index(i, items.len())?;
@@ -447,7 +480,11 @@ impl<'a> Interp<'a> {
                     (a, _) => Err(format!("нельзя индексировать {a:?}")),
                 }
             }
-            Expr::MethodCall { receiver, method, args } => {
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
                 let recv = self.eval(receiver)?;
                 let mut argv = Vec::with_capacity(args.len());
                 for a in args {
@@ -504,7 +541,13 @@ impl<'a> Interp<'a> {
             "-" | "*" | "/" | "//" | "%" | "**" => {
                 // Строки: "ab" * 2 → "abab", как в Python.
                 if op == "*" && matches!(l, Val::Str(_)) && matches!(r, Val::Int(_)) {
-                    let (s, n) = (match l { Val::Str(s) => s.clone(), _ => String::new() }, r.as_int());
+                    let (s, n) = (
+                        match l {
+                            Val::Str(s) => s.clone(),
+                            _ => String::new(),
+                        },
+                        r.as_int(),
+                    );
                     return Ok(Val::Str(s.repeat(n.max(0) as usize)));
                 }
                 let (a, b) = num_pair(l, r)?;
@@ -513,12 +556,32 @@ impl<'a> Interp<'a> {
                     return Err("деление на ноль".to_string());
                 }
                 match op {
-                    "-" => Ok(if float { Val::Float(a - b) } else { Val::Int(a as i64 - b as i64) }),
-                    "*" => Ok(if float { Val::Float(a * b) } else { Val::Int(a as i64 * b as i64) }),
+                    "-" => Ok(if float {
+                        Val::Float(a - b)
+                    } else {
+                        Val::Int(a as i64 - b as i64)
+                    }),
+                    "*" => Ok(if float {
+                        Val::Float(a * b)
+                    } else {
+                        Val::Int(a as i64 * b as i64)
+                    }),
                     "/" => Ok(Val::Float(a / b)),
-                    "//" => Ok(if float { Val::Float((a / b).floor()) } else { Val::Int(a as i64 / b as i64) }),
-                    "%" => Ok(if float { Val::Float(a % b) } else { Val::Int(a as i64 % b as i64) }),
-                    "**" => Ok(if float { Val::Float(a.powf(b)) } else { Val::Int((a as i64).pow(b as u32)) }),
+                    "//" => Ok(if float {
+                        Val::Float((a / b).floor())
+                    } else {
+                        Val::Int(a as i64 / b as i64)
+                    }),
+                    "%" => Ok(if float {
+                        Val::Float(a % b)
+                    } else {
+                        Val::Int(a as i64 % b as i64)
+                    }),
+                    "**" => Ok(if float {
+                        Val::Float(a.powf(b))
+                    } else {
+                        Val::Int((a as i64).pow(b as u32))
+                    }),
                     _ => unreachable!(),
                 }
             }
@@ -535,9 +598,7 @@ impl<'a> Interp<'a> {
             "trim" | "strip" => Ok(Val::Str(s.trim().to_string())),
             "lstrip" => Ok(Val::Str(s.trim_start().to_string())),
             "rstrip" => Ok(Val::Str(s.trim_end().to_string())),
-            "replace" if args.len() == 2 => {
-                Ok(Val::Str(s.replace(&arg0, &args[1].display())))
-            }
+            "replace" if args.len() == 2 => Ok(Val::Str(s.replace(&arg0, &args[1].display()))),
             "contains" if args.len() == 1 => Ok(Val::Bool(s.contains(&arg0))),
             "startswith" if args.len() == 1 => Ok(Val::Bool(s.starts_with(&arg0))),
             "endswith" if args.len() == 1 => Ok(Val::Bool(s.ends_with(&arg0))),
@@ -552,9 +613,9 @@ impl<'a> Interp<'a> {
                 _ => Err("join ждёт список".to_string()),
             },
             "len" => Ok(Val::Int(s.chars().count() as i64)),
-            "find" | "index" if args.len() == 1 => Ok(Val::Int(
-                s.find(&arg0).map(|i| i as i64).unwrap_or(-1),
-            )),
+            "find" | "index" if args.len() == 1 => {
+                Ok(Val::Int(s.find(&arg0).map(|i| i as i64).unwrap_or(-1)))
+            }
             _ => Err(format!(
                 "метод «.{method}» интерпретатором не поддержан — нужен rustc"
             )),
@@ -577,7 +638,11 @@ impl<'a> Interp<'a> {
         };
         match name {
             "print" => {
-                let line = argv.iter().map(|v| v.display()).collect::<Vec<_>>().join(" ");
+                let line = argv
+                    .iter()
+                    .map(|v| v.display())
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 self.prints.push(line);
                 Ok(Val::None)
             }
@@ -593,7 +658,10 @@ impl<'a> Interp<'a> {
                 // смещение на единицу меньше.
                 let idx = n(0).max(1) as usize;
                 Ok(Val::Str(
-                    self.args.get(idx.saturating_sub(1)).cloned().unwrap_or_default(),
+                    self.args
+                        .get(idx.saturating_sub(1))
+                        .cloned()
+                        .unwrap_or_default(),
                 ))
             }
             "env" => Ok(Val::Str(spark_env(s(0)))),
@@ -603,7 +671,9 @@ impl<'a> Interp<'a> {
             "write_file" => Ok(Val::Str(spark_write(s(0), s(1)))),
             "notify" => Ok(Val::Str(spark_notify(s(0), s(1)))),
             "input" => Ok(Val::Str(input())),
-            "str" => Ok(Val::Str(argv.first().map(|v| v.display()).unwrap_or_default())),
+            "str" => Ok(Val::Str(
+                argv.first().map(|v| v.display()).unwrap_or_default(),
+            )),
             "int" => Ok(Val::Int(argv.first().map(|v| v.as_int()).unwrap_or(0))),
             "float" => Ok(Val::Float(
                 argv.first().and_then(|v| v.as_num()).unwrap_or(0.0),
@@ -621,18 +691,32 @@ impl<'a> Interp<'a> {
                 Ok(Val::List((from..to).map(Val::Int).collect()))
             }
             // ── Автоматизация ОС (та же прелюдия, что в скомпилированном плагине) ──
-            "send_hotkey" | "сочетание" | "хоткей" => Ok(Val::Str(spark_send_hotkey(s(0)))),
-            "type_text" | "напечатать" | "напечатать_текст" => Ok(Val::Str(spark_type_text(s(0)))),
+            "send_hotkey" | "сочетание" | "хоткей" => {
+                Ok(Val::Str(spark_send_hotkey(s(0))))
+            }
+            "type_text" | "напечатать" | "напечатать_текст" => {
+                Ok(Val::Str(spark_type_text(s(0))))
+            }
             "mouse_click" | "клик" => Ok(Val::Str(spark_mouse_click(n(0), n(1)))),
-            "mouse_right_click" | "правый_клик" => Ok(Val::Str(spark_mouse_right_click(n(0), n(1)))),
-            "mouse_move" | "движение_мыши" => Ok(Val::Str(spark_mouse_move(n(0), n(1)))),
+            "mouse_right_click" | "правый_клик" => {
+                Ok(Val::Str(spark_mouse_right_click(n(0), n(1))))
+            }
+            "mouse_move" | "движение_мыши" => {
+                Ok(Val::Str(spark_mouse_move(n(0), n(1))))
+            }
             "mouse_scroll" | "прокрутка" => Ok(Val::Str(spark_mouse_scroll(s(0), n(1)))),
             "window_list" | "окна" => Ok(Val::Str(spark_window_list())),
             "window_focus" | "фокус" => Ok(Val::Str(spark_window_focus(s(0)))),
             "window_close" | "закрыть_окно" => Ok(Val::Str(spark_window_close(s(0)))),
-            "window_minimize" | "свернуть_окно" => Ok(Val::Str(spark_window_minimize(s(0)))),
-            "window_maximize" | "развернуть_окно" => Ok(Val::Str(spark_window_maximize(s(0)))),
-            "window_move_desktop" | "перенести_окно" => Ok(Val::Str(spark_window_move_desktop(s(0), n(1)))),
+            "window_minimize" | "свернуть_окно" => {
+                Ok(Val::Str(spark_window_minimize(s(0))))
+            }
+            "window_maximize" | "развернуть_окно" => {
+                Ok(Val::Str(spark_window_maximize(s(0))))
+            }
+            "window_move_desktop" | "перенести_окно" => {
+                Ok(Val::Str(spark_window_move_desktop(s(0), n(1))))
+            }
             "desktop_switch" | "стол" => Ok(Val::Str(spark_desktop_switch(n(0)))),
             "desktop_next" | "следующий_стол" => Ok(Val::Str(spark_desktop_next())),
             "desktop_prev" | "предыдущий_стол" => Ok(Val::Str(spark_desktop_prev())),
@@ -644,8 +728,12 @@ impl<'a> Interp<'a> {
             "clip_set" | "в_буфер" => Ok(Val::Str(spark_clip_set(s(0)))),
             "clip_get" | "буфер" => Ok(Val::Str(spark_clip_get())),
             "http_get" | "запрос" => Ok(Val::Str(spark_http_get(s(0)))),
-            "app_open" | "открыть_приложение" => Ok(Val::Str(spark_app_open(s(0)))),
-            "app_quit" | "закрыть_приложение" => Ok(Val::Str(spark_app_quit(s(0)))),
+            "app_open" | "открыть_приложение" => {
+                Ok(Val::Str(spark_app_open(s(0))))
+            }
+            "app_quit" | "закрыть_приложение" => {
+                Ok(Val::Str(spark_app_quit(s(0))))
+            }
             "battery" | "батарея" => Ok(Val::Str(spark_battery())),
             "screen_size" | "экран_размер" => Ok(Val::Str(spark_screen_size())),
             "sleep_ms" | "пауза" => Ok(Val::Str(spark_sleep_ms(n(0)))),
@@ -715,6 +803,8 @@ fn contains(haystack: &Val, needle: &Val) -> Result<bool, String> {
     match haystack {
         Val::Str(s) => Ok(s.contains(&needle.display())),
         Val::List(items) => Ok(items.iter().any(|v| v.eq(needle))),
-        other => Err(format!("«in» работает со строкой или списком, не с {other:?}")),
+        other => Err(format!(
+            "«in» работает со строкой или списком, не с {other:?}"
+        )),
     }
 }

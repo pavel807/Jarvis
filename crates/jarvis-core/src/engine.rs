@@ -1,20 +1,19 @@
 //! Конечный автомат ассистента: wake word → команда → LLM.
 
-use crate::audio::{calculate_rms, resample_audio, spawn_stream};
+use crate::audio::{calculate_rms, spawn_stream};
 use crate::commands::{CommandsConfig, execute_command, get_global_config};
 use crate::events::{EventTx, JarvisEvent};
 use crate::llm::{self, ChatTurn, SharedLlm};
 use crate::paths;
 use crate::router;
 use crate::settings::Settings;
-use crate::speaker::{SpeechProbeResult, SpeakerQuery, SpeakerReply, Verdict};
+use crate::speaker::{SpeakerQuery, SpeakerReply, Verdict};
 use crate::stt::Stt;
 use crate::text::{clean_wakewords_and_prompt, extract_repeat_text, is_valid};
 use crate::tts::AudioMessage;
 use crate::wake;
 use crate::{text, topic};
 use anyhow::{Context, Result};
-use cpal::traits::StreamTrait;
 use rand::Rng;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,26 +31,14 @@ const PREROLL_SECS: f32 = 0.5;
 /// остаётся хвост только что сказанного.
 const POST_SPEAK_GUARD_MS: u64 = 250;
 
-/// VAD speakrs: сколько последних секунд фразы отправляем на проверку.
-/// Короче окно — дешевле инференс, но пауза в начале окна выглядит как конец
-/// фразы. 1.5 с хватает, чтобы отличить паузу посреди слова от тишины.
-const VAD_WINDOW_SECS: f32 = 1.5;
-/// Как часто опрашиваем VAD, пока пользователь говорит.
-const VAD_PROBE_INTERVAL_MS: u64 = 400;
-/// Сколько ждём ответ VAD, прежде чем считать пайплайн зависшим.
-const VAD_PROBE_TIMEOUT_MS: u64 = 2500;
-/// Насколько свежим должен быть результат VAD, чтобы закрыть по нему фразу.
-/// Запас больше типичных 200 мс инференса: медленный CPU не должен лишать
-/// ассистента возможности когда-либо закончить фразу.
-const VAD_RESULT_MAX_AGE_MS: u64 = 2000;
-/// Минимальный измеренный хвост тишины: у speakrs есть смещение ~0.2 с
-/// (речь в окне заканчивается раньше реального конца), поэтому слишком
-/// маленький порог закрывал бы фразу прямо посреди слова.
-const VAD_MIN_TAIL_SECS: f32 = 0.35;
-/// Жёсткий предел фразы, когда VAD подтверждает, что речь ещё идёт.
-/// Обычный `max_command_duration_secs` — мягкий: на нём фраза не режется,
-/// пока speakrs видит голос.
-const HARD_MAX_COMMAND_SECS: f32 = 30.0;
+/// Предел ожидания результата распознавания. Зависший STT-воркер не должен
+/// оставлять ассистента в состоянии «распознаю» навсегда.
+const STT_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Сколько секунд звука после конца ответа Джарвиса сохраняется как
+/// пре-ролл следующей фразы. Пользователь нередко начинает говорить сразу
+/// после ответа — раньше этот хвост выбрасывался, и начало фразы терялось.
+const POST_SPEAK_KEEP_SECS: f32 = 0.6;
 
 #[derive(PartialEq, Debug, Clone, Copy)]
 enum AppState {
@@ -72,7 +59,7 @@ pub struct EngineHandles {
     pub llm_history: Arc<Mutex<Vec<ChatTurn>>>,
     pub llm: SharedLlm,
     pub events: EventTx,
-    /// Голосовой воркер: запросы VAD/верификации и ответы.
+    /// Голосовой воркер: запросы верификации и ответы.
     pub speaker_tx: std::sync::mpsc::SyncSender<SpeakerQuery>,
     pub speaker_rx: Receiver<SpeakerReply>,
 }
@@ -83,73 +70,21 @@ pub struct SttJob {
 
 pub fn spawn_stt_worker(
     stt: Arc<Mutex<crate::stt::Stt>>,
-    settings: Arc<RwLock<crate::settings::Settings>>,
-    commands: Arc<RwLock<CommandsConfig>>,
 ) -> (SyncSender<SttJob>, Receiver<anyhow::Result<String>>) {
     let (tx, rx) = sync_channel::<SttJob>(2);
     let (out_tx, out_rx) = std::sync::mpsc::channel();
 
     std::thread::spawn(move || {
-        // Словарь Jarvis для beam search: триггерные слова команд.
-        // Пересобирается, когда состав команд меняется (hot-reload config).
-        let mut dict: Option<crate::asr::ctc::JarvisDictionary> = None;
-        let mut dict_len = 0usize;
         while let Ok(job) = rx.recv() {
             let mut stt = stt.lock().unwrap_or_else(|e| e.into_inner());
             let started = Instant::now();
-            let (decoder_name, beam_width, dict_enabled) = {
-                let s = settings.read().unwrap_or_else(|e| e.into_inner());
-                (s.asr_decoder.clone(), s.asr_beam_width, s.asr_dict)
-            };
-            let cmd_len = commands.read().unwrap_or_else(|e| e.into_inner()).commands.len();
-            let res = match decoder_name.as_str() {
-                "ctc" => stt
-                    .model()
-                    .transcribe_with(&job.samples, crate::asr::model::Decoder::CtcGreedy, None)
-                    .map(|t| t.text.trim().to_string()),
-                "ctc_beam" => {
-                    if dict_enabled && cmd_len != dict_len {
-                        let phrases: Vec<String> = commands
-                            .read()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .commands
-                            .iter()
-                            .filter(|c| c.enabled)
-                            .flat_map(|c| {
-                                let mut variants = c.trigger_words.clone();
-                                // Латинские триггеры («premiere pro») ASR пишет
-                                // кириллицей — добавляем русскую форму
-                                // произношения из TextNormalizer.
-                                for w in &c.trigger_words {
-                                    let ru = crate::tts_normalizer::apply_tech_pronunciation(
-                                        &w.to_lowercase(),
-                                    );
-                                    if ru != w.to_lowercase() && !variants.contains(&ru) {
-                                        variants.push(ru);
-                                    }
-                                }
-                                variants
-                            })
-                            .collect();
-                        dict = stt.model().jarvis_dictionary(&phrases).ok();
-                        dict_len = cmd_len;
-                    }
-                    stt.model()
-                        .transcribe_with(
-                            &job.samples,
-                            crate::asr::model::Decoder::CtcBeam {
-                                width: beam_width.max(1),
-                            },
-                            dict.as_ref(),
-                        )
-                        .map(|t| t.text.trim().to_string())
-                }
-                _ => stt.transcribe(&job.samples),
-            };
+            // Одна голова на все сценарии — e2e: пунктуация и регистр.
+            // Командный разбор и wake-матчинг нормализуют текст сами, а
+            // raw-голова остаётся только в диагностическом примере.
+            let res = stt.transcribe(&job.samples);
             let secs = job.samples.len() as f32 / wake::SAMPLE_RATE as f32;
             println!(
-                "📝 STT[{}]: {:.1?} на {:.1} с аудио",
-                decoder_name,
+                "📝 STT[e2e]: {:.1?} на {:.1} с аудио",
                 started.elapsed(),
                 secs
             );
@@ -199,108 +134,8 @@ enum Outcome {
     Followup,
 }
 
-/// Состояние VAD-проверок одной фразы.
-///
-/// Запросы идут асинхронно: аудио-цикл не ждёт инференс speakrs, а лишь
-/// отправляет очередное окно и забирает готовый ответ. Идентификатор
-/// отсекает ответы, пришедшие после сброса фразы.
-struct VadTracker {
-    id: u64,
-    in_flight: bool,
-    probe_started_at: Instant,
-    probe_audio_end_at: Instant,
-    last_probe_at: Instant,
-    /// Измеренный хвост тишины после последней речи в окне, секунд.
-    tail_secs: Option<f32>,
-    /// Момент конца аудио, по которому посчитан `tail_secs`.
-    tail_at: Option<Instant>,
-    /// Хотя бы один запрос завершился успешно — VAD можно доверять.
-    healthy: bool,
-    /// Пайплайн недоступен: движок откатывается на RMS-детекцию.
-    unavailable: bool,
-    /// Подряд идущих ошибок инференса (одна может быть случайной).
-    failures: u8,
-    /// speakrs хоть раз увидел речь в текущей фразе.
-    saw_speech: bool,
-}
-
-impl VadTracker {
-    fn new() -> Self {
-        Self {
-            id: 0,
-            in_flight: false,
-            probe_started_at: Instant::now(),
-            probe_audio_end_at: Instant::now(),
-            // Первый запрос можно отправлять сразу, как только началась речь.
-            last_probe_at: Instant::now() - Duration::from_millis(VAD_PROBE_INTERVAL_MS),
-            tail_secs: None,
-            tail_at: None,
-            healthy: false,
-            unavailable: false,
-            failures: 0,
-            saw_speech: false,
-        }
-    }
-
-    /// Новая фраза: старые ответы становятся невалидными по id.
-    fn reset_phrase(&mut self) {
-        self.id = self.id.wrapping_add(1);
-        self.in_flight = false;
-        self.tail_secs = None;
-        self.tail_at = None;
-        self.saw_speech = false;
-        self.last_probe_at = Instant::now() - Duration::from_millis(VAD_PROBE_INTERVAL_MS);
-    }
-
-    /// Принять ответ VAD. `false` — ответ устарел и к текущей фразе не относится.
-    fn accept(&mut self, result: SpeechProbeResult) -> bool {
-        if result.id != self.id {
-            return false;
-        }
-        self.in_flight = false;
-        self.healthy = true;
-        self.failures = 0;
-        let total = result.total_secs.max(0.0);
-        let Some(end) = result.last_speech_end else {
-            // Речи в окне нет вовсе — хвост тишины равен всему окну.
-            self.tail_secs = Some(total);
-            self.tail_at = Some(self.probe_audio_end_at);
-            return true;
-        };
-        self.saw_speech = true;
-        self.tail_secs = Some((total - end.clamp(0.0, total)).max(0.0));
-        self.tail_at = Some(self.probe_audio_end_at);
-        true
-    }
-
-    /// Ошибка инференса. VAD отключаем только после нескольких подряд:
-    /// одиночный сбой не должен лишать движок VAD до конца сессии.
-    fn note_failure(&mut self) {
-        self.in_flight = false;
-        self.failures = self.failures.saturating_add(1);
-        if self.failures >= 3 {
-            self.unavailable = true;
-            eprintln!("🎙️ VAD speakrs недоступен — завершаю фразы по громкости");
-        }
-    }
-
-    /// VAD уверенно показывает, что после последней речи прошло достаточно тишины.
-    fn confirmed_silence(&self, threshold_secs: f32) -> bool {
-        if self.unavailable {
-            return false;
-        }
-        let (Some(tail), Some(at)) = (self.tail_secs, self.tail_at) else {
-            return false;
-        };
-        // Свежесть важна: старый «хвост тишины» не должен закрыть фразу,
-        // когда пользователь уже снова говорит.
-        at.elapsed() <= Duration::from_millis(VAD_RESULT_MAX_AGE_MS)
-            && tail >= threshold_secs.max(VAD_MIN_TAIL_SECS)
-    }
-}
-
-/// Ждёт вердикт фильтра говорящего с ожидаемым `id`, пропуская ответы VAD
-/// и устаревшие проверки (фоновые проверки перебивания). Таймаут — тоже
+/// Ждёт вердикт фильтра говорящего с ожидаемым `id`, пропуская устаревшие
+/// проверки (фоновые проверки перебивания). Таймаут — тоже
 /// [`Verdict::Unverified`]: при включённом фильтре фраза не проходит без
 /// проверки (fail-closed).
 fn wait_for_verdict(rx: &Receiver<SpeakerReply>, expected_id: u64, timeout: Duration) -> Verdict {
@@ -319,7 +154,6 @@ fn wait_for_verdict(rx: &Receiver<SpeakerReply>, expected_id: u64, timeout: Dura
                 // прошлой реплики): не наш вердикт, ждём свой.
                 continue;
             }
-            Ok(SpeakerReply::Speech(_)) => continue,
             Err(_) => return Verdict::Unverified("фильтр не ответил вовремя"),
         }
     }
@@ -331,15 +165,8 @@ fn wait_for_verdict(rx: &Receiver<SpeakerReply>, expected_id: u64, timeout: Dura
 /// в ложный отказ.
 pub fn say_once(text: &str, h: &EngineHandles) {
     let deadline = Instant::now() + Duration::from_secs(120);
-    let mut guard = h
-        .llm
-        .engine
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    while guard.is_none()
-        && !h.llm.failed.load(Ordering::SeqCst)
-        && Instant::now() < deadline
-    {
+    let mut guard = h.llm.engine.lock().unwrap_or_else(|e| e.into_inner());
+    while guard.is_none() && !h.llm.failed.load(Ordering::SeqCst) && Instant::now() < deadline {
         let (g, _) = h
             .llm
             .condvar
@@ -384,11 +211,7 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
         Arc::clone(&h.llm_cancel),
         Arc::clone(&h.llm_history),
     );
-    crate::schedule::spawn(
-        Arc::clone(&h.llm),
-        h.audio_tx.clone(),
-        h.events.clone(),
-    );
+    crate::schedule::spawn(Arc::clone(&h.llm), h.audio_tx.clone(), h.events.clone());
 
     let (mic_tx, mic_rx) = sync_channel::<Vec<f32>>(128);
 
@@ -397,7 +220,9 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
     // подаёт тишину, поэтому без проверки здесь ассистент «работал» без ушей.
     // Пока доступа нет — показываем системный запрос и событие в UI и ждём;
     // как только пользователь разрешил, микрофон открывается без перезапуска.
-    let (stream, native_sr) = {
+    // Поток держим до конца функции: если cpal::Stream выбросить, микрофон
+    // закроется. Имя с подчёркиванием — нам не нужно его трогать.
+    let (_stream, native_sr) = {
         #[cfg(target_os = "macos")]
         let mut told_user = false;
         let mut first_mic_fail = true;
@@ -440,78 +265,73 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
         }
         opened
     };
-    stream.play().context("Не удалось запустить микрофон.")?;
+    // Поток уже запущен внутри spawn_stream: там же замеряется фактическая
+    // частота кадров (до запуска cpal колбэк не вызывает, и замер был бы
+    // мёртвым кодом).
+
+    // Потоковый ресемплер микрофона: держит состояние фильтра между
+    // чанками, поэтому фаза не рвётся на стыках и в речевую полосу не
+    // складывается 8–24 кГц микрофона (алиасинг). Прежняя обработка
+    // каждого чанка отдельно линейной интерполяцией без фильтра портила
+    // речь именно так, что CTC-модель переставала её узнавать.
+    let mut mic_resampler = crate::resample::Resampler::new(native_sr, wake::SAMPLE_RATE)
+        .context("Не удалось создать ресемплер микрофона")?;
+    let mut mic_resampler_rate = native_sr;
 
     println!("✅ Микрофон запущен и готов к работе");
     println!("💡 Скажи 'Джарвис' для активации...");
 
     let stt = Arc::new(Mutex::new(stt));
-    let (stt_tx, stt_rx) = spawn_stt_worker(
-        Arc::clone(&stt),
-        Arc::clone(&h.settings),
-        Arc::clone(&h.commands),
-    );
+    let (stt_tx, stt_rx) = spawn_stt_worker(Arc::clone(&stt));
 
-    // Модель вакворда нужна только метрическому пути: CTC-детектор работает
-    // по слову-активации и эталона не требует. .rpw (DTW) из пути
-    // распознавания выведен — качать его незачем (в релизе его нет).
-    {
-        let s = h.settings.read().unwrap_or_else(|e| e.into_inner());
-        if !s.wake_detector.eq_ignore_ascii_case("ctc") {
-            let _ = crate::model_fetch::ensure_wakeword(wake::EMBEDDING_REFERENCE);
-        }
-    }
     let mut first_wait = true;
-    let mut det = loop {
-        // Настройки перечитываем на каждом круге: обучение в приложении
-        // (ww_apply) меняет имя модели и порог — подхватываем без перезапуска.
-        let (ww_name, threshold, mode, word, window_ms) = {
+    let det = loop {
+        let (ctc_threshold, word, window_ms) = {
             let s = h.settings.read().unwrap_or_else(|e| e.into_inner());
-            (
-                s.wakeword_model.clone(),
-                s.wake_threshold,
-                s.wake_detector.clone(),
-                s.wake_word.clone(),
-                s.wake_window_ms,
-            )
+            (s.wake_ctc_threshold, s.wake_word.clone(), s.wake_window_ms)
         };
-        match wake::create_engine(&stt, &ww_name, threshold, &mode, &word, window_ms) {
+        match wake::create_engine(&stt, &word, ctc_threshold, window_ms) {
             Ok(det) => break det,
             Err(e) => {
-                let text = format!("{e:#}");
-                // Несовместимый/битый кэш эталона (эталон старого формата с
-                // другого ПК) — лечится перекачкой: удаляем и тянем заново.
-                if text.contains("несовместим") || text.contains("ошибка файла эталона") {
-                    let path = crate::paths::models_dir().join(wake::EMBEDDING_REFERENCE);
-                    if path.exists() {
-                        let _ = std::fs::remove_file(&path);
-                        eprintln!("🔄 Эталон устаревшего формата — перекачиваю");
-                        let _ = crate::model_fetch::ensure_wakeword(wake::EMBEDDING_REFERENCE);
-                    }
-                }
-                let hint = "Открой «Wake Word» в приложении и запиши 3–5 сэмплов фразы — движок подхватит модель сам.";
+                let hint = "Задай wake_word в настройках (settings.toml) и перезапусти.";
                 if first_wait {
                     first_wait = false;
-                    eprintln!("⏳ Модель вакворда не готова: {e:#}. {hint}");
+                    eprintln!("⏳ Wake-детектор не собран: {e:#}. {hint}");
                     let _ = h.events.send(JarvisEvent::Error {
-                        message: format!("Модель вакворда не готова: {e:#}. {hint}"),
+                        message: format!("Wake-детектор не собран: {e:#}. {hint}"),
                     });
                 }
-                // Ждём: файл появится из обучения в приложении или докачки.
+                // Ждём: настройки могут поправить без перезапуска процесса.
                 std::thread::sleep(Duration::from_secs(3));
             }
         }
     };
+    // Детектор считает окно на Metal — отдельным потоком, чтобы цикл
+    // микрофона никогда не ждал GPU (см. wake_worker).
+    let wake_worker = crate::wake_worker::WakeWorker::spawn(det);
 
     let history_capacity = wake::SAMPLE_RATE * HISTORY_BUFFER_SECS;
     let mut audio_history = VecDeque::<f32>::with_capacity(history_capacity);
 
     let mut state = AppState::WaitingForWakeWord;
+    // С какого момента движок ждёт результат распознавания: без предела
+    // времени зависший STT-воркер оставлял ассистента в состоянии
+    // «распознаю» навсегда — ни новое слово, ни перебивание не работали.
+    let mut processing_since: Option<Instant> = None;
     let mut last_score_log = Instant::now();
+    // Последнее распознанное слово: чтобы не писать в журнал одно и то же.
+    let mut last_wake_decoded = String::new();
+    // Когда последний раз писали «фраза услышана, но порог не взят».
+    let mut last_near_miss_log = Instant::now() - Duration::from_secs(1);
     let mut command_buffer = Vec::new();
     let mut followup_deadline: Option<Instant> = None;
+    // Сколько секунд открыто текущее окно прямого слушания (для журнала).
+    let mut listen_window_secs: u64 = 8;
 
     let mut has_speech_started = false;
+    // «Джарвис», услышанный, пока Джарвис думал или говорил: ждём, когда
+    // движок освободится, и тогда отменим текущую работу.
+    let mut wake_pending: Option<(Instant, f32, String)> = None;
     let mut silence_samples = 0;
     // Выдержка тихой речи ниже жёсткого порога: сколько сэмплов подряд
     // выше мягкого порога — после неё фраза начинается.
@@ -551,13 +371,20 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
     let mut barge_owner_until: Option<Instant> = None;
     // Профиль отсутствует: перебивание по чистой энергии (как раньше).
     let mut barge_free_gate = false;
+    // Звук, дождавшийся своей очереди на обработку. Канал микрофона вмещает
+    // 128 чанков по ~85 мс — это ~11 секунд звука. Раньше здесь дропались
+    // старые чанки («свежесть важнее полноты»), но это ломало непрерывность:
+    // окно wake-детектора и запись команды получали дыры, детектор слеп
+    // ровно во время речи. Теперь — сплошной drain без потерь: задержку
+    // ограничивает самопочинка wake-воркера, а цикл движка быстрый (wake
+    // вынесен в отдельный поток).
+    let mut pending_audio: VecDeque<Vec<f32>> = VecDeque::new();
+    // Сколько чанков ждёт обработки — для диагностики в журнал.
+    let mut last_backlog_log = Instant::now();
     // Последний исход диалога был Followup: после конца ответа окно
     // уточнения начинается заново (раньше оно истекало во время речи).
     let mut last_outcome_followup = false;
     let mut rng = rand::thread_rng();
-    // VAD speakrs: пока пользователь говорит, фраза не уходит в STT.
-    let mut vad = VadTracker::new();
-
     let mut last_mic_level_emit = Instant::now() - Duration::from_millis(MIC_LEVEL_INTERVAL_MS);
     let mut mic_held_level = 0.0f32;
 
@@ -571,14 +398,16 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
             let snap = h.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
             match wake::create_engine(
                 &stt,
-                &snap.wakeword_model,
-                snap.wake_threshold,
-                &snap.wake_detector,
                 &snap.wake_word,
+                snap.wake_ctc_threshold,
                 snap.wake_window_ms,
             ) {
                 Ok(d) => {
-                    det = d;
+                    // Предзаполняем окно хвостом pre-roll: свежий детектор
+                    // иначе первые window_ms слеп (буфер копится заново).
+                    let prefill: Vec<f32> =
+                        audio_history.iter().copied().collect();
+                    wake_worker.replace_with_prefill(d, prefill);
                     println!("🔄 Модель wake word обновлена");
                 }
                 Err(e) => eprintln!("❌ Не удалось подменить wake word: {e}"),
@@ -590,14 +419,8 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
             (wake::SAMPLE_RATE as f32 * settings_snap.min_command_duration_secs) as usize;
         let max_command_samples =
             (wake::SAMPLE_RATE as f32 * settings_snap.max_command_duration_secs) as usize;
-        // Пока speakrs слышит речь, мягкий лимит не режет фразу; жёсткий
-        // предел защищает от вечного слушания (шум, музыка, зависший VAD).
-        let hard_max_command_samples = (wake::SAMPLE_RATE as f32
-            * settings_snap.max_command_duration_secs.max(HARD_MAX_COMMAND_SECS))
-            as usize;
         let silence_trigger_samples =
             (wake::SAMPLE_RATE as f32 * settings_snap.silence_timeout_secs) as usize;
-        let vad_window_samples = (wake::SAMPLE_RATE as f32 * VAD_WINDOW_SECS) as usize;
         // Речь короче 0.35 с — почти наверняка щелчок или шумовой всплеск.
         let min_voiced_samples = (wake::SAMPLE_RATE as f32 * 0.25) as usize;
         // Насколько высоко вообще можно поднять порог (чтобы не оглохнуть).
@@ -606,12 +429,11 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
         if h.paused.load(Ordering::SeqCst) {
             let _ = mic_rx.recv_timeout(Duration::from_millis(100));
             command_buffer.clear();
-            det.reset();
+            wake_worker.reset();
             audio_history.clear();
             has_speech_started = false;
             silence_samples = 0;
             voiced_samples = 0;
-            vad.reset_phrase();
             mic_held_level = 0.0;
             let _ = h.events.send(JarvisEvent::AudioLevel {
                 level: 0.0,
@@ -621,22 +443,51 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
         }
 
         if state == AppState::Processing {
+            // Предел ожидания распознавания. Слишком долгое ожидание почти
+            // всегда означает зависший воркер, а не «долгую» фразу.
+            if let Some(since) = processing_since
+                && since.elapsed() > STT_TIMEOUT
+            {
+                eprintln!(
+                    "⚠️ Распознавание не ответило за {:?} — сбрасываю состояние",
+                    STT_TIMEOUT
+                );
+                let _ = h.events.send(JarvisEvent::Error {
+                    message: "Распознавание не ответило — начинаем заново".into(),
+                });
+                processing_since = None;
+                wake_pending = None;
+                state = AppState::WaitingForCommand;
+                command_buffer.clear();
+                has_speech_started = false;
+                silence_samples = 0;
+                voiced_samples = 0;
+                continue;
+            }
             match stt_rx.try_recv() {
-                        Ok(res) => {
-                            state = AppState::WaitingForCommand;
+                Ok(res) => {
+                    state = AppState::WaitingForCommand;
+                    processing_since = None;
 
-                            let text = match res {
-                                Ok(t) => t,
-                                Err(e) => {
-                                    eprintln!("⚠️ Ошибка распознавания: {e}");
-                                    speaker_check_sent = false;
-                                    command_buffer.clear();
-                                    has_speech_started = false;
-                                    silence_samples = 0;
-                                    voiced_samples = 0;
-                                    vad.reset_phrase();
+                    // Пока шло распознавание, пользователь мог снова позвать
+                    // «Джарвис». Это не команда, а новый вызов: старую фразу
+                    // выбрасываем и открываем окно слушания заново.
+                    // Пока шло распознавание, пользователь мог снова позвать
+                    // «Джарвис». Текущую работу отменяем, но уже сказанную
+                    // команду не выбрасываем: она распознана, и пользователь её
+                    // произнёс.
+                    let wake_again = wake_pending.take();
+                    let text = match res {
+                        Ok(t) => t,
+                        Err(e) => {
+                            eprintln!("⚠️ Ошибка распознавания: {e}");
+                            speaker_check_sent = false;
+                            command_buffer.clear();
+                            has_speech_started = false;
+                            silence_samples = 0;
+                            voiced_samples = 0;
 
-                                    if followup_expired_or_none(followup_deadline) {
+                            if followup_expired_or_none(followup_deadline) {
                                 let global_cfg = get_global_config(&h.commands);
                                 let _ = h
                                     .audio_tx
@@ -648,6 +499,54 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                             continue;
                         }
                     };
+
+                    if let Some((_at, score, name)) = wake_again {
+                        eprintln!(
+                            "🎯 Wake word повторно: {} ({:.3}) — отменяю текущую работу",
+                            name, score
+                        );
+                        h.llm_cancel.store(true, Ordering::SeqCst);
+                        h.stop_audio_flag.store(true, Ordering::SeqCst);
+                        let _ = h.audio_tx.send(AudioMessage::Stop);
+                        let _ = h.events.send(JarvisEvent::WakeWordDetected {
+                            name: name.clone(),
+                            score,
+                        });
+                        // Отклик — как при обычном срабатывании.
+                        let global_cfg = get_global_config(&h.commands);
+                        let ack = paths::resolve_data_path(&global_cfg.reply_ack);
+                        let _ = h
+                            .audio_tx
+                            .send(AudioMessage::PlayWav(ack.to_string_lossy().to_string()));
+                        std::thread::sleep(Duration::from_millis(60));
+                        reset_phrase_state(
+                            &mut command_buffer,
+                            &mut has_speech_started,
+                            &mut silence_samples,
+                            &mut voiced_samples,
+                        );
+                        quiet_streak = 0;
+                        speaker_check_sent = false;
+                        while h.speaker_rx.try_recv().is_ok() {}
+                        wake_worker.reset();
+                        audio_history.clear();
+                        // Пустая фраза — просто ждём новую команду. Непустая
+                        // уже сказанная команда выполняется: повторное «Джарвис»
+                        // не должно выбрасывать то, что пользователь просил.
+                        if text.trim().is_empty() {
+                            listen_window_secs = settings_snap.followup_window_secs;
+                            followup_deadline =
+                                Some(Instant::now() + Duration::from_secs(listen_window_secs));
+                            let _ = h.events.send(JarvisEvent::StateChanged {
+                                state: "listening".into(),
+                            });
+                            continue;
+                        }
+                        let _ = h.events.send(JarvisEvent::Log {
+                            message: "«Джарвис» услышан повторно — текущая работа отменена,                                       сказанная команда выполняется"
+                                .into(),
+                        });
+                    }
 
                     // «Распознано» печатаем после вердикта фильтра: иначе в
                     // консоли чужая фраза выглядела принятой, хотя она отброшена.
@@ -670,12 +569,17 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                                 let _ = h.events.send(JarvisEvent::Log {
                                     message: "Посторонний голос на фоне — фраза пропущена".into(),
                                 });
-                                reset_phrase_state(&mut command_buffer, &mut has_speech_started, &mut silence_samples, &mut voiced_samples, &mut vad);
+                                reset_phrase_state(
+                                    &mut command_buffer,
+                                    &mut has_speech_started,
+                                    &mut silence_samples,
+                                    &mut voiced_samples,
+                                );
                                 // Followup закрываем: чужая фраза не продолжение
                                 // диалога с владельцем.
                                 state = AppState::WaitingForWakeWord;
                                 followup_deadline = None;
-                                det.reset();
+                                wake_worker.reset();
                                 audio_history.clear();
                                 continue;
                             }
@@ -685,17 +589,41 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                                 // просьбу повторить вместо молчаливого игнора.
                                 eprintln!("🎙️ Голос не верифицирован ({reason}) — вежливый отказ");
                                 let _ = h.events.send(JarvisEvent::Log {
-                                    message: format!("Голос не верифицирован: {reason} — фраза не принята"),
+                                    message: format!(
+                                        "Голос не верифицирован: {reason} — фраза не принята"
+                                    ),
                                 });
                                 let _ = h.audio_tx.send(AudioMessage::SynthesizeAndPlay(
                                     "Не смог проверить голос. Повтори ещё раз, пожалуйста.".into(),
                                 ));
-                                reset_phrase_state(&mut command_buffer, &mut has_speech_started, &mut silence_samples, &mut voiced_samples, &mut vad);
+                                reset_phrase_state(
+                                    &mut command_buffer,
+                                    &mut has_speech_started,
+                                    &mut silence_samples,
+                                    &mut voiced_samples,
+                                );
                                 state = AppState::WaitingForWakeWord;
                                 followup_deadline = None;
-                                det.reset();
+                                wake_worker.reset();
                                 audio_history.clear();
                                 continue;
+                            }
+                            Verdict::Unavailable(reason) => {
+                                // Проверять нечем (пайплайн не загрузился) —
+                                // фильтр не работает, но фраза проходит.
+                                // Раньше здесь был отказ, и ассистент становился
+                                // глухим навсегда: выйти можно было только
+                                // выключив фильтр в настройках.
+                                if !speaker_hint_spoken {
+                                    speaker_hint_spoken = true;
+                                    println!("🎙️ Фильтр голоса недоступен ({reason}) — пропускаю всё");
+                                    let _ = h.events.send(JarvisEvent::Log {
+                                        message: format!(
+                                            "Фильтр голоса недоступен ({reason}) — проверка отключена"
+                                        ),
+                                    });
+                                }
+                                // Фраза идёт дальше как обычная.
                             }
                             Verdict::NoProfile => {
                                 // Фильтр включён, но образцов нет: пропускаем,
@@ -740,7 +668,6 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                     has_speech_started = false;
                     silence_samples = 0;
                     voiced_samples = 0;
-                    vad.reset_phrase();
 
                     match outcome {
                         Outcome::Wake => {
@@ -748,7 +675,7 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                             followup_deadline = None;
                             last_outcome_followup = false;
                             audio_history.clear();
-                            det.reset();
+                            wake_worker.reset();
                             h.llm_history
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -764,9 +691,9 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                             // иначе фоновый шум держит ассистента в режиме
                             // слушания бесконечно, съедая цикл за циклом.
                             if !noise_input || followup_deadline.is_none() {
-                                followup_deadline = followup_deadline_after(
-                                    settings_snap.followup_window_secs,
-                                );
+                                listen_window_secs = settings_snap.followup_window_secs;
+                                followup_deadline =
+                                    followup_deadline_after(listen_window_secs);
                             }
                             audio_history.clear();
                             let _ = h.events.send(JarvisEvent::StateChanged {
@@ -784,16 +711,42 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
             }
         }
 
-        let chunk = match mic_rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(c) => c,
-            Err(_) => continue,
+        // Догоняем без потерь: пока движок был занят, в канале лежит хвост
+        // звука — забираем ВСЁ. Дропать нельзя: окно wake-детектора и
+        // запись команды получают дыры, детектор слепнет во время речи.
+        while let Ok(newer) = mic_rx.try_recv() {
+            pending_audio.push_back(newer);
+        }
+        if pending_audio.len() > 24 && last_backlog_log.elapsed() > Duration::from_secs(5) {
+            last_backlog_log = Instant::now();
+            eprintln!(
+                "🎤 Отставание микрофона: в очереди {} чанков (движок не успевал)",
+                pending_audio.len()
+            );
+        }
+
+        let chunk = match pending_audio.pop_front() {
+            Some(c) => c,
+            None => match mic_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(c) => c,
+                Err(_) => continue,
+            },
         };
 
-        let chunk_16k = if native_sr != wake::SAMPLE_RATE {
-            resample_audio(&chunk, native_sr, wake::SAMPLE_RATE)
-        } else {
-            chunk
-        };
+        // Ресемплинг с сохранением состояния: без него на стыках чанков
+        // были щелчки, а с линейной интерполяцией без фильтра — алиасинг,
+        // из-за которого CTC-детектор не узнавал активационное слово.
+        if native_sr != mic_resampler_rate {
+            // Сменилось устройство/частота — пересоздаём ресемплер.
+            mic_resampler = crate::resample::Resampler::new(native_sr, wake::SAMPLE_RATE)
+                .unwrap_or_else(|e| {
+                    eprintln!("⚠️ Ресемплер микрофона: {e}");
+                    mic_resampler
+                });
+            mic_resampler_rate = native_sr;
+        }
+        let mut chunk_16k = Vec::with_capacity(chunk.len() * wake::SAMPLE_RATE / native_sr + 64);
+        mic_resampler.process(&chunk, &mut chunk_16k);
 
         // Уровень микрофона летит в UI всегда, даже пока Джарвис говорит или
         // LLM обрабатывает запрос: звук принимается, просто не обрабатывается
@@ -846,7 +799,6 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
             }
             command_buffer.clear();
             has_speech_started = false;
-            vad.reset_phrase();
 
             // --- Перебивание по голосу владельца (speakrs) ---
             // Энергетический трекер даёт «кто-то говорит громче эха»;
@@ -858,47 +810,52 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                 && !barge_free_gate
                 && barge.warmed_up()
                 && barge_probe_id.is_none()
-                && barge_last_probe
-                    .map_or(true, |t| now.duration_since(t) >= Duration::from_millis(BARGE_VERIFY_INTERVAL_MS))
+                && barge_last_probe.map_or(true, |t| {
+                    now.duration_since(t) >= Duration::from_millis(BARGE_VERIFY_INTERVAL_MS)
+                })
                 && barge.ring_secs() >= BARGE_VERIFY_WINDOW_SECS
             {
                 barge_last_probe = Some(now);
-                barge_probe_id = Some(verify_id);
+                // id ставим ТОЛЬКО после успешной отправки: иначе при
+                // переполненной очереди гейта id оставался бы занятым
+                // навсегда, и перебивание по голосу владельца перестало бы
+                // работать до конца сессии.
+                let probe_id = verify_id;
                 verify_id = verify_id.wrapping_add(1);
-                let _ = h.speaker_tx.try_send(SpeakerQuery::Verify {
-                    id: barge_probe_id.unwrap(),
-                    samples: barge.recent_window(BARGE_VERIFY_WINDOW_SECS),
-                    threshold: (settings_snap.speaker_threshold - BARGE_VERIFY_DELTA)
-                        .max(0.4),
-                });
+                if h
+                    .speaker_tx
+                    .try_send(SpeakerQuery::Verify {
+                        id: probe_id,
+                        samples: barge.recent_window(BARGE_VERIFY_WINDOW_SECS),
+                        threshold: (settings_snap.speaker_threshold - BARGE_VERIFY_DELTA).max(0.4),
+                    })
+                    .is_ok()
+                {
+                    barge_probe_id = Some(probe_id);
+                }
             }
 
             // Ответы фоновых проверок: свежий «владелец» открывает окно
             // триггера; «нет профиля» — постоянный пропуск проверки.
             while let Ok(reply) = h.speaker_rx.try_recv() {
-                match reply {
-                    SpeakerReply::Verified { id, verdict } => {
-                        if Some(id) == barge_probe_id {
-                            barge_probe_id = None;
-                            match verdict {
-                                Verdict::Owner => {
-                                    barge_owner_until = Some(
-                                        now + Duration::from_millis(BARGE_OWNER_TTL_MS),
-                                    );
-                                }
-                                Verdict::NoProfile => barge_free_gate = true,
-                                _ => {}
-                            }
+                let SpeakerReply::Verified { id, verdict } = reply;
+                if Some(id) == barge_probe_id {
+                    barge_probe_id = None;
+                    match verdict {
+                        Verdict::Owner => {
+                            barge_owner_until =
+                                Some(now + Duration::from_millis(BARGE_OWNER_TTL_MS));
                         }
-                        // Чужой id — устаревший ответ, пропускаем.
+                        Verdict::NoProfile => barge_free_gate = true,
+                        _ => {}
                     }
-                    SpeakerReply::Speech(_) => {}
                 }
+                // Чужой id — устаревший ответ, пропускаем.
             }
 
             let floor = speech_floor(settings_snap.silence_rms_threshold, noise_floor);
-            let owner_confirmed = barge_free_gate
-                || barge_owner_until.is_some_and(|until| now <= until);
+            let owner_confirmed =
+                barge_free_gate || barge_owner_until.is_some_and(|until| now <= until);
             if owner_confirmed && barge.on_playback_chunk(&chunk_16k, now, floor) {
                 barge_triggered = true;
                 println!("🎤 Перебивание: голос владельца — глушу речь");
@@ -916,11 +873,11 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                 has_speech_started = true;
                 voiced_samples = command_buffer.len();
                 silence_samples = 0;
-                vad.reset_phrase();
+                quiet_streak = 0;
                 state = AppState::WaitingForCommand;
-                followup_deadline = Some(
-                    Instant::now() + Duration::from_secs(settings_snap.followup_window_secs),
-                );
+                listen_window_secs = settings_snap.followup_window_secs;
+                followup_deadline =
+                    Some(Instant::now() + Duration::from_secs(listen_window_secs));
             }
             continue;
         }
@@ -941,6 +898,7 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
             barge_free_gate = false;
             if keep_phrase {
                 while mic_rx.try_recv().is_ok() {}
+                pending_audio.clear();
                 // Хвост эха уже вырезан триггером: пре-ролл фразы важнее
                 // стража, спать нельзя — потеряем кусок живой речи.
                 continue;
@@ -949,16 +907,34 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
             silence_samples = 0;
             voiced_samples = 0;
             command_buffer.clear();
-            vad.reset_phrase();
-            while mic_rx.try_recv().is_ok() {}
-            audio_history.clear();
+            // Хвост не выбрасываем: пользователь нередко начинает говорить
+            // сразу после ответа, и раньше начало его фразы просто
+            // исчезало. Последние POST_SPEAK_KEEP_SECS уходят в пре-ролл
+            // следующей фразы.
+            let mut tail: Vec<f32> = Vec::new();
+            while let Ok(c) = mic_rx.try_recv() {
+                tail.extend_from_slice(&c);
+            }
+            while let Some(c) = pending_audio.pop_back() {
+                tail.extend_from_slice(&c);
+            }
+            let keep = (wake::SAMPLE_RATE as f32 * POST_SPEAK_KEEP_SECS) as usize;
+            if tail.len() > keep {
+                tail.drain(..tail.len() - keep);
+            }
+            for &sample in &tail {
+                if audio_history.len() >= history_capacity {
+                    audio_history.pop_front();
+                }
+                audio_history.push_back(sample);
+            }
             // Ответ закончился: окно уточнения начинается заново, если
             // предыдущая реплика была вопросом владельца (а не шумом).
             if last_outcome_followup
-                && (settings_snap.followup_window_secs > 0
-                    || crate::choice::remaining().is_some())
+                && (settings_snap.followup_window_secs > 0 || crate::choice::remaining().is_some())
             {
-                followup_deadline = followup_deadline_after(settings_snap.followup_window_secs);
+                listen_window_secs = settings_snap.followup_window_secs;
+                followup_deadline = followup_deadline_after(listen_window_secs);
             }
             std::thread::sleep(Duration::from_millis(POST_SPEAK_GUARD_MS));
             audio_history.clear();
@@ -972,9 +948,8 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                 // Пользователь уже говорит: окно прямого слушания больше не
                 // актуально. Не обрываем фразу на полуслове — продлеваем
                 // до конца речи, итог выставит обработка транскрипта.
-                followup_deadline = Some(
-                    Instant::now() + Duration::from_secs(settings_snap.followup_window_secs),
-                );
+                followup_deadline =
+                    Some(Instant::now() + Duration::from_secs(listen_window_secs.max(1)));
             } else if state == AppState::WaitingForCommand {
                 // Ожидающий выбор живёт дольше обычного окна: пока он не
                 // истёк, остаёмся в режиме слушания.
@@ -982,15 +957,22 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                     followup_deadline = Some(Instant::now() + left);
                     continue;
                 }
+                // То же и для отправки сообщения: на вопрос «Кому писать?»
+                // нужно время, а обычное окно слушания короткое.
+                if crate::messaging::is_pending() {
+                    followup_deadline = Some(Instant::now() + Duration::from_secs(30));
+                    continue;
+                }
                 crate::choice::expire();
+                crate::messaging::clear();
                 println!(
                     "🔒 Окно прямого слушания ({} сек) истекло. Переход в режим вакворда.",
-                    settings_snap.followup_window_secs
+                    listen_window_secs
                 );
 
                 state = AppState::WaitingForWakeWord;
                 command_buffer.clear();
-                det.reset();
+                wake_worker.reset();
                 audio_history.clear();
                 h.llm_history
                     .lock()
@@ -1000,7 +982,7 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                 has_speech_started = false;
                 silence_samples = 0;
                 voiced_samples = 0;
-                vad.reset_phrase();
+                quiet_streak = 0;
                 followup_deadline = None;
                 let _ = h.events.send(JarvisEvent::StateChanged {
                     state: "wake_word".into(),
@@ -1012,60 +994,91 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
 
         match state {
             AppState::WaitingForWakeWord => {
-                // Диагностика порога: что «слышит» метрический детектор —
-                // в журнал раз в 2 с (тюнинга ради, в озвучку не идёт).
-                if last_score_log.elapsed() > Duration::from_secs(2)
-                    && let Some(score) = det.last_score()
-                {
-                    last_score_log = Instant::now();
-                    let _ = h.events.send(JarvisEvent::Log {
-                        message: format!("🎯 wake: {score:.3} — {}", det.describe()),
-                    });
-                }
-                if let Some(d) = det.process_16k(&chunk_16k) {
-                    {
-                        eprintln!("🎯 Wake word: {} ({:.3})", d.name, d.score);
-                        let _ = h.events.send(JarvisEvent::WakeWordDetected {
-                            name: d.name.clone(),
-                            score: d.score,
-                        });
+                // Звук отдаём детектору: он считает окно на Metal отдельным
+                // потоком. Здесь мы только кладём звук и забираем готовый
+                // результат — цикл микрофона не ждёт GPU никогда.
+                wake_worker.push_audio(chunk_16k.clone());
 
-                        // Обращение НЕ верифицируем по голосу: проверка короткого
-                        // «Джарвис» по профилю из диктанта отшивала владельца
-                        // (репорт пользователя 2026-11-06). Контракт такой: отклик
-                        // получает всякий, кого признал детектор wake word
-                        // (обучен на образцах владельца), а строгая проверка —
-                        // на фразе ПОСЛЕ обращения; чужая команда там отбрасывается.
+                let reply = wake_worker.take_reply();
 
-                        let global_cfg = get_global_config(&h.commands);
-                        let ack = paths::resolve_data_path(&global_cfg.reply_ack);
-                        let _ = h
-                            .audio_tx
-                            .send(AudioMessage::PlayWav(ack.to_string_lossy().to_string()));
-
-                        // Небольшая пауза, чтобы хвост подтверждающего звука
-                        // не попал в буфер команды. Было 150 мс — это чистая
-                        // задержка перед началом слушания.
-                        std::thread::sleep(Duration::from_millis(60));
-
-                        det.reset();
-                        audio_history.clear();
-
-                        state = AppState::WaitingForCommand;
-                        followup_deadline = Some(
-                            Instant::now()
-                                + Duration::from_secs(settings_snap.followup_window_secs),
-                        );
-
-                        command_buffer.clear();
-                        has_speech_started = false;
-                        silence_samples = 0;
-                        voiced_samples = 0;
-                        vad.reset_phrase();
-                        let _ = h.events.send(JarvisEvent::StateChanged {
-                            state: "listening".into(),
+                // Диагностика: что «слышит» детектор — в журнал. С совпадением
+                // — раз в 2 с; без него (тишина/чужая речь) — раз в 10 с, но
+                // обязательно: без этих строк глухоту детектора не отличить
+                // от мёртвого микрофона (репорт 2026-11-21: «вообще ничего»).
+                if let Some(reply) = reply.as_ref() {
+                    let interval = if reply.score.is_some() { 2 } else { 10 };
+                    if last_score_log.elapsed() > Duration::from_secs(interval) {
+                        last_score_log = Instant::now();
+                        let _ = h.events.send(JarvisEvent::Log {
+                            message: format!(
+                                "🎯 wake: {:?} — {} (расчёт {:?})",
+                                reply.score, reply.diag, reply.elapsed
+                            ),
                         });
                     }
+
+                    // Почти срабатывание: декод изменился, но порог не взят.
+                    // Без этих строк непонятно, каких слов не хватает
+                    // детектору, — журнал показывает только окончательные
+                    // «тишину» и совпадения.
+                    if reply.hit.is_none()
+                        && reply.score.is_some()
+                        && !reply.decoded.is_empty()
+                        && reply.decoded != last_wake_decoded
+                        && last_near_miss_log.elapsed() > Duration::from_secs(2)
+                    {
+                        last_wake_decoded = reply.decoded.clone();
+                        last_near_miss_log = Instant::now();
+                        let _ = h.events.send(JarvisEvent::Log {
+                            message: format!(
+                                "🎯 wake почти: «{}» (порог {:.3}, счёт {:?})",
+                                reply.decoded, reply.threshold, reply.score
+                            ),
+                        });
+                    }
+                }
+
+                if let Some(d) = reply.and_then(|r| r.hit) {
+                    eprintln!("🎯 Wake word: {} ({:.3})", d.name, d.score);
+                    last_wake_decoded.clear();
+                    let _ = h.events.send(JarvisEvent::WakeWordDetected {
+                        name: d.name.clone(),
+                        score: d.score,
+                    });
+
+                    // Обращение НЕ верифицируем по голосу: проверка короткого
+                    // «Джарвис» по профилю из диктанта отшивала владельца
+                    // (репорт пользователя 2026-11-06). Контракт такой: отклик
+                    // получает всякий, кого признал детектор wake word
+                    // (обучен на образцах владельца), а строгая проверка —
+                    // на фразе ПОСЛЕ обращения; чужая команда там отбрасывается.
+
+                    let global_cfg = get_global_config(&h.commands);
+                    let ack = paths::resolve_data_path(&global_cfg.reply_ack);
+                    let _ = h
+                        .audio_tx
+                        .send(AudioMessage::PlayWav(ack.to_string_lossy().to_string()));
+
+                    // Небольшая пауза, чтобы хвост подтверждающего звука
+                    // не попал в буфер команды.
+                    std::thread::sleep(Duration::from_millis(60));
+
+                    wake_worker.reset();
+                    audio_history.clear();
+
+                    state = AppState::WaitingForCommand;
+                    listen_window_secs = settings_snap.followup_window_secs;
+                    followup_deadline =
+                        Some(Instant::now() + Duration::from_secs(listen_window_secs));
+
+                    command_buffer.clear();
+                    has_speech_started = false;
+                    silence_samples = 0;
+                    voiced_samples = 0;
+                    quiet_streak = 0;
+                    let _ = h.events.send(JarvisEvent::StateChanged {
+                        state: "listening".into(),
+                    });
                 }
             }
 
@@ -1076,8 +1089,7 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                 let speech_floor = speech_floor(settings_snap.silence_rms_threshold, noise_floor);
                 // Мягкий порог старта: тихая речь (тише жёсткого порога, но
                 // заметно выше фона) начинает фразу после короткой выдержки —
-                // мусор до конца отсекает VAD speakrs (он нейронный и тихую
-                // речь видит) и лимит минимальной фразы.
+                // мусор, пролезший через него, отсекает лимит минимальной фразы.
                 let start_floor = quiet_start_floor(
                     speech_floor,
                     noise_floor,
@@ -1089,7 +1101,6 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                     voiced_samples += chunk_16k.len();
                     if !has_speech_started {
                         has_speech_started = true;
-                        vad.reset_phrase();
                         let hist_len = audio_history.len();
                         let take_samples = hist_len.min(preroll_samples);
                         if take_samples > 0 {
@@ -1098,17 +1109,12 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                         }
                     }
                     silence_samples = 0;
-                    // Громкий звук после паузы отменяет старый вердикт VAD:
-                    // пользователь мог продолжить фразу.
-                    vad.tail_secs = None;
-                    vad.tail_at = None;
                 } else if !has_speech_started && chunk_rms >= start_floor {
                     // Тихая речь: копим выдержку, затем начинаем фразу.
                     quiet_streak += chunk_16k.len();
                     if quiet_streak >= (QUIET_START_SECS * wake::SAMPLE_RATE as f32) as usize {
                         quiet_streak = 0;
                         has_speech_started = true;
-                        vad.reset_phrase();
                         let hist_len = audio_history.len();
                         let take_samples = hist_len.min(preroll_samples);
                         if take_samples > 0 {
@@ -1126,8 +1132,8 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                         noise_floor = update_noise_floor(noise_floor, chunk_rms, noise_ceiling);
                     }
                     if has_speech_started {
-                        // Считаем реальную тишину. Это только запасной путь:
-                        // пока speakrs видит речь, фразу не закрываем.
+                        // Считаем реальную тишину. Отдельного детектора речи
+                        // в движке нет: фразу закрывает только пауза.
                         silence_samples += chunk_16k.len();
                     }
                 }
@@ -1135,82 +1141,24 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                 if has_speech_started {
                     command_buffer.extend_from_slice(&chunk_16k);
 
-                    // Ответы VAD не блокируют аудио-цикл: отправляем окно,
-                    // а результат забираем, когда воркер его посчитает.
-                    while let Ok(reply) = h.speaker_rx.try_recv() {
-                        match reply {
-                            SpeakerReply::Speech(Some(result)) => {
-                                vad.accept(result);
-                            }
-                            SpeakerReply::Speech(None) => vad.note_failure(),
-                            // Вердикт фильтра от прошлой фразы: текущая его не ждёт.
-                            SpeakerReply::Verified { .. } => {}
-                        }
-                    }
+                    // Вердикт фильтра от прошлой фразы: текущая его не ждёт —
+                    // ответ вычитываем и выбрасываем.
+                    while h.speaker_rx.try_recv().is_ok() {}
 
-                    // Очередное окно на проверку. Один запрос в полёте:
-                    // воркер не копит очередь, а свежесть важнее частоты.
-                    if !vad.unavailable
-                        && !vad.in_flight
-                        && vad.last_probe_at.elapsed()
-                            >= Duration::from_millis(VAD_PROBE_INTERVAL_MS)
-                    {
-                        let take = command_buffer.len().min(vad_window_samples);
-                        if take > 0 {
-                            let start = command_buffer.len() - take;
-                            vad.id = vad.id.wrapping_add(1);
-                            let query = SpeakerQuery::SpeechProbe {
-                                id: vad.id,
-                                samples: command_buffer[start..].to_vec(),
-                            };
-                            if h.speaker_tx.try_send(query).is_ok() {
-                                vad.in_flight = true;
-                                vad.probe_started_at = now;
-                                vad.probe_audio_end_at = now;
-                                vad.last_probe_at = now;
-                            }
-                        }
-                    }
-
-                    // Зависший инференс не должен держать фразу вечно.
-                    if vad.in_flight
-                        && now.duration_since(vad.probe_started_at)
-                            > Duration::from_millis(VAD_PROBE_TIMEOUT_MS)
-                    {
-                        eprintln!(
-                            "🎙️ VAD speakrs не ответил за {VAD_PROBE_TIMEOUT_MS} мс"
-                        );
-                        vad.note_failure();
-                    }
-
+                    // Конец фразы — по тишине: сколько секунд подряд звук ниже
+                    // порога речи (silence_timeout_secs), либо исчерпан лимит
+                    // длины фразы.
                     let reached_max = command_buffer.len() >= max_command_samples;
-                    let reached_hard_max = command_buffer.len() >= hard_max_command_samples;
-                    // Первый ответ VAD ещё в пути — не решаем по старой
-                    // RMS-логике, иначе тихая речь оборвётся до проверки.
-                    let vad_pending = vad.in_flight && !vad.healthy && !vad.unavailable;
-                    // Пока VAD здоров, пауза посреди предложения не закрывает
-                    // фразу: нужен подтверждённый хвост тишины speakrs.
-                    let endpoint = if vad.healthy && !vad.unavailable {
-                        vad.confirmed_silence(settings_snap.silence_timeout_secs)
-                            || reached_hard_max
-                    } else if vad_pending {
-                        false
-                    } else {
-                        silence_samples >= silence_trigger_samples || reached_max
-                    };
+                    let endpoint = silence_samples >= silence_trigger_samples || reached_max;
 
                     if endpoint {
                         // Мало и буфера, и собственно речи — это шум, а не фраза.
-                        // VAD, увидевший речь, отменяет проверку по громкости:
-                        // тихую речь RMS может недосчитать.
-                        let too_quiet =
-                            voiced_samples < min_voiced_samples && !vad.saw_speech;
+                        let too_quiet = voiced_samples < min_voiced_samples;
                         if command_buffer.len() < min_command_samples || too_quiet {
                             command_buffer.clear();
                             has_speech_started = false;
                             silence_samples = 0;
                             voiced_samples = 0;
-                            vad.reset_phrase();
                             continue;
                         }
 
@@ -1256,9 +1204,11 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                         }
 
                         state = AppState::Processing;
+                        processing_since = Some(Instant::now());
+                        // Детектору звук больше не нужен: очередь чистим,
+                        // чтобы он не выстрелил старым окном после ответа.
+                        wake_worker.reset();
                         barge_preroll_samples = 0;
-                        // Фраза ушла в STT: ответы VAD на неё больше не нужны.
-                        vad.reset_phrase();
                         // Сообщаем UI, что фраза закончилась и пошла обработка.
                         // Без этого события интерфейс узнавал о работе только
                         // от llm_status, и пауза на распознавание выглядела
@@ -1270,7 +1220,26 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                 }
             }
 
-            AppState::Processing => {}
+            AppState::Processing => {
+                // Джарвис думает или говорит — но он всё равно слушает: если
+                // пользователь снова сказал «Джарвис», запомним это и отменим
+                // текущую работу, как только движок освободится. Пока Джарвис
+                // говорит (эхо в микрофоне) — не реагируем.
+                wake_worker.push_audio(chunk_16k.clone());
+                let reply = wake_worker.take_reply();
+                if let Some(d) = reply.and_then(|r| r.hit)
+                    && !h.is_speaking.load(Ordering::SeqCst)
+                {
+                    eprintln!(
+                        "🎯 «Джарвис» услышан во время работы ({:.3}) — отменим текущий ответ",
+                        d.score
+                    );
+                    let _ = h.events.send(JarvisEvent::Log {
+                        message: "«Джарвис» услышан во время работы — отменяю текущий ответ".into(),
+                    });
+                    wake_pending = Some((Instant::now(), d.score, d.name));
+                }
+            }
         }
     }
 }
@@ -1440,13 +1409,11 @@ fn reset_phrase_state(
     has_speech_started: &mut bool,
     silence_samples: &mut usize,
     voiced_samples: &mut usize,
-    vad: &mut VadTracker,
 ) {
     command_buffer.clear();
     *has_speech_started = false;
     *silence_samples = 0;
     *voiced_samples = 0;
-    vad.reset_phrase();
 }
 
 /// Сегмент для проверки голоса: без пре-ролла перебивания. Префикс фразы,
@@ -1454,7 +1421,12 @@ fn reset_phrase_state(
 /// колонок — смешанный эмбеддинг не дотягивал до порога, и владелец
 /// получал «Посторонний голос». STT при этом видит всю фразу целиком.
 /// Чистого хвоста меньше минимума — возвращаем всё (решение за фильтром).
-fn verify_slice<'a>(padded: &'a [f32], pad: usize, preroll: usize, min_samples: usize) -> &'a [f32] {
+fn verify_slice<'a>(
+    padded: &'a [f32],
+    pad: usize,
+    preroll: usize,
+    min_samples: usize,
+) -> &'a [f32] {
     let start = pad.saturating_add(preroll);
     if start < padded.len() && padded.len() - start >= min_samples {
         &padded[start..]
@@ -1481,7 +1453,10 @@ const QUIET_START_SECS: f32 = 0.35;
 fn quiet_start_floor(speech_floor: f32, noise_floor: f32, threshold: f32) -> f32 {
     let by_noise = noise_floor * 1.2;
     let by_setting = threshold * 0.5;
-    speech_floor.min(by_noise).max(by_setting).max(noise_floor * 1.05)
+    speech_floor
+        .min(by_noise)
+        .max(by_setting)
+        .max(noise_floor * 1.05)
 }
 
 // --- Усиление тихой фразы (AGC) ---
@@ -1570,7 +1545,9 @@ fn try_screen_question(text: &str, h: &EngineHandles) -> Option<Outcome> {
     // с модулем автоматизации.
     println!("👀 Вопрос про экран: модель зрения удалена — честный отказ");
     let reply = "Смотреть экран я пока не умею: модель зрения убрали. Могу выполнять команды вслепую — скажи, что сделать.";
-    let _ = h.audio_tx.send(AudioMessage::SynthesizeAndPlay(reply.into()));
+    let _ = h
+        .audio_tx
+        .send(AudioMessage::SynthesizeAndPlay(reply.into()));
     let _ = h.events.send(JarvisEvent::Reply { text: reply.into() });
     Some(Outcome::Followup)
 }
@@ -1694,6 +1671,76 @@ fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> Outco
         | crate::choice::ChoiceResolution::NotPending => {}
     }
 
+    // Отправка сообщения ждёт недостающих данных: «Кому писать?» → «Что
+    // написать?» → отправлено. Диалог детерминированный: модель тут не
+    // нужна, она бы потеряла шаг или выдумала имя.
+    match crate::messaging::accept(text) {
+        crate::messaging::Reply::Cancelled => {
+            llm::speak(&h.audio_tx, &h.events, "Отменил отправку.");
+            return Outcome::Followup;
+        }
+        crate::messaging::Reply::Need(missing) => {
+            llm::speak(&h.audio_tx, &h.events, missing.question());
+            return Outcome::Followup;
+        }
+        crate::messaging::Reply::Ready {
+            channel,
+            contact,
+            text: body,
+        } => {
+            let outcome = match crate::messaging::send(channel, &contact, &body) {
+                Ok(msg) => msg,
+                Err(reason) => format!("Не отправил: {reason}"),
+            };
+            println!("💬 {outcome}");
+            llm::speak(&h.audio_tx, &h.events, &outcome);
+            return Outcome::Followup;
+        }
+        crate::messaging::Reply::Choose { candidates } => {
+            // На имя откликнулось несколько контактов: предлагаем варианты
+            // с номерами — столько, сколько нашлось.
+            let list = candidates
+                .iter()
+                .enumerate()
+                .map(|(index, name)| format!("{} — {name}", index + 1))
+                .collect::<Vec<_>>()
+                .join("; ");
+            let prompt = format!(
+                "На это имя откликнулось несколько контактов: {list}. Кому писать? Скажите номер или имя."
+            );
+            let options: Vec<crate::choice::ChoiceOption> = candidates
+                .iter()
+                .enumerate()
+                .map(|(index, name)| {
+                    crate::choice::ChoiceOption::new(format!("{} — {name}", index + 1))
+                })
+                .collect();
+            let picked = candidates.clone();
+            crate::choice::offer_unlimited(
+                prompt.clone(),
+                options,
+                h.audio_tx.clone(),
+                h.events.clone(),
+                move |index| {
+                    let Some(name) = picked.get(index) else {
+                        return crate::choice::ChoiceActionResult::fail("Такого контакта уже нет");
+                    };
+                    if crate::messaging::set_contact(name) {
+                        crate::choice::ChoiceActionResult::ok(
+                            crate::messaging::Missing::Text.question(),
+                        )
+                    } else {
+                        crate::choice::ChoiceActionResult::fail("Время вышло — начнём заново")
+                    }
+                },
+            );
+            println!("👥 Несколько контактов: {list}");
+            llm::speak(&h.audio_tx, &h.events, &prompt);
+            return Outcome::Followup;
+        }
+        crate::messaging::Reply::NotPending => {}
+    }
+
     // Шутка берётся из локальной базы: не зависит от сети и модели.
     if crate::jokes::is_joke_request(text) {
         match crate::jokes::tell() {
@@ -1733,6 +1780,15 @@ fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> Outco
         return Outcome::Followup;
     }
 
+    // Точная арифметика — мгновенно и всегда верно, до роутера и LLM:
+    // «сколько будет 128*46», «15% от 2400». Модель 2B в арифметике
+    // ошибается, поэтому считаем сами.
+    if let Some(answer) = crate::calc::math_answer(text) {
+        println!("🧮 {}", answer.speech);
+        llm::speak(&h.audio_tx, &h.events, &answer.speech);
+        return Outcome::Followup;
+    }
+
     // Джарвис только что спросил «задача выполнена?» — короткий ответ закрывает
     // галочку, не уходя в LLM.
     if crate::tasks::expecting_done()
@@ -1763,7 +1819,9 @@ fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> Outco
         .clone();
     if let Some(social_reply) = match_quick_social_response(text, &name) {
         println!("⚡ Социальный ответ: \"{}\"", social_reply);
-        let _ = h.audio_tx.send(AudioMessage::SynthesizeAndPlay(social_reply));
+        let _ = h
+            .audio_tx
+            .send(AudioMessage::SynthesizeAndPlay(social_reply));
         return Outcome::Followup;
     }
 
@@ -1830,30 +1888,69 @@ fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> Outco
         // Исполнение сначала, звук-подтверждение после и только при успехе:
         // раньше звук стоял ДО execute_command, и ошибка url/path/command
         // звучала как успех.
-        let ok = execute_command(
-            &cmd,
-            text,
-            &h.audio_tx,
-            &h.events,
-            &h.llm,
-            Arc::clone(&h.llm_cancel),
-            Arc::clone(&h.llm_history),
-            &err_path,
-        );
-        if ok {
-            let sound_num = rng.gen_range(1..=4);
-            let sound_path = paths::resolve_data_path(
-                &global_cfg
-                    .reply_success
-                    .replace("{}", &sound_num.to_string()),
-            );
-            let _ = h.audio_tx.send(AudioMessage::PlayWav(
-                sound_path.to_string_lossy().to_string(),
-            ));
-        } else {
+        //
+        // Команда выполняется в отдельном потоке: она умеет ждать до 30 с
+        // (сеть, shell, приложение). На потоке движка это означало, что
+        // микрофон не читался, wake-детектор не получал звук, а команда
+        // «отмена»/«стоп» не доходила: ассистент выглядел зависшим.
+        let cmd_for_thread = cmd.clone();
+        let text_for_thread = text.to_string();
+        let audio_tx = h.audio_tx.clone();
+        let events = h.events.clone();
+        let llm = Arc::clone(&h.llm);
+        let llm_cancel = Arc::clone(&h.llm_cancel);
+        let llm_history = Arc::clone(&h.llm_history);
+        let err_path_for_thread = err_path.clone();
+        let success_template = global_cfg.reply_success.clone();
+        let spawned = std::thread::Builder::new()
+            .name("command-runner".into())
+            .spawn(move || {
+                let ok = execute_command(
+                    &cmd_for_thread,
+                    &text_for_thread,
+                    &audio_tx,
+                    &events,
+                    &llm,
+                    llm_cancel,
+                    llm_history,
+                    &err_path_for_thread,
+                );
+                if ok {
+                    // Звук подтверждения выбирается уже в потоке команды:
+                    // генератор случайных чисел живёт в своём потоке.
+                    let sound_num = rand::thread_rng().gen_range(1..=4);
+                    let sound_path = paths::resolve_data_path(
+                        &success_template.replace("{}", &sound_num.to_string()),
+                    );
+                    let _ = audio_tx.send(AudioMessage::PlayWav(
+                        sound_path.to_string_lossy().to_string(),
+                    ));
+                } else {
+                    let _ = audio_tx.send(AudioMessage::PlayWav(err_path_for_thread));
+                }
+            });
+        if spawned.is_err() {
+            eprintln!("⚠️ Не удалось запустить поток выполнения команды");
             let _ = h.audio_tx.send(AudioMessage::PlayWav(err_path));
         }
         return Outcome::Followup;
+    }
+
+    // «Замолчи» (и «стоп», «тише») — локальная остановка речи и диалога.
+    // Такие фразы нельзя отдавать модели: она отвечает tool-блоком
+    // (\"<tool>{\"name\":\"stop\"}</tool>\"), который парсер не понимает, —
+    // пользователь слышит мусор вместо тишины.
+    if crate::commands::is_silence_request(text) {
+        h.stop_audio_flag.store(true, Ordering::SeqCst);
+        h.llm_cancel.store(true, Ordering::SeqCst);
+        // Останавливаем и автоматизацию экрана: цикл встаёт между действиями.
+        crate::auto::request_cancel();
+        let _ = h.audio_tx.send(AudioMessage::Stop);
+        let _ = h.events.send(JarvisEvent::CommandMatched {
+            name: "замолчать".to_string(),
+        });
+        println!("🤫 Замолчал.");
+        return Outcome::Wake;
     }
 
     let prompt = clean_wakewords_and_prompt(text);
@@ -1916,14 +2013,19 @@ fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> Outco
             (t.contains("читай дальше")
                 || t.contains("продолжай читат")
                 || t.contains("читай еще")
-                || t.split_whitespace().all(|w| w == "дальше" || w == "пожалуйста")
+                || t.split_whitespace()
+                    .all(|w| w == "дальше" || w == "пожалуйста")
                     && !t.is_empty())
                 && crate::web::last_article_title().is_some()
         };
         if wants_more {
             match crate::web::next_article_chunk() {
                 Some(chunk) => {
-                    println!("📖 Читаю дальше ({}, символов осталось: {})", chunk.chars().count(), crate::web::article_remaining());
+                    println!(
+                        "📖 Читаю дальше ({}, символов осталось: {})",
+                        chunk.chars().count(),
+                        crate::web::article_remaining()
+                    );
                     llm::speak(&h.audio_tx, &h.events, &chunk);
                 }
                 None => {
@@ -1990,7 +2092,10 @@ fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> Outco
                 let st = h.settings.read().unwrap_or_else(|e| e.into_inner());
                 st.weather_city.clone()
             };
-            println!("🌤 Погода: город «{}»", city.as_deref().unwrap_or(&default_city));
+            println!(
+                "🌤 Погода: город «{}»",
+                city.as_deref().unwrap_or(&default_city)
+            );
             let audio_tx = h.audio_tx.clone();
             let events = h.events.clone();
             let llm_cancel = Arc::clone(&h.llm_cancel);
@@ -2096,7 +2201,9 @@ fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> Outco
             return Outcome::Followup;
         }
 
-        println!("🤖 Вопрос к LLM: \"{}\"", prompt);
+        // Лог «Вопрос к LLM» печатается в llm::ask — там, где модель
+        // действительно понадобилась. Детерминированный план («отправь
+        // сообщение») до модели не доходит, и лог должен говорить правду.
 
         if h.settings
             .read()
@@ -2214,11 +2321,7 @@ mod vad_tests {
         let now = Instant::now();
         let quiet = vec![0.01f32; 1600];
         for i in 0..30 {
-            assert!(!barge.on_playback_chunk(
-                &quiet,
-                now + Duration::from_millis(i * 100),
-                0.018
-            ));
+            assert!(!barge.on_playback_chunk(&quiet, now + Duration::from_millis(i * 100), 0.018));
         }
         // После срабатывания повторный триггер в cooldown невозможен.
         barge.cooldown_until = Some(now + Duration::from_secs(5));
@@ -2233,11 +2336,7 @@ mod vad_tests {
         let now = Instant::now();
         let loud = vec![0.3f32; 1600];
         for i in 0..30 {
-            assert!(!barge.on_playback_chunk(
-                &loud,
-                now + Duration::from_millis(i * 100),
-                0.018
-            ));
+            assert!(!barge.on_playback_chunk(&loud, now + Duration::from_millis(i * 100), 0.018));
         }
         assert!(!barge.triggered);
     }
@@ -2274,7 +2373,10 @@ mod vad_tests {
         );
 
         // Без перебивания срез = фраза с хвостовым паддингом (без ведущего).
-        assert_eq!(verify_slice(&padded, pad, 0, RATE).len(), padded.len() - pad);
+        assert_eq!(
+            verify_slice(&padded, pad, 0, RATE).len(),
+            padded.len() - pad
+        );
     }
 
     #[test]
@@ -2338,90 +2440,6 @@ mod vad_tests {
         assert_eq!(speech_floor(threshold, floor), threshold);
         // Обычная речь проходит с большим запасом.
         assert!(0.15 > speech_floor(threshold, floor));
-    }
-
-    #[test]
-    fn vad_confirms_tail_silence() {
-        let mut vad = VadTracker::new();
-        vad.reset_phrase();
-        let id = vad.id;
-        assert!(vad.accept(SpeechProbeResult {
-            id,
-            total_secs: 1.5,
-            last_speech_end: Some(0.7),
-        }));
-        assert!(vad.saw_speech);
-        // Хвост 0.8 с — речь закончилась, фразу можно закрывать.
-        assert!(vad.confirmed_silence(0.6));
-    }
-
-    #[test]
-    fn vad_keeps_phrase_while_speech_reaches_window_end() {
-        let mut vad = VadTracker::new();
-        vad.reset_phrase();
-        let id = vad.id;
-        // Модель обычно заканчивает сегмент за ~0.2 с до конца окна даже
-        // при непрерывной речи: это смещение, а не тишина.
-        assert!(vad.accept(SpeechProbeResult {
-            id,
-            total_secs: 1.5,
-            last_speech_end: Some(1.3),
-        }));
-        assert!(!vad.confirmed_silence(0.2));
-    }
-
-    #[test]
-    fn vad_ignores_stale_reply() {
-        let mut vad = VadTracker::new();
-        vad.reset_phrase();
-        let id = vad.id;
-        vad.reset_phrase();
-        assert!(!vad.accept(SpeechProbeResult {
-            id,
-            total_secs: 1.5,
-            last_speech_end: Some(0.1),
-        }));
-        assert!(vad.tail_secs.is_none());
-    }
-
-    #[test]
-    fn vad_no_speech_means_full_window_of_silence() {
-        let mut vad = VadTracker::new();
-        vad.reset_phrase();
-        let id = vad.id;
-        assert!(vad.accept(SpeechProbeResult {
-            id,
-            total_secs: 1.5,
-            last_speech_end: None,
-        }));
-        assert!(!vad.saw_speech);
-        assert_eq!(vad.tail_secs, Some(1.5));
-        assert!(vad.confirmed_silence(0.6));
-    }
-
-    #[test]
-    fn vad_disables_after_three_failures() {
-        let mut vad = VadTracker::new();
-        vad.note_failure();
-        vad.note_failure();
-        assert!(!vad.unavailable);
-        vad.note_failure();
-        assert!(vad.unavailable);
-    }
-
-    #[test]
-    fn verdict_waits_through_stale_vad_replies() {
-        let (tx, rx) = std::sync::mpsc::channel();
-        tx.send(SpeakerReply::Speech(None)).unwrap();
-        tx.send(SpeakerReply::Verified {
-            id: 7,
-            verdict: Verdict::Stranger,
-        })
-        .unwrap();
-        assert_eq!(
-            wait_for_verdict(&rx, 7, Duration::from_millis(100)),
-            Verdict::Stranger
-        );
     }
 
     #[test]
@@ -2489,4 +2507,3 @@ mod vad_tests {
         assert!(!is_screen_question("открой ютуб"));
     }
 }
-

@@ -63,7 +63,7 @@ pub fn b64(s: &str) -> String {
     out
 }
 
-fn ps_command(script: &str) -> Command {
+pub(crate) fn ps_command(script: &str) -> Command {
     let full = format!(
         "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;$ErrorActionPreference='Stop';{script}"
     );
@@ -81,7 +81,7 @@ fn ps_command(script: &str) -> Command {
 
 /// Выполняет PowerShell и возвращает stdout. Всё, что не уложилось в код 0
 /// или напечатало пустоту при явной ошибке, — Err с человеческой причиной.
-fn ps_run(script: &str) -> Result<String, String> {
+pub(crate) fn ps_run(script: &str) -> Result<String, String> {
     let out = ps_command(script)
         .output()
         .map_err(|e| format!("powershell недоступен: {e}"))?;
@@ -867,7 +867,7 @@ $m | ForEach-Object {{ $null = $_.WmiSetBrightness(1, {percent}) }};
 }
 
 pub fn screenshot() -> Option<String> {
-    let path = crate::tools::temp_path("jarvis_screenshot.png");
+    let path = crate::paths::temp_path("jarvis_screenshot.png");
     // Старый файл не должен сойти за свежий снимок.
     let _ = std::fs::remove_file(&path);
     let script = format!(
@@ -963,6 +963,12 @@ pub fn send_message(to: &str, _text: &str) -> Result<String, String> {
     Err(format!(
         "Отправка сообщений через системное приложение не поддерживается на Windows ({to})"
     ))
+}
+
+/// Контактов, которым можно написать, на Windows нет: «Сообщения» — это
+/// macOS. Писать можно только в Telegram.
+pub fn known_contacts() -> Vec<String> {
+    Vec::new()
 }
 
 pub fn add_note(_title: &str, _body: &str) -> Result<String, String> {

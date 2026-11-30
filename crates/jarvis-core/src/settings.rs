@@ -7,6 +7,23 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
+/// Пресеты фразы-активации: (подпись в интерфейсе, значение в
+/// настройках). Одно слово — самый короткий якорь: фраза помещается в окно
+/// детектора даже при быстром темпе, а fuzzy-матч успевает увидеть начало
+/// слова и сработать, пока фраза ещё не договорена.
+pub const WAKE_PHRASES: &[(&str, &str)] = &[
+    ("Джарвис", "джарвис"),
+    ("Компьютер", "компьютер"),
+    ("Эй, Джарвис", "эй джарвис"),
+];
+
+/// Совпадают ли две записи фразы-активации (без учёта регистра и краёв).
+/// Нужна интерфейсу, чтобы подсветить активный пресет: в настройках фраза
+/// может лежать в любом регистре.
+pub fn same_wake_phrase(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(default)]
 pub struct Settings {
@@ -23,31 +40,31 @@ pub struct Settings {
     pub max_command_duration_secs: f32,
     /// Окно прямого слушания после wake word/команды.
     pub followup_window_secs: u64,
+    /// Сколько секунд ждём НАЧАЛА команды после фразы-активации.
+    ///
+    /// Короткое окно: если пользователь не начал говорить, движок
+    /// возвращается в режим активации. Иначе второе «Джарвис» подряд
+    /// уходило в команду и терялось.
+    pub command_start_window_secs: f32,
 
     // --- Wake word ---
-    /// Порог срабатывания детектора RustPotter.
-    pub wake_threshold: f32,
-    /// Имя файла активной модели wake word внутри `models/`.
-    pub wakeword_model: String,
-    /// Детектор wake word: "ctc" — по CTC-постерам ASR-модели (любое
-    /// слово-активация, дикторонезависимо, эталон не нужен),
-    /// "metric" — метрический, по облаку эмбеддингов (эталон .jref).
+    /// Имя детектора wake word: оставлено для совместимости настроек.
+    /// Активный детектор один — по эмиссиям GigaAM-v4 RNN-T (см. wake_ctc).
     pub wake_detector: String,
-    /// Слово-активация для CTC-детектора (в любом регистре).
+    /// Фраза-активация (в любом регистре): «эй джарвис».
     pub wake_word: String,
-    /// Длина окна CTC-детектора, мс: окно должно накрывать фразу целиком.
-    /// Подбирается автоматически при генерации фразы.
+    /// ПОТОЛОК длины окна детектора, мс. Окно идёт за речью: его начало —
+    /// начало текущей речи, поэтому фраза накрывается целиком при любом
+    /// темпе; это значение ограничивает окно сверху (очень длинное окно
+    /// не успевает считаться в реальном времени).
     pub wake_window_ms: usize,
+    /// Порог детектора: средний лог-постер совпадения (0 — модель уверена
+    /// на 100%). Меньше (глубже в минус) — строже; выше — чувствительнее.
+    pub wake_ctc_threshold: f32,
 
-    // --- STT (FastConformer) ---
-    /// Декодер ASR: "rnnt" — транзьюсер жадно (по умолчанию, точнее),
-    /// "ctc" — CTC жадно, "ctc_beam" — CTC beam search со словарём Jarvis.
-    pub asr_decoder: String,
-    /// Ширина луча для "ctc_beam".
-    pub asr_beam_width: usize,
-    /// Словарь Jarvis для beam search: названия приложений и команд из
-    /// commands.toml повышают точность их распознавания.
-    pub asr_dict: bool,
+    // --- STT (GigaAM-v4 RNN-T) ---
+    // Голова декодера одна — e2e (пунктуация и регистр). Настройки выбора
+    // головы больше нет: командный разбор и wake-матчинг нормализуют текст.
 
     // --- LLM ---
     /// Бэкенд LLM: "uzu" — движок Mirai на Metal (только macOS, модель
@@ -83,6 +100,10 @@ pub struct Settings {
     /// Идентификатор каталога Яндекс.Облака (только для пресета "yandex"):
     /// из него собирается URI модели `gpt://<каталог>/<модель>/latest`.
     pub api_folder_id: String,
+    /// Scope GigaChat (только пресет "gigachat"): тип доступа к API.
+    /// Физлицу — `GIGACHAT_API_PERS` (по умолчанию), юрлицу — `GIGACHAT_API_B2B`
+    /// или `GIGACHAT_API_CORP`. Ключ один, а право доступа разное.
+    pub api_scope: String,
     /// Город погоды по умолчанию («какая погода» без города). Названный в
     /// вопросе город всегда сильнее настройки.
     pub weather_city: String,
@@ -93,9 +114,20 @@ pub struct Settings {
     pub tts_voice: String,
     /// Скорость речи: 1.0 — естественно, меньше — медленнее.
     pub tts_speed: f32,
+    /// Шаги диффузии синтеза (OmniVoice): 0 — умолчание модели (32).
+    /// 20 шагов — чёткое произношение при сохранении скорости: первый
+    /// звук всё ещё быстрее полного качества. Ниже 8 голос начинает
+    /// заикаться.
+    pub tts_inference_steps: u32,
     /// Мобильная озвучка: интерфейс (iPhone/iPad) читает ответы системным
     /// голосом. На десктопе озвучкой занимается ZONOS3 — поле не действует.
     pub tts_speak_answers: bool,
+    /// Порог ASR-самопроверки синтеза: фраза пересинтезируется, пока
+    /// словесная похожесть сказанного с текстом не достигнет порога.
+    /// 0.95 — «каждая фраза разборчива»; ниже 0.8 — почти без пересинтеза.
+    pub tts_min_sim: f32,
+    /// Число попыток синтеза на одну фразу (лучшая по похожести уходит в эфир).
+    pub tts_attempts: u32,
 
     // --- Отклик ---
     /// Звук-подтверждение перед ответом LLM. Выключен по умолчанию:
@@ -113,6 +145,11 @@ pub struct Settings {
 
     // --- Память ---
     /// Фильтр говорящего: в LLM-цепочку идёт только голос владельца.
+    ///
+    /// Выключен по умолчанию: проверка голоса отсекала фразы хозяина
+    /// (профиль строится из коротких образцов, сходство с ними нестабильно),
+    /// а VAD speakrs, который делит тот же пайплайн, работает независимо от
+    /// этого флага — конец фразы по-прежнему определяется по речи.
     pub speaker_filter: bool,
     /// Порог косинусного сходства с голосовым профилем владельца (0..1).
     pub speaker_threshold: f32,
@@ -125,6 +162,13 @@ pub struct Settings {
     /// Telegram может выполнять команды Джарвиса (весь список из
     /// commands.toml и системные планы). false — только разговор.
     pub telegram_execute: bool,
+    /// Разрешены ли команды терминала (`shell`).
+    ///
+    /// По умолчанию выключено: инструмент `shell` даёт модели полный
+    /// доступ к командной строке без спроса, а текст из веба приходит в
+    /// модель как ввод — то есть внешняя страница могла бы «попросить»
+    /// Джарвиса выполнить команду на машине владельца.
+    pub allow_shell: bool,
     /// Внешние MCP-серверы: [[mcp_servers]] name/cmd/args в settings.toml.
     pub mcp_servers: Vec<McpServerConfig>,
 }
@@ -150,14 +194,19 @@ impl Default for Settings {
             min_command_duration_secs: 0.5,
             max_command_duration_secs: 8.0,
             followup_window_secs: 8,
-            wake_threshold: 0.6,
-            wakeword_model: "jarvis_model_2.rpw".to_string(),
+            command_start_window_secs: 3.0,
             wake_detector: "ctc".to_string(),
-            wake_word: "Джарвис".to_string(),
-            wake_window_ms: 1200,
-            asr_decoder: "rnnt".to_string(),
-            asr_beam_width: 8,
-            asr_dict: true,
+            // Фраза-активация: одно слово «джарвис» (в настройках можно
+            // выбрать «компьютер» или «эй джарвис»). Одно слово — самый
+            // короткий и самый узнаваемый якорь: фраза помещается в окно
+            // даже при быстром темпе, а fuzzy-матч по «джарв-» ловит
+            // начало слова ещё до конца.
+            wake_word: "джарвис".to_string(),
+            // Фраза произносится за 1.4–1.8 с: окно 1200 мс резало начало.
+            wake_window_ms: 3000,
+            // Совпадает с CtcConfig::default: счёт — цена правок, делённая
+            // на длину фразы (дословное совпадение −0.02, одна замена −0.06).
+            wake_ctc_threshold: -0.13,
             llm_backend: if cfg!(target_os = "macos") {
                 "uzu".to_string()
             } else {
@@ -186,20 +235,26 @@ impl Default for Settings {
             api_key: String::new(),
             api_model: "yandexgpt-lite".to_string(),
             api_folder_id: String::new(),
+            api_scope: crate::llm::endpoints::GIGACHAT_DEFAULT_SCOPE.to_string(),
             weather_city: "Москва".to_string(),
             tts_voice: "jarvis".to_string(),
             tts_speed: 1.0,
+            // 20 шагов вместо 32: произношение заметно чётче, чем на 12,
+            // а синтез всё ещё быстрее полного качества.
+            tts_inference_steps: 20,
             tts_speak_answers: true,
+            tts_min_sim: 0.95,
+            tts_attempts: 3,
             ack_before_llm: false,
             barge_in: true,
-            // Фильтр включён по умолчанию: если профиль ещё не построен,
             assistant_name: "Джарвис".to_string(),
-            // он просто пропускает всё и ни на что не влияет.
-            speaker_filter: true,
+            // Проверка голоса владельца выключена: фразы не отсекаются.
+            speaker_filter: false,
             speaker_threshold: 0.6,
             telegram_bot_token: String::new(),
             telegram_chat_ids: String::new(),
             telegram_execute: true,
+            allow_shell: false,
             mcp_servers: Vec::new(),
         }
     }
@@ -220,8 +275,22 @@ impl Settings {
     /// Silero-дикторы остались от удалённого движка — ZONOS3 не знает
     /// таких голосов, имя становится «jarvis» (эмбеддинг клона).
     fn migrate(&mut self) {
-        if self.tts_voice.starts_with("ru_") {
-            self.tts_voice = "jarvis".to_string();
+        // Голос не переключается: Джарвис всегда говорит голосом «jarvis».
+        // В файле настроек может остаться старое имя (или чужое) — приводим
+        // к единственному рабочему.
+        self.tts_voice = crate::tts::VOICE.to_string();
+        // Качество озвучки в разумных пределах: порог имеет смысл 0.8..0.99
+        // (1.0 недостижим — ASR ошибается и на живой речи), попытки 1..6.
+        if !(0.7..=0.99).contains(&self.tts_min_sim) {
+            self.tts_min_sim = 0.95;
+        }
+        self.tts_attempts = self.tts_attempts.clamp(1, 6);
+        // Порог wake-детектора сменил шкалу: раньше счёт был средним
+        // лог-постером модели (декод в тишине давал −∞, порог стоял на
+        // −0.5), теперь это цена правок текста (диапазон −0.2..0).
+        // Старые значения из настроек переносим на новую шкалу.
+        if self.wake_ctc_threshold < -0.2 {
+            self.wake_ctc_threshold = -0.13;
         }
     }
 
@@ -250,18 +319,32 @@ impl Settings {
 
     /// Применяет настройки к подсистемам (голос TTS, параметры LLM).
     pub fn apply(&self) {
+        // Гейт команд терминала: инструмент у модели появляется и
+        // выполняется только когда владелец это разрешил.
+        crate::tools::set_shell_allowed(self.allow_shell);
         crate::tts::set_current_voice(self.tts_voice.clone());
         crate::tts::set_current_speed(self.tts_speed);
+        crate::tts::set_inference_steps(self.tts_inference_steps);
         crate::llm::config::set_backend(&self.llm_backend);
         crate::llm::config::set_model_name(&self.llm_model);
         crate::llm::config::update_generation_params(self.llm_params());
-        crate::llm::config::set_api_config(
+        self.apply_api_config();
+    }
+
+    /// Конфиг облачного провайдера. Ошибка пресета (опечатка в настройках)
+    /// не должна ронять запуск: сообщаем и оставляем прошлые значения.
+    /// В сообщении нет ключа — только имя пресета.
+    fn apply_api_config(&self) {
+        if let Err(e) = crate::llm::config::set_api_config(
             &self.api_preset,
             &self.api_base_url,
             &self.api_key,
             &self.api_model,
             &self.api_folder_id,
-        );
+            &self.api_scope,
+        ) {
+            eprintln!("⚠️ {e}");
+        }
     }
 
     /// Применяет настройки, безопасные на живую (hot-reload settings.toml):
@@ -270,15 +353,11 @@ impl Settings {
     /// TTS-движка (её делает UI-команда сохранения), бэкенд/модель —
     /// перезапуска движка.
     pub fn apply_hot(&self) {
+        crate::tools::set_shell_allowed(self.allow_shell);
         crate::tts::set_current_speed(self.tts_speed);
+        crate::tts::set_inference_steps(self.tts_inference_steps);
         crate::llm::config::update_generation_params(self.llm_params());
-        crate::llm::config::set_api_config(
-            &self.api_preset,
-            &self.api_base_url,
-            &self.api_key,
-            &self.api_model,
-            &self.api_folder_id,
-        );
+        self.apply_api_config();
     }
 
     fn llm_params(&self) -> crate::llm::config::GenerationParams {
@@ -331,6 +410,7 @@ pub fn spawn_settings_watcher_with(
                                 || prev.api_key != new_cfg.api_key
                                 || prev.api_model != new_cfg.api_model
                                 || prev.api_folder_id != new_cfg.api_folder_id
+                                || prev.api_scope != new_cfg.api_scope
                         });
                         previous = Some(new_cfg.clone());
                         let mut lock = settings.write().unwrap_or_else(|e| e.into_inner());

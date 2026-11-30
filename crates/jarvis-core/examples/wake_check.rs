@@ -1,8 +1,7 @@
-//! Диагностика wake word на этой машине: какой движок выбран (метрический
-//! .jref или DTW .rpw), грузится ли эталон и как распределяются счёты
-//! эталонных сэмплов из train-каталога (позитивы [jarvis] против негативов).
+//! Самопроверка wake-детектора на записях из train-каталога: каждая запись
+//! прогоняется через боевой CTC-детектор, печатается счёт и декод.
+//!
 //! Запуск: cargo run -p jarvis-core --example wake_check
-//! Модели ищутся в системной папке моделей (JARVIS_MODELS_DIR переопределяет).
 
 use anyhow::{Context, Result};
 
@@ -11,22 +10,14 @@ fn main() -> Result<()> {
     let stt = std::sync::Arc::new(std::sync::Mutex::new(jarvis_core::stt::Stt::load(
         &jarvis_core::paths::models_dir(),
     )?));
-    let threshold = jarvis_core::settings::Settings::load(&jarvis_core::paths::settings_file())
-        .map(|s| s.wake_threshold)
-        .unwrap_or(0.6);
-    let ww = jarvis_core::settings::Settings::load(&jarvis_core::paths::settings_file())
-        .map(|s| s.wakeword_model)
-        .unwrap_or_default();
-
-    let (mode, word, window_ms) =
+    let (word, window_ms, ctc_threshold) =
         jarvis_core::settings::Settings::load(&jarvis_core::paths::settings_file())
-            .map(|s| (s.wake_detector, s.wake_word, s.wake_window_ms))
-            .unwrap_or_else(|_| ("ctc".to_string(), "Джарвис".to_string(), 1200));
-    jarvis_core::wake::create_engine(&stt, &ww, threshold, &mode, &word, window_ms)?;
-    println!("✅ Движок wake word создан");
+            .map(|s| (s.wake_word, s.wake_window_ms, s.wake_ctc_threshold))
+            .unwrap_or_else(|_| ("эй джарвис".to_string(), 2000, -0.5));
+    let mut det = jarvis_core::wake::create_engine(&stt, &word, ctc_threshold, window_ms)?;
+    println!("✅ Движок wake word создан (слово «{word}»)");
 
-    // Эталонные записи из train-каталога: позитивы должны давать счёт выше
-    // порога эталона, негативы — ниже.
+    // Записи из train-каталога: позитивы должны давать счёт выше порога.
     let (train_dir, _) = jarvis_core::wake_train::sample_dirs();
     if !train_dir.exists() {
         println!(
@@ -70,14 +61,14 @@ fn main() -> Result<()> {
             .to_string_lossy()
             .to_string();
         let label = jarvis_core::tts::label_of_sample(&name);
-        let mut audio = read_window(&path).with_context(|| name.clone())?;
-        // Окно 1.2 с, идемпотентно (см. wake_verify): файл уже окно — как есть.
-        let window = 16_000 * 12 / 10;
-        audio.resize(window, 0.0);
-        match jarvis_core::wake::score_reference(&stt, &audio) {
-            Some(s) => println!("   [{label}] {name}: счёт {s:.3}"),
-            None => println!("   [{label}] {name}: эталон не загружен"),
+        let audio = read_window(&path).with_context(|| name.clone())?;
+        let hit = det.process_16k(&audio);
+        let score = det.last_score().unwrap_or(f32::NEG_INFINITY);
+        match hit {
+            Some(h) => println!("   [{label}] {name}: СРАБОТАЛ (счёт {score:.3}, «{}»)", h.name),
+            None => println!("   [{label}] {name}: мимо (счёт {score:.3})"),
         }
+        det.reset();
     }
     Ok(())
 }

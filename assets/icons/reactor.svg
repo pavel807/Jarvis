@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="24" height="24" viewBox="0 0 24 24">
+  <title>reactor.svg</title>
+  <g id="Layer_1" data-name="Layer 1">
+    <polygon points="12,2.6 20.2,7.3 20.2,16.7 12,21.4 3.8,16.7 3.8,7.3" fill="none" stroke="#000000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <ellipse cx="12" cy="11.985" rx="4.163" ry="4.124" fill="none" stroke="#000000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M12 3.862 L12 7.861 M20.2 8.61 L16.668 10.61 M20.2 15.359 L16.668 13.359 M12 20.107 L12 16.108 M3.8 15.359 L7.332 13.359 M3.8 8.61 L7.332 10.61" fill="none" stroke="#000000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

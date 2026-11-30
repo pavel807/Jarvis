@@ -1003,7 +1003,7 @@ pub fn set_brightness(percent: u8) -> bool {
 }
 
 pub fn screenshot() -> Option<String> {
-    let path = crate::tools::temp_path("jarvis_screenshot.png");
+    let path = crate::paths::temp_path("jarvis_screenshot.png");
     let ok = Command::new("screencapture")
         .args(["-x", &path])
         .status()
@@ -1100,21 +1100,43 @@ pub fn system_info() -> String {
 /// email или телефон Apple ID. Отказы честные: нет аккаунта iMessage, нет
 /// доступа к контакту, нет разрешения на автоматизацию.
 pub fn send_message(to: &str, text: &str) -> Result<String, String> {
-    let (to_e, text_e) = (applescript_escape(to), applescript_escape(text));
-    let script = format!(
-        r#"tell application "Messages"
-set svc to 1st service whose service type = iMessage
-set p to participant "{to_e}" of svc
-send "{text_e}" to p
-end tell"#
-    );
+    // Сначала ищем РЕАЛЬНОГО контакта среди тех, с кем есть переписка:
+    // «Ивану» → «Иван Петров». Отправлять имя «как есть» нельзя — Messages
+    // подставит несуществующего адресата, и сообщение уйдёт в никуда.
+    let target = match messages_buddy_matching(to) {
+        Some(name) => name,
+        None => {
+            // Переписки нет — ищем контакт в «Контактах» macOS: там есть
+            // телефон, по которому переписку можно начать.
+            if let Some((_, phone)) = contacts_people_matching(to)
+                && !phone.is_empty()
+            {
+                normalize_phone(&phone)
+            } else {
+                // В списке переписок контакта нет — остаётся email или телефон.
+                let trimmed = to.trim();
+                let looks_like_address = trimmed.contains('@')
+                    || trimmed.chars().all(|c| {
+                        c.is_ascii_digit() || matches!(c, '+' | '-' | ' ' | '(' | ')' | '.')
+                    });
+                if !looks_like_address {
+                    return Err(format!(
+                        "не нашёл контакта «{trimmed}»{}",
+                        known_buddies_hint()
+                    ));
+                }
+                trimmed.to_string()
+            }
+        }
+    };
+    let script = send_script(&target, text);
     match osascript(&script) {
-        Ok(_) => Ok(format!("Отправил сообщение {to}")),
+        Ok(_) => Ok(format!("Отправил сообщение {target}")),
         Err(e) => {
             let lower = e.to_lowercase();
             if lower.contains("can't get") || lower.contains("participant") {
                 Err(format!(
-                    "Не нашёл «{to}» в Сообщениях: нужен email/телефон Apple ID или точное имя контакта"
+                    "Не нашёл «{target}» в Сообщениях: нужен email/телефон Apple ID или точное имя контакта"
                 ))
             } else {
                 Err(format!(
@@ -1124,6 +1146,135 @@ end tell"#
             }
         }
     }
+}
+
+/// Контакты, которым можно написать: те, с кем есть переписка в
+/// «Сообщениях», и контакты macOS. Пусто, если к приложениям нет доступа.
+pub fn known_contacts() -> Vec<String> {
+    // В юнит-тестах в «Сообщения» и «Контакты» не ходим: AppleScript там
+    // требует разрешений на автоматизацию и тормозит прогон.
+    #[cfg(test)]
+    {
+        Vec::new()
+    }
+    #[cfg(not(test))]
+    {
+        let mut names: Vec<String> = Vec::new();
+        if let Ok(buddies) = messages_buddies() {
+            names.extend(buddies);
+        }
+        if let Ok(people) = contacts_people() {
+            names.extend(people.into_iter().map(|(name, _)| name));
+        }
+        names
+    }
+}
+
+/// Тело AppleScript для отправки сообщения контакту.
+fn send_script(to: &str, text: &str) -> String {
+    let (to_e, text_e) = (applescript_escape(to), applescript_escape(text));
+    format!(
+        r#"tell application "Messages"
+set svc to 1st service whose service type = iMessage
+set p to participant "{to_e}" of svc
+send "{text_e}" to p
+end tell"#
+    )
+}
+
+/// Контакты macOS: имя → телефон. Нужны, чтобы начать переписку с тем,
+/// с кем её ещё не было.
+fn contacts_people() -> Result<Vec<(String, String)>, String> {
+    let script = r#"tell application "Contacts"
+set out to {}
+repeat with p in people
+set n to name of p
+if n is not "" then
+set ph to ""
+try
+set ph to value of phone 1 of p
+end try
+set end of out to n & "|" & ph
+end if
+end repeat
+return out
+end tell"#;
+    let raw = osascript(script).map_err(|e| friendly_access_error(&e))?;
+    Ok(raw
+        .split(',')
+        .map(|s| s.trim().trim_matches('"').trim())
+        .filter(|s| !s.is_empty())
+        .filter_map(|line| {
+            let (name, phone) = line.split_once('|')?;
+            Some((name.trim().to_string(), phone.trim().to_string()))
+        })
+        .collect())
+}
+
+/// Телефон в виде, который понимает «Сообщения»: без пробелов и скобок.
+fn normalize_phone(phone: &str) -> String {
+    let cleaned: String = phone
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '+')
+        .collect();
+    if cleaned.is_empty() {
+        phone.trim().to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Контакт из «Контактов» macOS по имени (вместе с телефоном).
+fn contacts_people_matching(name: &str) -> Option<(String, String)> {
+    let people = contacts_people().ok()?;
+    let names: Vec<&str> = people.iter().map(|(n, _)| n.as_str()).collect();
+    let hit = crate::messaging::match_contact(name, names)?;
+    people
+        .iter()
+        .find(|(n, _)| n == hit)
+        .map(|(n, p)| (n.clone(), p.clone()))
+}
+
+/// Контакты, с которыми есть переписка в «Сообщениях».
+///
+/// Это те, кому вообще можно написать через iMessage/SMS: имена из списка
+/// контактов macOS сюда не попадают.
+pub fn messages_buddies() -> Result<Vec<String>, String> {
+    let script = r#"tell application "Messages"
+set out to {}
+repeat with svc in services
+repeat with b in buddies of svc
+set end of out to name of b
+end repeat
+end repeat
+return out
+end tell"#;
+    let raw = osascript(script).map_err(|e| friendly_access_error(&e))?;
+    Ok(raw
+        .split(',')
+        .map(|s| s.trim().trim_matches('"').trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect())
+}
+
+/// Контакт из «Сообщений» по имени. Строго: «Иван» — это «Иван
+/// Петров», но не «Иванова».
+fn messages_buddy_matching(name: &str) -> Option<String> {
+    let buddies = messages_buddies().ok()?;
+    crate::messaging::match_contact(name, buddies.iter().map(|b| b.as_str()))
+        .map(|hit| hit.to_string())
+}
+
+/// Подсказка «кого я знаю» — чтобы пользователь назвал одного из них.
+fn known_buddies_hint() -> String {
+    let Ok(buddies) = messages_buddies() else {
+        return String::new();
+    };
+    if buddies.is_empty() {
+        return String::new();
+    }
+    let list: Vec<String> = buddies.iter().take(5).cloned().collect();
+    format!("; известны: {}", list.join(", "))
 }
 
 /// Новая заметка в «Заметках».

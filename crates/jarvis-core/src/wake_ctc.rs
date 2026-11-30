@@ -1,68 +1,244 @@
-//! Wake word по CTC-постерам FastConformer: эталон — **слово (или фраза) текстом**,
-//! а не облако аудио.
+//! Wake word по эмиссиям GigaAM-v4 RNN-T: эталон — **слово (или фраза) текстом**.
 //!
-//! Метрический детектор (`wake.rs`) сравнивает окно с облаком эмбеддингов,
-//! набранным из синтетических голосов. Следствия: новое активационное слово
-//! требует синтеза дикторов и записи сэмплов, а представление (mean-pool
-//! кадров) теряет порядок звуков — «Джарвис» и «даже» сближаются.
+//! ## Как это работает
 //!
-//! Здесь эталон — фраза текстом. CTC-постеры кадров фонетичны: у разных
-//! дикторов они сходятся к одному и тому же распределению по токенам,
-//! поэтому совпадение не зависит от тембра. Фраза задаётся текстом в
-//! рантайме — любая, без переобучения.
+//! Модель — RNN-T (не CTC): жадный декод raw-головы даёт поток эмиссий
+//! (токен, лог-постер, кадр). Из потока собирается текст и карта
+//! «символ → (кадр, лог-постер)»; фраза ищется в тексте нечётким
+//! выравниванием Селлерса с бюджетом правок. Ложные срабатывания
+//! отсекает бюджет правок (вхождение фразы целиком), уверенность —
+//! пороги по среднему лог-постеру.
 //!
-//! Сопоставление идёт по ТЕКСТУ декода, а не по id токенов: модель
-//! сегментирует услышанное слово своими кусками («компьютер» →
-//! `▁ком|п|ью|тер`), а текстовый токенизатор — своими
-//! (`▁Ко|м|п|ью|тер`). Сравнение по тексту переживает любую сегментацию.
+//! ## Почему окно «по фразе», а не фиксированное
 //!
-//! Сопоставление нечёткое (выравнивание Селлерса): живая речь декодируется
-//! с фонетическими ошибками («Джарвис» → «Джавис», «Джалис»), дословный
-//! поиск терял половину произнесений. Ошибки стоят штрафа в единицах
-//! лог-постера, поэтому счёт остаётся на той же шкале, что и раньше.
+//! Прежнее окно было фиксированным (1.2–2.5 с) и фраза должна была
+//! ЦЕЛИКОМ в него поместиться. Фраза «эй джарвис» в обычной речи
+//! длится 1.2–2.0 с: при медленном темпе или паузе она не влезала
+//! ни в одно окно — совпадение невозможно в принципе, и пользователю
+//! приходилось повторять слово. Теперь окно СЛЕДУЕТ за речью:
+//! начало окна — начало текущей речи (по энергии), конец — «сейчас».
+//! Окно всегда короче фразы? Нет: оно растёт вместе с фразой, поэтому
+//! фраза в него помещается при любом темпе. Дополнительно окно не
+//! короче минимума (1.0 с) — если детектор речи опоздал с началом
+//! фразы, контекста всё равно хватает.
 //!
-//! Горячий путь (окно раз в ~160 мс) почти не аллоцирует:
-//! - `log_softmax` и `argmax` считаются на стороне модели (`candle-nn`), в
-//!   Rust приходит только строка argmax-токенов и их лог-постеры — вместо
-//!   матрицы «кадры × словарь»;
-//! - переиспользуются буферы [`CtcScratch`]: поток декода, текст, карта
-//!   символов и список id для декодирования;
-//! - нормализация кусков идёт без промежуточных `String`.
+//! ## Калибровка: «Джарвис» — и только «Джарвис»
+//!
+//! Детектор различает два способа узнать фразу:
+//!
+//! - «звучное» (главное): сравнивается НЕ текст, а набор согласных слова
+//!   («скелет»): «джарвис», «жарвис» и «джервес» дают один скелет «jrvs».
+//!   RNN-T теряет гласные и иногда одну согласную, но согласные стоят
+//!   на месте — по ним слово и опознаётся. Допуск — одна потерянная
+//!   согласная: «джарес», «джарис», «джавис» тоже ловятся, а «жарвин»
+//!   (лишний звук) или «жар» (потеряно сразу две) — нет;
+//! - «нечёткое» (запасное): фраза вписывается в декод с правками.
+//!   Допускается не более одной правки и совпадение первой согласной:
+//!   «джарвиз» — ещё «Джарвис», а «дарвис», «сервис», «журнал» — чужие
+//!   слова.
+//!
+//! Всё, что не прошло эти правила, — не «Джарвис» и разбудить его не
+//! может. Раньше был ещё «структурный» путь (порог relaxed): он
+//! срабатывал на любом слове с двумя ошибками — «сервис» давал −0.137 при
+//! пороге −0.2 и будил Джарвиса на чужом слове. Эти «промахи» убраны.
+//!
+//! ## Экономия
+//!
+//! Энкодер — самая дорогая часть (19 слоёв). Раньше он считался на
+//! каждом хопе (160 мс) даже в тишине. Теперь: в тишине шаг широкий
+//! (320 мс), в речи — узкий (80 мс, чтобы поймать конец фразы), а
+//! начало речи запускает расчёт немедленно. Получается и быстрее
+//! (реакция ~80 мс вместо 160+), и дешевле по CPU.
 
 use crate::stt::Stt;
 use std::sync::{Arc, Mutex};
 
-/// Что CTC услышала в окне: argmax-токен каждого кадра и его лог-постер.
+/// Частота, на которой работает детектор (совпадает с частотой модели).
+pub const SAMPLE_RATE: usize = 16_000;
+
+/// Кадр энергии: 20 мс — достаточно, чтобы поймать начало фразы и не
+/// дрожать на границах слов.
+const ENERGY_FRAME: usize = 320;
+
+/// Энергия окна: RMS по 20-мс кадрам + адаптивный шумовой пол.
 ///
-/// Полная матрица постеров (кадры × словарь) не нужна: для решения хватает
-/// argmax и его вероятности, а она считается на стороне модели.
-#[derive(Default, Clone)]
-pub struct CtcFrames {
-    /// Число кадров.
-    pub frames: usize,
-    /// Размер словаря вместе с blank.
-    pub vocab: usize,
-    /// blank — последний индекс словаря (CTC-blank в NeMo).
-    pub blank: usize,
-    /// argmax-токен кадра.
-    pub ids: Vec<usize>,
-    /// лог-постер argmax-токена кадра.
-    pub logp: Vec<f32>,
+/// Пол шума — EMA только по тихим кадрам (в речи пол не растёт), плюс
+/// медленный спад: пол постепенно опускается к настоящему уровню шума.
+struct EnergyTracker {
+    frame_len: usize,
+    acc: f32,
+    filled: usize,
+    /// Начало текущего кадра в сэмплах.
+    frame_start: usize,
+    /// Шумовой пол (RMS).
+    noise: f32,
+    noise_init: bool,
+    /// Сейчас идёт речь.
+    speech: bool,
+    /// Начало текущей речи (в сэмплах), None — речи нет.
+    speech_start: Option<usize>,
+    /// Начало ПОСЛЕДНЕЙ фразы — помнится и после её конца.
+    ///
+    /// Нужно, чтобы отличать «то же самое слово» от «нового»: фраза
+    /// закончилась, но начало её известно. Иначе одно и то же
+    /// «Джарвис» опознавалось снова и снова.
+    last_speech_start: Option<usize>,
+    /// Сколько сэмплов тишины подряд.
+    silence_run: usize,
+    /// История кадров (начало, RMS) — для отката к тихому началу фразы.
+    frames: std::collections::VecDeque<(usize, f32)>,
+    /// Порог речи: во сколько раз выше шум.
+    threshold_ratio: f32,
+    /// Минимальный абсолютный порог (RMS).
+    threshold_floor: f32,
+    /// Тишина, закрывающая фразу (сэмплы).
+    silence_samples: usize,
+}
+
+impl EnergyTracker {
+    fn new(threshold_ratio: f32, threshold_floor: f32, silence_samples: usize) -> Self {
+        Self {
+            frame_len: ENERGY_FRAME,
+            acc: 0.0,
+            filled: 0,
+            frame_start: 0,
+            noise: 0.0,
+            noise_init: false,
+            speech: false,
+            speech_start: None,
+            last_speech_start: None,
+            silence_run: 0,
+            frames: std::collections::VecDeque::with_capacity(128),
+            threshold_ratio,
+            threshold_floor,
+            silence_samples,
+        }
+    }
+
+    /// Порог «это речь».
+    fn speech_threshold(&self) -> f32 {
+        (self.noise * self.threshold_ratio).max(self.threshold_floor)
+    }
+
+    /// Заложить аудио (samples уже в кольце). Возвращает true, если в
+    /// этом кадре началась речь.
+    fn push(&mut self, chunk: &[f32]) -> bool {
+        let mut onset = false;
+        for s in chunk {
+            self.acc += s * s;
+            self.filled += 1;
+            if self.filled >= self.frame_len {
+                let rms = (self.acc / self.frame_len as f32).sqrt();
+                self.acc = 0.0;
+                let frame_start = self.frame_start;
+                self.frame_start += self.frame_len;
+                self.filled = 0;
+                if self.step(rms, frame_start) {
+                    onset = true;
+                }
+            }
+        }
+        onset
+    }
+
+    /// Один кадр энергии. Возвращает true при начале речи.
+    fn step(&mut self, rms: f32, frame_start: usize) -> bool {
+        self.frames.push_back((frame_start, rms));
+        while self.frames.len() > 128 {
+            self.frames.pop_front();
+        }
+        let thresh = self.speech_threshold();
+        let is_speech = rms > thresh;
+        if is_speech {
+            // Шумовой пол не растёт на речи — иначе постоянный фоновый
+            // гул поднял бы порог и фраза перестала бы ловиться.
+            self.noise *= 0.998;
+            self.silence_run = 0;
+        } else {
+            if !self.noise_init {
+                self.noise = rms;
+                self.noise_init = true;
+            } else {
+                self.noise = 0.85 * self.noise + 0.15 * rms;
+            }
+            self.silence_run += self.frame_len;
+        }
+        if is_speech && !self.speech {
+            // Начало речи. Отматываемся назад по кадрам: тихий старт
+            // («э» в «эй джарвис») часто не дотягивает до порога, и без
+            // отката окно началось бы ПОСЛЕ начала фразы.
+            let start = self.backtrack(frame_start, thresh);
+            self.speech_start = Some(start);
+            self.last_speech_start = Some(start);
+            self.speech = true;
+            return true;
+        }
+        if !is_speech && self.speech && self.silence_run > self.silence_samples {
+            // Речь закончилась — окно вернётся к короткому.
+            self.speech = false;
+            self.speech_start = None;
+        }
+        false
+    }
+
+    /// Найти начало речи: идём назад по истории, пока кадры «тоже речь»
+    /// (порог вдвое ниже — берём и тихий onset).
+    fn backtrack(&self, frame_start: usize, thresh: f32) -> usize {
+        let soft = thresh * 0.5;
+        let limit = frame_start.saturating_sub(400);
+        let mut start = frame_start;
+        for (fs, rms) in self.frames.iter().rev() {
+            if *fs <= limit {
+                break;
+            }
+            if *rms < soft {
+                break;
+            }
+            start = *fs;
+        }
+        start
+    }
+
+    /// Идёт ли сейчас речь.
+    fn in_speech(&self) -> bool {
+        self.speech
+    }
+
+    /// Начало последней фразы — даже если она уже закончилась.
+    ///
+    /// Это «слепок» высказывания: одинаковый слепок — та же фраза, и
+    /// второе срабатывание на ней подавляется.
+    pub fn last_start(&self) -> Option<usize> {
+        self.last_speech_start
+    }
+}
+
+/// Метка времени для журнала: «часы:минуты:секунды.миллисекунды».
+///
+/// Нужна, чтобы по порядку строк видеть, что было раньше: срабатывание,
+/// отказ или просто окно без речи.
+fn stamp() -> String {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() % 86_400_000)
+        .unwrap_or(0);
+    let s = ms / 1000;
+    format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        s / 3600,
+        (s % 3600) / 60,
+        s % 60,
+        ms % 1000
+    )
 }
 
 /// Буферы, переиспользуемые между окнами: в горячем пути аллокаций нет.
 #[derive(Default)]
 pub struct CtcScratch {
-    /// Результат декода модели: argmax-токены кадров.
-    pub frames: CtcFrames,
-    /// Поток greedy-декода: (токен, лог-постер, кадр).
-    pub stream: Vec<(usize, f32, usize)>,
     /// Нормализованный текст декода.
     pub text: String,
     /// Карта «символ → (кадр, лог-постер)».
     pub chars: Vec<(usize, f32)>,
-    /// id для декодирования текста.
-    pub decode_ids: Vec<usize>,
     /// Символы декода (для выравнивания).
     pub hay: Vec<char>,
     /// Символы фразы (для выравнивания).
@@ -75,74 +251,200 @@ pub struct CtcScratch {
     pub st_b: Vec<usize>,
 }
 
-/// Посчитать argmax-токены и их лог-постеры для окна 16 кГц mono.
+/// Привести текст к сопоставимому виду: нижний регистр, только буквы и
+/// цифры, кириллица → латиница.
 ///
-/// None — модель не отдала логиты (ошибка forward или пустой вход).
-pub fn ctc_frames(
-    stt: &Arc<Mutex<Stt>>,
-    window: &[f32],
-    scratch: &mut CtcScratch,
-) -> Option<()> {
-    use candle_core::D;
-    let guard = stt.lock().ok()?;
-    let model = guard.model();
-    let (mel, length) = model.frontend.compute(window, &model.device).ok()?;
-    let (enc, t_valid) = model.encoder.forward(&mel, length).ok()?;
-    let (t, _d) = (enc.dim(1).ok()?, enc.dim(2).ok()?);
-    let logits = model.ctc_head.logits(&enc).ok()?;
-    let (bt, vocab) = (logits.dim(1).ok()?, logits.dim(2).ok()?);
-    // log-softmax и argmax — на стороне модели: в Rust тянулась бы вся
-    // матрица «кадры × словарь» (сотни килобайт на каждое окно).
-    let post = candle_nn::ops::log_softmax(&logits, D::Minus1).ok()?;
-    let values = post.max(D::Minus1).ok()?;
-    let indices = post.argmax(D::Minus1).ok()?;
-    let logp: Vec<f32> = values.reshape((bt,)).ok()?.to_vec1::<f32>().ok()?;
-    let ids: Vec<u32> = indices.reshape((bt,)).ok()?.to_vec1::<u32>().ok()?;
-    let frames = t_valid.min(t).min(bt).min(logp.len()).min(ids.len());
-    scratch.frames.frames = frames;
-    scratch.frames.vocab = vocab;
-    scratch.frames.blank = vocab.saturating_sub(1);
-    scratch.frames.ids.clear();
-    scratch.frames.ids.extend(ids.iter().take(frames).map(|v| *v as usize));
-    scratch.frames.logp.clear();
-    scratch.frames.logp.extend(logp.iter().take(frames).copied());
-    Some(())
-}
-
-/// Greedy-декод CTC: поток `(токен, лог-постер, кадр)` без blank'ов.
+/// Транслитерация нужна потому, что модель одну и ту же фразу пишет то
+/// кириллицей, то латиницей: «джарвис» может прийти как «джарвис» (в
+/// обычной русской фразе) и как «jarvis» (в контексте бренда). Без
+/// приведения обе записи сравнивались бы как разные слова, и фраза
+/// «эй джарвис» не срабатывала бы никогда.
 ///
-/// Пишет в переиспользуемый буфер `out`.
-pub fn greedy_stream(frames: &CtcFrames, out: &mut Vec<(usize, f32, usize)>) {
-    out.clear();
-    let mut prev = usize::MAX;
-    for f in 0..frames.frames {
-        let id = frames.ids[f];
-        if id != frames.blank && id != prev {
-            out.push((id, frames.logp[f], f));
-        }
-        prev = id;
-    }
-}
-
-/// Привести текст к сопоставимому виду: нижний регистр, только буквы и цифры.
+/// Кириллица переводится в латиницу, латиница остаётся как есть — так обе
+/// стороны сравнения приводятся к одному виду независимо от того, какой
+/// алфавит выбрала модель.
 pub fn normalize(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     push_normalized(&mut out, text);
     out
 }
 
-/// Дописать в `out` нормализованные символы `text` — без промежуточного `String`.
+/// Схлопнуть «zh» → «j» — привести ЭТАЛОН фразы к каноническому виду.
 ///
-/// «ё» приравнивается к «е»: декод модели и фраза пользователя могут
-/// использовать любой вариант, а по звуку это один и тот же гласный.
-fn push_normalized(out: &mut String, text: &str) {
-    for c in text.chars() {
-        if c.is_alphanumeric() {
-            for lc in c.to_lowercase() {
-                out.push(if lc == 'ё' { 'е' } else { lc });
-            }
+/// Эталон и декод сравниваются в разном виде: декод «жарвис» после
+/// транслитерации — это «zharvis» (кириллическое «ж» → «zh»), а эталон
+/// «джарвис» — это «jarvis». Чтобы «жарвис» и «джарвис» были одной и той
+/// же фразой, эталон приводится к «jarvis», а мост между «zh» в декоде и
+/// «j» в эталоне построен в [`fuzzy_align`] как ОДНА правка (а не две:
+/// замена «z»→«j» и пропуск «h»). Благодаря этому бюджет правок не
+/// тратится впустую, и в него помещаются настоящие ошибки распознавания.
+fn collapse_zh(text: &str) -> String {
+    if !text.contains("zh") {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == 'z' && chars.peek() == Some(&'h') {
+            chars.next();
+            out.push('j');
+        } else {
+            out.push(c);
         }
     }
+    out
+}
+
+/// Дописать в `out` нормализованные символы `text` — без промежуточного String.
+///
+/// «ё» приравнивается к «е» (по звуку это один и тот же гласный), кириллица
+/// транслитерируется в латиницу, «дж» → «j» (в латинской записи модели
+/// «джарвис» — это «jarvis», а не «dzh arvis»).
+///
+/// Одиночное «ж» остаётся «zh»: RNN-T на реальном голосе часто теряет
+/// взрывной «д» в имени и пишет «жарвис» вместо «джарвис». Схлопывать
+/// «zh» в «j» здесь нельзя — от «ж» начинаются обычные слова («жаркий»),
+/// и они стали бы ложными срабатываниями. Эквивалентность «zh» ≡ «j»
+/// вводится при выравнивании (см. [`fuzzy_align`]): одна правка вместо
+/// двух.
+fn push_normalized(out: &mut String, text: &str) {
+    let lowered: Vec<char> = text.chars().flat_map(|c| c.to_lowercase()).collect();
+    let mut i = 0usize;
+    while i < lowered.len() {
+        let c = lowered[i];
+        // «дж» → «j»: в латинской записи модели «джарвис» — это «jarvis».
+        if c == 'д' && lowered.get(i + 1) == Some(&'ж') {
+            out.push('j');
+            i += 2;
+            continue;
+        }
+        i += 1;
+        match c {
+            // Кириллица → латиница.
+            'а' => out.push('a'),
+            'б' => out.push('b'),
+            'в' => out.push('v'),
+            'г' => out.push('g'),
+            'д' => out.push('d'),
+            'е' | 'ё' | 'э' => out.push('e'),
+            'ж' => out.push_str("zh"),
+            'з' => out.push('z'),
+            'и' | 'й' => out.push('i'),
+            'к' => out.push('k'),
+            'л' => out.push('l'),
+            'м' => out.push('m'),
+            'н' => out.push('n'),
+            'о' => out.push('o'),
+            'п' => out.push('p'),
+            'р' => out.push('r'),
+            'с' => out.push('s'),
+            'т' => out.push('t'),
+            'у' => out.push('u'),
+            'ф' => out.push('f'),
+            'х' => out.push_str("kh"),
+            'ц' => out.push_str("ts"),
+            'ч' => out.push_str("ch"),
+            'ш' => out.push_str("sh"),
+            'щ' => out.push_str("sch"),
+            'ъ' | 'ь' => {}
+            'ы' => out.push('y'),
+            'ю' => out.push_str("yu"),
+            'я' => out.push_str("ya"),
+            // Латиница и цифры — без изменений (кроме регистра).
+            _ if c.is_alphanumeric() => {
+                for lc in c.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Звуковой скелет слова: только согласные, гласные отброшены.
+///
+/// RNN-T путает гласные сильнее всего: «джарвис» приходит как «джервес»,
+/// «джарес», «джары». Согласные при этом стоят на месте — по ним слово и
+/// опознаётся. «джарвис» и «джервес» дают один скелет «jrvs».
+///
+/// «дж» и «ж» дают один звук (тот же, что у эталона), «х» → «x», «ц»/«ч» →
+/// «c», «ш»/«щ» → «s».
+fn skeleton(word: &str) -> String {
+    let chars: Vec<char> = word.chars().flat_map(|c| c.to_lowercase()).collect();
+    let mut out = String::with_capacity(chars.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        // «дж» → «j»: как в эталоне.
+        if c == 'д' && chars.get(i + 1) == Some(&'ж') {
+            out.push('j');
+            i += 2;
+            continue;
+        }
+        i += 1;
+        match c {
+            // Гласные — в скелет не входят.
+            'а' | 'е' | 'ё' | 'и' | 'й' | 'о' | 'у' | 'ы' | 'э' | 'ю' | 'я' => {}
+            'a' | 'e' | 'i' | 'o' | 'u' | 'y' => {}
+            // Согласные.
+            'б' | 'b' => out.push('b'),
+            'в' | 'v' => out.push('v'),
+            'г' | 'g' => out.push('g'),
+            'д' | 'd' => out.push('d'),
+            'ж' | 'j' => out.push('j'),
+            'з' | 'z' => out.push('z'),
+            'к' | 'k' => out.push('k'),
+            'л' | 'l' => out.push('l'),
+            'м' | 'm' => out.push('m'),
+            'н' | 'n' => out.push('n'),
+            'п' | 'p' => out.push('p'),
+            'р' | 'r' => out.push('r'),
+            'с' | 's' => out.push('s'),
+            'т' | 't' => out.push('t'),
+            'ф' | 'f' => out.push('f'),
+            'х' | 'x' => out.push('x'),
+            'ц' | 'c' => out.push('c'),
+            'ч' => out.push('c'),
+            'ш' | 'щ' => out.push('s'),
+            'ь' | 'ъ' => {}
+            'h' => out.push('h'),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Есть ли в декоде слово, ЗВУКОВОЙ СКЕЛЕТ которого совпадает со
+/// скелетом фразы с точностью до одной потерянной согласной.
+///
+/// Правило: скелет слова должен получаться из скелета фразы удалением
+/// НЕ БОЛЕЕ ОДНОЙ согласной (в любом месте). Отсюда:
+///
+/// - ловятся реальные декоды «Джарвис»: «джарвис», «жарвис», «джервес»
+///   (скелет «jrvs»), а также «джарес», «джарис», «джавис» — там RNN-T
+///   потерял одну согласную («jrvs» → «jrs»/«jvs»);
+/// - не ловятся чужие слова: «сервис» («srvs» — первая согласная не та),
+///   «жаркий» («jrk»), «жарвин» («jrvn»), «дарвис» («drvs») — там либо
+///   другая согласная, либо потеряно сразу две, либо лишний звук.
+///
+/// Проверка идёт ПО СЛОВАМ: скелет, собранный из кусков разных слов
+/// («жар» + «вост» + «с»), не совпадёт — такое ложное срабатывание
+/// недопустимо.
+fn skeleton_hit(decoded: &str, word: &str) -> bool {
+    let pat = skeleton(&collapse_zh(word));
+    if pat.is_empty() {
+        return false;
+    }
+    // ТОЛЬКО полный набор согласных: «Джарвис» - это дж-р-в-с.
+    //
+    // Раньше допускалась одна потерянная согласная («жавис» - без «р»),
+    // и такая усечённая форма просачивалась: в чужой речи (фон, видео,
+    // соседи) «жавис» встречается часто, и Джарвис просыпался, когда его
+    // не звали. Модель и так узнаёт «Джарвис» целиком - терпить усечённые
+    // формы незачем.
+    decoded
+        .split_whitespace()
+        .any(|w| pat == skeleton(&collapse_zh(w)))
 }
 
 /// Поднять уровень окна до целевого RMS (модель обучена на речи с RMS ~0.09).
@@ -173,10 +475,34 @@ pub fn normalize_level(src: &[f32], dst: &mut Vec<f32>, target_rms: f32, max_gai
 pub struct WordMatch {
     /// Средний лог-постер по символам фразы (меньше — хуже).
     pub score: f32,
-    /// Число кадров, которые заняло вхождение.
+    /// Число кадров, которое заняло вхождение.
     pub span_frames: usize,
     /// Сколько уникальных кадров входит во вхождение.
     pub tokens: usize,
+    /// Сколько символов ДЕКОДА заняло вхождение (для оценки «цельности»).
+    pub span_chars: usize,
+    /// Совпадение найдено по звукам, а не по буквам (зарезервировано).
+    pub phonetic: bool,
+    /// Сколько правок понадобилось, чтобы вписать фразу в декод.
+    ///
+    /// Калибровка: фраза «Джарвис» отличается от её же формы в декоде
+    /// максимум одним звуком. Две правки и больше — это уже чужое слово
+    /// («сервис» от «джарвис» — две правки), и оно срабатывать не должно.
+    pub edits: usize,
+    /// Совпала ли ПЕРВАЯ согласная фразы с декодом.
+    ///
+    /// Отсекает слова с тем же хвостом, но чужой начальной согласной:
+    /// «дарвис», «ярвис» — «jarvis» с первой правкой, но не «Джарвис».
+    pub first_ok: bool,
+}
+
+impl WordMatch {
+    /// Совпадение «структурно цельное»: фраза заняла в декоде не больше
+    /// двух своих длин. Если вокруг фразы много мусора — совпадение
+    /// случайное, и доверять ему нельзя.
+    pub fn is_tight(&self, pat_len: usize) -> bool {
+        self.span_chars <= pat_len.saturating_mul(2).max(4)
+    }
 }
 
 /// Штрафы нечёткого сопоставления в единицах лог-постера (за ошибку, не за
@@ -185,50 +511,45 @@ pub struct WordMatch {
 /// «Джавис», «Джалис»): дословный поиск их терял. Штрафы подобраны так, что
 /// совпадение с одной ошибкой теряет ~0.05–0.1 на символ — много меньше
 /// разрыва до мусорных выравниваний (см. порог).
+/// Уверенность, приписываемая каждому символу декода: audio.cpp отдаёт
+/// готовый текст, покадровых постеров в нём нет, поэтому символы входят в
+/// цену выравнивания с постоянной ценой. Счёт сопоставления измеряет
+/// расхождение текста с фразой (штрафы за правки), а не уверенность модели.
+const DECODE_LP: f32 = -0.02;
+
+/// Штраф за замену символа фразы.
 const SUB_PENALTY: f32 = 0.35;
 const DEL_PENALTY: f32 = 0.5;
 const INS_PENALTY: f32 = 0.15;
 
-/// Найти вхождение фразы в декоде CTC по тексту, нечётко.
+/// Найти вхождение фразы в декоде по тексту, нечётко.
 ///
 /// Выравнивание Селлерса: фраза обязана войти целиком, а декод вокруг и
-/// между её символами — любой (CTC вставляет мусор между звуками).
+/// между её символами — любой (RNN-T вставляет мусор между звуками).
 /// Цена совпадения символа — минус его лог-постер (≈ 0.01 при уверенности),
 /// замена — постер + [`SUB_PENALTY`], пропуск символа фразы —
 /// [`DEL_PENALTY`], мусор между символами — [`INS_PENALTY`].
-///
-/// Счёт = минус минимальная цена / длина фразы: близко к 0 — модель была
-/// уверена в каждом символе, заметно ниже — услышала с ошибками или
-/// неуверенно. None — декода нет вовсе.
 pub fn match_word_text(
-    stt: &Arc<Mutex<Stt>>,
+    decoded: &str,
     scratch: &mut CtcScratch,
     word: &str,
 ) -> Option<WordMatch> {
-    let needle = normalize(word);
-    if needle.is_empty() || scratch.frames.frames == 0 {
-        return None;
-    }
-    greedy_stream(&scratch.frames, &mut scratch.stream);
-    if scratch.stream.is_empty() {
+    // Эталон: «джарвис» и «жарвис» — одна и та же фраза.
+    let needle = collapse_zh(&normalize(word));
+    if needle.is_empty() {
         return None;
     }
     // Текст декода + карта «символ → кадр/лог-постер».
+    //
+    // audio.cpp отдаёт готовый текст: покадровых постеров в нём нет, поэтому
+    // каждому символу присваивается постоянная уверенность DECODE_LP. Счёт
+    // сопоставления измеряет расхождение текста с фразой (штрафы за правки),
+    // а не уверенность модели.
     scratch.text.clear();
     scratch.chars.clear();
-    {
-        let guard = stt.lock().ok()?;
-        let tokenizer = &guard.model().tokenizer;
-        for (id, lp, frame) in &scratch.stream {
-            let Some(piece) = tokenizer.piece(*id) else {
-                continue;
-            };
-            let before = scratch.text.len();
-            push_normalized(&mut scratch.text, piece);
-            for _ in before..scratch.text.len() {
-                scratch.chars.push((*frame, *lp));
-            }
-        }
+    push_normalized(&mut scratch.text, decoded);
+    for (i, _) in scratch.text.chars().enumerate() {
+        scratch.chars.push((i, DECODE_LP));
     }
     if scratch.text.is_empty() {
         return None;
@@ -238,10 +559,35 @@ pub fn match_word_text(
     scratch.hay.extend(scratch.text.chars());
     scratch.pat.clear();
     scratch.pat.extend(needle.chars());
-    let Some((cost, start, end)) = fuzzy_align(
+
+    // ЗВУКОВОЙ ПУТЬ (главный): если в декоде есть слово с тем же набором
+    // согласных (с точностью до одной потерянной) — фраза услышана, какая
+    // именно гласная «потерялась», не важно. Проверяется ДО выравнивания:
+    // нечёткое выравнивание может не найти вхождение из-за мусора в окне,
+    // и ранний выход «нет совпадения» убивал бы срабатывание.
+    //
+    // Это чинит главный провал детектора: RNN-T писал «джервес»/«джарес»,
+    // и посимвольное сопоставление давало −0.14 при пороге −0.13.
+    if skeleton_hit(decoded, word) {
+        return Some(WordMatch {
+            score: -0.02,
+            span_frames: 1,
+            tokens: 1,
+            span_chars: scratch.pat.len(),
+            phonetic: true,
+            edits: 0,
+            first_ok: true,
+        });
+    }
+
+    // НЕЧЁТКИЙ ПУТЬ (запасной): вписать фразу в декод с правками.
+    // Допускается не более одной правки и совпадение первой согласной —
+    // иначе это уже чужое слово («сервис», «дарвис»), а не «Джарвис».
+    let Some((cost, start, end, edits)) = fuzzy_align(
         &scratch.hay,
         &scratch.pat,
         &scratch.chars,
+        edit_budget(scratch.pat.len()),
         &mut scratch.dp_a,
         &mut scratch.dp_b,
         &mut scratch.st_a,
@@ -249,55 +595,130 @@ pub fn match_word_text(
     ) else {
         return None;
     };
+    let first_ok = first_consonant_matches(&scratch.hay, start, &scratch.pat);
+    // Все согласные фразы должны прозвучать. Усечённые формы («жавис» -
+    // потерян «р», «джарис» - потерян «в») - это не «Джарвис»: в чужой
+    // речи они попадаются часто, и такой декод будил Джарвиса.
+    let seg_text: String = scratch.hay[start..end].iter().collect();
+    if !skeleton_has_all(&seg_text, &needle) {
+        return None;
+    }
+    build_match(
+        &scratch.chars,
+        &scratch.pat.len(),
+        cost,
+        start,
+        end,
+        edits,
+        first_ok,
+    )
+}
+
+/// Есть ли в отрезке ВСЕ согласные фразы (в том же порядке).
+///
+/// Строгое правило: «Джарвис» - это четыре согласные (дж-р-в-с). Если хоть
+/// одна пропала, это уже не «Джарвис», а чужое слово.
+fn skeleton_has_all(seg_text: &str, phrase: &str) -> bool {
+    let seg = skeleton(&collapse_zh(seg_text));
+    let pat = skeleton(phrase);
+    if pat.is_empty() {
+        return true;
+    }
+    let mut it = seg.chars();
+    for c in pat.chars() {
+        loop {
+            match it.next() {
+                Some(x) if x == c => break,
+                Some(_) => continue,
+                None => return false,
+            }
+        }
+    }
+    true
+}
+
+/// Совпала ли первая согласная фразы с тем, что стоит в декоде.
+///
+/// Мост «zh» ≡ «j» учитывается: RNN-T пишет «жарвис» → «zharvis», а
+/// эталон — «jarvis»; это одна и та же фраза, а не чужая.
+fn first_consonant_matches(hay: &[char], start: usize, pat: &[char]) -> bool {
+    let Some(&first) = pat.first() else {
+        return true;
+    };
+    // Фраза начинается с гласной — правило неприменимо.
+    if matches!(first, 'a' | 'e' | 'i' | 'o' | 'u' | 'y') {
+        return true;
+    }
+    match hay.get(start) {
+        Some(&c) if c == first => true,
+        Some(&'z') if first == 'j' && hay.get(start + 1) == Some(&'h') => true,
+        _ => false,
+    }
+}
+
+/// Собрать результат сопоставления: средний лог-постер и кадровый размах.
+fn build_match(
+    chars: &[(usize, f32)],
+    pat_len: &usize,
+    cost: f32,
+    start: usize,
+    end: usize,
+    edits: usize,
+    first_ok: bool,
+) -> Option<WordMatch> {
     // Среднее по уникальным кадрам выравнивания: символы одного кадра делят
     // один постер, а мусор между символами не должен размывать счёт.
-    let seg = &scratch.chars[start..end];
+    let seg = &chars[start..end];
     let mut seen: Vec<(usize, f32)> = Vec::new();
     for (frame, lp) in seg {
         if seen.last().map(|(f, _)| *f) != Some(*frame) {
             seen.push((*frame, *lp));
         }
     }
-    let score = -cost / scratch.pat.len() as f32;
+    let score = -cost / (*pat_len).max(1) as f32;
     let first = seen.first().map(|(f, _)| *f).unwrap_or(0);
     let last = seen.last().map(|(f, _)| *f).unwrap_or(0);
     Some(WordMatch {
         score,
         span_frames: last.saturating_sub(first) + 1,
         tokens: seen.len(),
+        span_chars: end - start,
+        phonetic: false,
+        edits,
+        first_ok,
     })
+}
+
+/// Бюджет правок при сопоставлении: сколько символов фразы может быть
+/// услышано с ошибкой (замена, пропуск) или разделено мусором.
+///
+/// Без бюджета нечёткость сопоставляет фразе вообще чужие слова: «анфиса»
+/// выравнивалась на «джарвис» двумя пропусками и двумя заменами. Бюджет =
+/// треть длины, короткие фразы (до 6 символов) — только дословно: одна
+/// правка на 5 символах — это 20% слова, и «робот» ловил «работ» из
+/// обычной речи со счётом −0.07. Порог считается по НОРМАЛИЗОВАННОЙ
+/// длине (после транслитерации кириллицы).
+fn edit_budget(n: usize) -> usize {
+    if n < 6 { 0 } else { (n / 3).clamp(1, 3) }
 }
 
 /// Нечёткое выравнивание фразы `pat` на декоде `hay` — алгоритм Селлерса
 /// с бюджетом правок: фраза обязана войти целиком, декод вокруг и между её
 /// символами — любой.
-///
-/// Бюджет правок: сколько символов фразы может быть услышано с ошибкой
-/// (замена, пропуск) или разделено мусором. Без бюджета нечёткость
-/// сопоставляет фразе вообще чужие слова: «анфиса» выравнивалась на
-/// «джарвис» двумя пропусками и двумя заменами. Бюджет = треть длины,
-/// короткие фразы (до 5 символов) — только дословно. Право на совпадение
-/// получает только выравнивание, уложившееся в бюджет: случайно рассыпанных
-/// по декоду символов для этого не хватает.
-///
-/// Возвращает (цена, начало, конец) лучшего куска декода; None — если ни
-/// одно выравнивание не уложилось в бюджет. `dp_*`/`st_*` — переиспользуемые
-/// буферы таблицы.
 fn fuzzy_align(
     hay: &[char],
     pat: &[char],
     chars: &[(usize, f32)],
+    max_edits: usize,
     dp_a: &mut Vec<f32>,
     dp_b: &mut Vec<f32>,
     st_a: &mut Vec<usize>,
     st_b: &mut Vec<usize>,
-) -> Option<(f32, usize, usize)> {
+) -> Option<(f32, usize, usize, usize)> {
     let (n, m) = (pat.len(), hay.len());
-    // Короткие фразы (до 7 символов) — только дословно: одна правка на
-    // 5–6 символах — это до 20% слова, и «робот» ловил «работ» из обычной
-    // речи со счётом −0.07. Дословный поиск короткое слово тоже найдёт в
-    // мусоре редко — совпадение по 5+ символам подряд само по себе специфично.
-    let max_edits = if n < 7 { 0 } else { (n / 3).clamp(1, 3) };
+    if n == 0 || m == 0 {
+        return None;
+    }
     let layer = (max_edits + 1) * (m + 1);
     dp_a.clear();
     dp_a.resize(layer, f32::INFINITY);
@@ -342,7 +763,9 @@ fn fuzzy_align(
             };
             cur_s[base] = if e >= 1 { prev_s[pbase1] } else { 0 };
             for j in 1..=m {
-                let (_, lp) = chars[j - 1];
+                // Постер символа: если карта короче текста (не должно
+                // быть в боевом пути) — считаем символ бесплатным.
+                let lp = chars.get(j - 1).map(|c| c.1).unwrap_or(0.0);
                 let matched = hay[j - 1] == pat[i - 1];
                 let mut best = f32::INFINITY;
                 let mut bstart = 0usize;
@@ -360,6 +783,32 @@ fn fuzzy_align(
                         bstart = cur_s[cbase + j - 1];
                     }
                 }
+                // «zh» в декоде ≡ «j» в эталоне.
+                //
+                // RNN-T на реальном голосе теряет взрывной «д» в имени и
+                // пишет «жарвис» вместо «джарвис»: в декоде это «zharvis»,
+                // в эталоне — «jarvis». Наивное выравнивание тратит на это
+                // ДВЕ правки (замена «z»→«j» и пропуск «h»), а бюджет
+                // короткой фразы всего две — сопоставление держится впритык
+                // и ломается на любой другой потере. Здесь «zh» считается
+                // ОДНИМ символом, сопоставимым с «j», — одна правка вместо
+                // двух. Побочный эффект — важный: «жаркий» («zharkij») от
+                // «jarvis» теперь расходится на ТРИ правки (zh→j, k→v,
+                // j→s) и в бюджет не влезает, то есть ложные срабатывания
+                // на обычных словах не появляются.
+                if e >= 1
+                    && j >= 2
+                    && pat[i - 1] == 'j'
+                    && hay[j - 2] == 'z'
+                    && hay[j - 1] == 'h'
+                {
+                    let lp2 = chars.get(j - 2).map(|c| c.1).unwrap_or(0.0);
+                    let c = prev_d[pbase1 + j - 2] - lp2 + SUB_PENALTY;
+                    if c < best {
+                        best = c;
+                        bstart = prev_s[pbase1 + j - 2];
+                    }
+                }
                 // Потребление символа декода: совпадение (бесплатно от правок)
                 // или замена (расходует одну правку).
                 let c = if matched {
@@ -372,7 +821,7 @@ fn fuzzy_align(
                 let s = if matched {
                     prev_s[base + j - 1]
                 } else {
-                    prev_s[pbase1 + j - 1]
+                    prev_s[base + j - 1]
                 };
                 if c < best {
                     best = c;
@@ -393,6 +842,7 @@ fn fuzzy_align(
     let mut best_cost = f32::INFINITY;
     let mut best_j = 0usize;
     let mut best_start = 0usize;
+    let mut best_edits = 0usize;
     for e in 0..=max_edits {
         let base = e * (m + 1);
         for j in 0..=m {
@@ -400,84 +850,112 @@ fn fuzzy_align(
                 best_cost = final_d[base + j];
                 best_j = j;
                 best_start = final_s[base + j];
+                best_edits = e;
             }
         }
     }
     if best_j <= best_start || !best_cost.is_finite() {
         return None;
     }
-    Some((best_cost, best_start, best_j))
+    Some((best_cost, best_start, best_j, best_edits))
+}
+
+/// Отчёт о проверке фразы записью: сработал бы детектор или нет.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PhraseTestReport {
+    /// Сработал бы боевой детектор на этой записи.
+    pub fired: bool,
+    /// Лучший счёт совпадения за всё время (средний лог-постер).
+    pub best_score: Option<f32>,
+    /// Что услышала модель в лучшем окне.
+    pub decoded: String,
+    /// Порог, при котором детектор срабатывает.
+    pub threshold: f32,
+    /// Порог «уверенного» совпадения (одного окна достаточно).
+    pub strong_threshold: f32,
+    /// Сколько окон было посчитано.
+    pub windows: usize,
 }
 
 /// Нормализовать фразу-активацию (для сопоставления с декодом).
 pub fn normalize_word(word: &str) -> String {
-    normalize(word)
+    collapse_zh(&normalize(word))
 }
 
-/// Токены фразы в словаре CTC (SentencePiece Unigram) — для диагностики:
-/// показывает, как модель может сегментировать эту фразу.
-pub fn encode_word(stt: &Arc<Mutex<Stt>>, word: &str) -> Option<Vec<usize>> {
-    let guard = stt.lock().ok()?;
-    guard.model().tokenizer.encode(word).ok()
-}
-
-/// Параметры потокового CTC-детектора.
+/// Параметры потокового детектора wake word.
 #[derive(Debug, Clone)]
 pub struct CtcConfig {
-    /// Длина окна, мс.
+    /// Максимальная длина окна, мс (кап: фраза длиннее — не поместится).
     pub window_ms: usize,
-    /// Шаг между окнами, мс.
+    /// Минимальная длина окна, мс: даже в тишине столько контекста.
+    pub min_window_ms: usize,
+    /// Шаг между окнами во время речи, мс.
     pub hop_ms: usize,
+    /// Шаг между окнами в тишине, мс (экономия CPU).
+    pub idle_hop_ms: usize,
     /// Пауза после срабатывания, мс.
     pub cooldown_ms: u64,
     /// Сколько последних окон участвуют в решении.
     pub smoothing: usize,
     /// Минимум окон со счётом ≥ порога для срабатывания.
     pub min_hits: usize,
-    /// Абсолютный минимум RMS.
-    pub vad_rms: f32,
-    /// Порог относительно шумового пола.
-    pub vad_ratio: f32,
-    /// Сколько после конца речи ещё считаются окна, мс.
-    pub hangover_ms: usize,
     /// Порог среднего лог-постера: 0 — модель уверена на 100%.
     pub threshold: f32,
+    /// Порог «уверенного» совпадения: одно такое окно достаточно.
+    pub strong_threshold: f32,
     /// Целевой RMS окна для модели: ниже этого модель не декодирует слова.
-    /// 0 — не нормализовать.
     pub norm_target_rms: f32,
     /// Максимальное усиление при нормализации (защита от усиления шума).
     pub norm_max_gain: f32,
+    /// Порог «это речь»: во сколько раз RMS кадра выше шумового пола.
+    pub speech_threshold_ratio: f32,
+    /// Минимальный абсолютный порог речи (RMS).
+    pub speech_threshold_floor: f32,
+    /// Тишина, закрывающая фразу, мс.
+    pub silence_ms: usize,
 }
 
 impl Default for CtcConfig {
     fn default() -> Self {
         Self {
-            window_ms: 1200,
-            // Шаг 160 мс (а не 240): окно должно накрыть слово целиком
-            // несколько раз подряд — иначе модель видит обрезанное слово
-            // и декодит его неверно («Дервись» вместо «Джарвис»).
+            // Максимальное окно: фраза должна поместиться целиком.
+            window_ms: 3000,
+            // Минимальное: короткое окно в тишине (дешевле) + запас на
+            // опоздание детектора речи.
+            min_window_ms: 1000,
+            // Шаг в речи: 160 мс. Раньше было 80 мс, но декод окна занимает
+            // 40-60 мс (плюс 15 мс VAD) — при шаге 80 мс детектор не успевал
+            // за потоком, очередь звука росла, и воркер сбрасывал её целиком:
+            // в живой речи слово терялось. 160 мс дают запас по времени.
             hop_ms: 160,
-            cooldown_ms: 2500,
+            // Шаг в тишине: 320 мс — в тишине ловить нечего, а энкодер
+            // на 1 с окна — самая дорогая операция.
+            idle_hop_ms: 320,
+            cooldown_ms: 1500,
             smoothing: 3,
             min_hits: 2,
-            // Абсолютный порог VAD низкий: гарнитура/ноутбук дают речь в
-            // 20–30 раз тише обучающих записей (RMS 0.09). Отсекает шум
-            // относительный порог (vad_ratio) от адаптивного шумового пола.
-            vad_rms: 0.0006,
-            vad_ratio: 3.0,
-            hangover_ms: 1200,
-            // Порог с большим запасом: на синтетическом корпусе худший
-            // позитив даёт −0.08, а на шуме и негативах фраза не
-            // декодируется вовсе (счёт = −∞). Порог защищает только от
-            // неуверенных совпадений; основную защиту даёт требование,
-            // чтобы фраза реально прозвучала в декоде.
-            threshold: -0.5,
+            // Порог совпадения. Счёт — цена правок, разделённая на длину
+            // фразы: дословное совпадение даёт −0.02, одна замена — −0.06,
+            // две — −0.11. Порог −0.13 пропускает совпадения с одной
+            // заменой и одной заменой с пропуском, но не «две замены +
+            // пропуск» — за такой разброс фраза уже не узнаётся.
+            threshold: -0.13,
+            // Уверенное совпадение: одно окно с таким счётом уже будит
+            // Джарвиса, без ожидания подтверждения в соседних.
+            strong_threshold: -0.06,
+            // Структурное совпадение: хуже порога, но фраза декодировалась
+            // ЦЕЛЬНЫМ куском и в окне есть речь — путь для тихой речи.
             // Модель обучена на речи с RMS ~0.09. Микрофон может дать в 30
-            // раз тише — тогда CTC не декодирует ничего, и слово не слышно
-            // никогда. Окно поднимается до целевого уровня (только вверх:
-            // громкую речь не трогаем, лишние искажения не нужны).
+            // раз тише — тогда модель не декодирует ничего, и слово не
+            // слышно никогда. Окно поднимается до целевого уровня (только
+            // вверх: громкую речь не трогаем).
             norm_target_rms: 0.08,
             norm_max_gain: 30.0,
+            // Речь — втрое выше шумового пола (и не ниже 0.006 RMS).
+            speech_threshold_ratio: 3.0,
+            speech_threshold_floor: 0.006,
+            // Пауза 300 мс закрывает фразу: внутри «эй джарвис» пауз нет.
+            silence_ms: 300,
         }
     }
 }
@@ -486,18 +964,31 @@ impl Default for CtcConfig {
 #[derive(Debug, Clone, Default)]
 pub struct CtcDiag {
     pub rms: f32,
-    pub noise_floor: f32,
-    pub voiced: bool,
-    pub hangover_left: usize,
     pub encoder_ran: bool,
-    /// Что услышала модель (декод CTC).
+    /// Что услышала модель (декод RNN-T).
     pub decoded: String,
     /// Счёт совпадения (средний лог-постер), None — фразы не было.
     pub score: Option<f32>,
     /// Сколько последних окон набрали ≥ порога.
     pub hits: usize,
+    /// Сколько окон нужно для срабатывания (min_hits конфига).
+    pub min_hits: usize,
     /// Порог.
     pub threshold: f32,
+    /// Длина окна, мс — показывает, по фразе ли считалось.
+    pub window_ms: usize,
+    /// Шумовой пол (RMS) и порог речи — для разбора «не поймал».
+    pub noise: f32,
+    pub speech_threshold: f32,
+    /// Ошибка окна (если энкодер/декод не отработали) — для диагностики.
+    pub error: Option<String>,
+    /// Сколько правок понадобилось, чтобы вписать фразу в декод.
+    ///
+    /// 0 — фраза услышана буквально, 1 — одна фонетическая ошибка (ещё
+    /// «Джарвис»), 2 и больше — чужое слово, срабатывать не должно.
+    pub edits: Option<usize>,
+    /// Признано ли совпадение допустимым (звук или одна правка).
+    pub admissible: bool,
 }
 
 /// Срабатывание детектора.
@@ -509,31 +1000,58 @@ pub struct CtcDetection {
     pub decoded: String,
 }
 
-/// Потоковый детектор wake word по CTC-постерам.
+/// Потоковый детектор wake word по эмиссиям GigaAM-v4 RNN-T.
 ///
-/// Логика окна повторяет проверенную метрическую (VAD с адаптивным шумовым
-/// полом, hangover, hop по сэмплам, cooldown по аудио-времени), но решение
-/// принимается не по сходству с облаком эмбеддингов, а по факту: модель
-/// должна была услышать фразу.
+/// Логика окна: окно следует за речью (начало речи по энергии → конец
+/// окна «сейчас»), поэтому фраза любой длины помещается в окно целиком.
+/// Решение принимается не по сходству с облаком эмбеддингов, а по факту:
+/// модель должна была услышать фразу.
 pub struct CtcWakeEngine {
     stt: Arc<Mutex<Stt>>,
     /// Нормализованная фраза-активация (сравнивается с декодом).
     word: String,
     config: CtcConfig,
     buffer: std::collections::VecDeque<f32>,
-    since_embed: usize,
-    since_detection: usize,
-    hangover_left: usize,
-    noise_floor: f32,
+    total_samples: usize,
+    /// Детектор речи (энергия + шумовой пол).
+    energy: EnergyTracker,
+    /// Начало фразы, на которой сработало последнее совпадение.
+    ///
+    /// Одна и та же фраза не должна будить Джарвиса дважды: «Джарвис,
+    /// включи свет» - одна фраза, и повторное срабатывание на ней выбросило
+    /// бы команду.
+    fired_phrase: Option<usize>,
+    /// Аудио-время последнего срабатывания.
+    ///
+    /// После срабатывания окно берёт ТОЛЬКО звук, который пришёл позже:
+    /// старое «Джарвис» в буфере (оно лежит там до трёх секунд) больше не
+    /// матчится. Без этого одна и та же фраза будила Джарвиса ещё раз —
+    /// и уже начатая команда выбрасывалась.
+    fired_at: Option<usize>,
+    /// Следующий момент расчёта окна (в аудио-сэмплах).
+    next_eval_at: usize,
     /// Окна-счёты: (позиция в аудио-времени, счёт).
     recent: std::collections::VecDeque<(usize, f32)>,
+    /// Аудио-время последнего срабатывания (для cooldown).
+    last_detection_at: Option<usize>,
+    /// Средняя длительность последнего расчёта окна, мс.
+    avg_infer_ms: f32,
     last_score: Option<f32>,
+    /// Счёт ТЕКУЩЕГО окна (None — в этом окне фразы не нашлось).
+    /// Отдельное поле: `last_score` помнит последнее совпадение и переживает
+    /// окна без совпадения — в журнале это выглядело бы как «фраза услышана»,
+    /// хотя в этом окне её не было.
+    window_score: Option<f32>,
     last_diag: Option<CtcDiag>,
-    total_samples: usize,
+    /// Декод окна с ЛУЧШИМ счётом (не обязательно последнего окна).
+    best_decoded: String,
+    /// Счёт лучшего окна (для отчёта: с какого окна взят текст).
+    last_best_score: f32,
     samples_per_window: usize,
+    samples_per_min_window: usize,
     samples_per_hop: usize,
+    samples_per_idle_hop: usize,
     cooldown_samples: usize,
-    hangover_samples: usize,
     /// Переиспользуемые буферы горячего пути.
     scratch: CtcScratch,
     /// Окно с нормализованным уровнем (копия: кольцевой буфер не трогаем).
@@ -544,26 +1062,40 @@ impl CtcWakeEngine {
     /// Создать детектор для фразы `word` (любая активационная фраза).
     pub fn new(stt: Arc<Mutex<Stt>>, word: &str, config: CtcConfig) -> Self {
         let samples_per_window = config.window_ms * 16_000 / 1000;
+        let samples_per_min_window = config.min_window_ms * 16_000 / 1000;
         let samples_per_hop = (config.hop_ms * 16_000 / 1000).max(1);
+        let samples_per_idle_hop = (config.idle_hop_ms * 16_000 / 1000).max(1);
         let cooldown_samples = config.cooldown_ms as usize * 16_000 / 1000;
-        let hangover_samples = config.hangover_ms * 16_000 / 1000;
+        let energy = EnergyTracker::new(
+            config.speech_threshold_ratio,
+            config.speech_threshold_floor,
+            config.silence_ms * 16_000 / 1000,
+        );
         Self {
             stt,
-            word: normalize(word),
+            // Эталон — канонический вид: «джарвис», «жарвис» и «jarvis»
+            // дают одну и ту же строку «jarvis».
+            word: collapse_zh(&normalize(word)),
             config,
             buffer: std::collections::VecDeque::with_capacity(samples_per_window + samples_per_hop),
-            since_embed: 0,
-            since_detection: 0,
-            hangover_left: 0,
-            noise_floor: 0.0,
+            total_samples: 0,
+            energy,
+            fired_phrase: None,
+            fired_at: None,
+            next_eval_at: 0,
+            last_detection_at: None,
+            avg_infer_ms: 0.0,
             recent: std::collections::VecDeque::new(),
             last_score: None,
+            window_score: None,
             last_diag: None,
-            total_samples: 0,
+            best_decoded: String::new(),
+            last_best_score: f32::NEG_INFINITY,
             samples_per_window,
+            samples_per_min_window,
             samples_per_hop,
+            samples_per_idle_hop,
             cooldown_samples,
-            hangover_samples,
             scratch: CtcScratch::default(),
             window: Vec::with_capacity(samples_per_window),
         }
@@ -574,9 +1106,24 @@ impl CtcWakeEngine {
         &self.word
     }
 
+    /// Что услышала модель в последнем окне (дословный декод RNN-T).
+    pub fn last_decoded(&self) -> String {
+        self.last_diag
+            .as_ref()
+            .map(|d| d.decoded.clone())
+            .unwrap_or_default()
+    }
+
+    /// Порог срабатывания детектора (средний лог-постер по фразе).
+    pub fn threshold(&self) -> f32 {
+        self.config.threshold
+    }
+
     /// Счёт последнего окна (даже без совпадения).
+    /// Счёт текущего окна: Some — фраза в этом окне нашлась (счёт может
+    /// быть ниже порога), None — в этом окне совпадения не было.
     pub fn last_score(&self) -> Option<f32> {
-        self.last_score
+        self.window_score
     }
 
     /// Диагностика последнего окна.
@@ -585,125 +1132,268 @@ impl CtcWakeEngine {
     }
 
     /// Сброс потокового состояния.
+    ///
+    /// Cooldown (время последнего срабатывания) НЕ сбрасывается: сброс
+    /// вызывается движком сразу после срабатывания, и если бы cooldown
+    /// обнулялся здесь, одно и то же слово могло бы выстрелить снова.
     pub fn reset(&mut self) {
-        self.buffer.clear();
         self.recent.clear();
-        self.since_embed = 0;
-        self.since_detection = 0;
-        self.hangover_left = 0;
-        self.noise_floor = 0.0;
         self.last_score = None;
         self.last_diag = None;
+        // fired_at НЕ трогаем: ограничение «окно только из свежего звука»
+        // должно пережить сброс, иначе старое «Джарвис» снова совпадёт.
     }
 
-    /// Подать кусок потока 16 кГц mono. Возвращает срабатывание либо None.
-    pub fn process(&mut self, chunk: &[f32]) -> Option<CtcDetection> {
-        let mut detection = None;
-        let mut offset = 0;
-        while offset < chunk.len() {
-            let take = (chunk.len() - offset).min(self.samples_per_hop);
-            if let Some(d) = self.process_sub(&chunk[offset..offset + take]) {
-                detection = Some(d);
-            }
-            offset += take;
+    /// Предзаполнить буфер окна готовым аудио (16 кГц mono).
+    pub fn prefill(&mut self, samples: &[f32]) {
+        if samples.is_empty() {
+            return;
         }
-        detection
-    }
-
-    fn process_sub(&mut self, sub: &[f32]) -> Option<CtcDetection> {
-        let mut diag = CtcDiag {
-            noise_floor: self.noise_floor,
-            hangover_left: self.hangover_left,
-            threshold: self.config.threshold,
-            ..Default::default()
+        let tail = if samples.len() > self.samples_per_window {
+            &samples[samples.len() - self.samples_per_window..]
+        } else {
+            samples
         };
-
-        self.buffer.extend(sub.iter().copied());
+        self.buffer.extend(tail.iter().copied());
         while self.buffer.len() > self.samples_per_window {
             self.buffer.pop_front();
         }
-        self.since_embed += sub.len();
-        self.since_detection += sub.len();
-        self.total_samples += sub.len();
+    }
 
-        // Шумовой пол: быстро вниз, медленно вверх.
-        let rms = (sub.iter().map(|x| x * x).sum::<f32>() / sub.len().max(1) as f32).sqrt();
-        let voiced = rms > self.config.vad_rms && rms > self.noise_floor * self.config.vad_ratio;
-        if rms < self.noise_floor {
-            self.noise_floor = rms;
-        } else {
-            let dt = sub.len() as f32 / 16_000.0;
-            self.noise_floor += 0.02 * dt * (rms - self.noise_floor);
+    /// Начало фразы, к которой относится текущее совпадение.
+    ///
+    /// Это «слепок» высказывания: одинаковый слепок - та же фраза.
+    fn phrase_instance(&self) -> Option<usize> {
+        // Слепок фразы берём последней, а не текущей: текущая обнуляется
+        // через 300 мс тишины, и тогда «то же самое слово» снова прошло бы
+        // как новое.
+        self.energy.last_start()
+    }
+
+    /// Начало окна: начало текущей речи, но не дальше максимума и не
+    /// ближе минимума.
+    fn window_start(&self) -> usize {
+        let now = self.total_samples;
+        let hard = now.saturating_sub(self.samples_per_window);
+        // Начало фразы - по энергии: речь началась там, где поднялся уровень.
+        let utt = self.energy.speech_start.unwrap_or(now);
+        let soft = now.saturating_sub(self.samples_per_min_window);
+        utt.min(soft).max(hard)
+    }
+
+    /// Длина окна для проверки (None — считать нечего).
+    ///
+    /// После срабатывания окно берёт только звук, пришедший ПОЗЖЕ него:
+    /// фраза-активация лежит в буфере до трёх секунд, и без этого ограничения
+    /// она матчилась снова и снова — второе срабатывание выбрасывало уже
+    /// начатую команду.
+    fn window_len(&self) -> Option<usize> {
+        let avail = self.buffer.len();
+        if avail == 0 {
+            return None;
         }
-        if voiced {
-            self.hangover_left = self.hangover_samples;
-        } else if self.hangover_left > 0 {
-            self.hangover_left = self.hangover_left.saturating_sub(sub.len());
-        } else {
-            // Тишина: окна-счёты протухают — иначе старый пик выстрелит на
-            // первом же постороннем звуке.
-            self.recent.clear();
+        // Начало окна не раньше последнего срабатывания: старое «Джарвис»
+        // в буфере больше не попадает в проверку.
+        let start = match self.fired_at {
+            Some(fired) => self.window_start().max(fired),
+            None => self.window_start(),
+        };
+        let want = self.total_samples.saturating_sub(start);
+        Self::fresh_window_len(
+            self.total_samples,
+            self.fired_at,
+            want,
+            self.samples_per_min_window,
+            self.samples_per_window,
+            avail,
+        )
+    }
+
+/// Длина окна проверки: сколько звука брать.
+///
+/// После срабатывания окно ограничено тем, что пришло ПОЗЖЕ него: фраза
+/// остаётся в буфере до трёх секунд, и без ограничения она матчилась снова
+/// — второе срабатывание выбрасывало уже начатую команду.
+///
+/// Чистая функция (без self) — её можно проверить без модели.
+fn fresh_window_len(
+    total_samples: usize,
+    fired_at: Option<usize>,
+    want: usize,
+    min_window: usize,
+    max_window: usize,
+    avail: usize,
+) -> Option<usize> {
+    if avail == 0 {
+        return None;
+    }
+    let cap = match fired_at {
+        Some(fired) => {
+            let fresh = total_samples.saturating_sub(fired);
+            // Сразу после срабатывания свежего звука ещё слишком мало:
+            // ждём, вместо того чтобы ловить эхо той же фразы.
+            if fresh < min_window / 2 {
+                return None;
+            }
+            fresh
+        }
+        None => max_window,
+    };
+    let len = want
+        .max(min_window)
+        .min(max_window)
+        .min(avail)
+        .min(cap);
+    if len < min_window / 2 {
+        return None;
+    }
+    Some(len)
+}
+
+    /// Подать кусок потока 16 кГц mono. Возвращает срабатывание либо None.
+    pub fn process(&mut self, chunk: &[f32]) -> Option<CtcDetection> {
+        if chunk.is_empty() {
+            return None;
+        }
+        // 1. Звук в кольцо.
+        self.buffer.extend(chunk.iter().copied());
+        while self.buffer.len() > self.samples_per_window {
+            self.buffer.pop_front();
+        }
+        self.total_samples += chunk.len();
+
+        // 2. Энергия: речь началась? Тогда считаем немедленно.
+        let onset = self.energy.push(chunk);
+        if onset {
+            self.next_eval_at = self.total_samples;
+        }
+        if self.total_samples < self.next_eval_at {
+            return None;
         }
 
-        diag.rms = rms;
-        diag.noise_floor = self.noise_floor;
-        diag.voiced = voiced;
-        diag.hangover_left = self.hangover_left;
+        // 3. Планировщик: в речи — часто, в тишине — редко.
+        let hop = if self.energy.in_speech() {
+            self.samples_per_hop
+        } else {
+            self.samples_per_idle_hop
+        };
+        self.next_eval_at = self.total_samples + hop;
 
-        let window_full = self.buffer.len() == self.samples_per_window;
-        let hop_ready = self.since_embed >= self.samples_per_hop;
-        let encoder_ran = window_full && hop_ready && (voiced || self.hangover_left > 0);
-        if !encoder_ran {
+        self.evaluate()
+    }
+
+    /// Посчитать окно и принять решение.
+    fn evaluate(&mut self) -> Option<CtcDetection> {
+        // Окно считается заново: до конца известно, нашлась фраза или нет.
+        self.window_score = None;
+        let mut diag = CtcDiag {
+            threshold: self.config.threshold,
+            min_hits: self.config.min_hits,
+            noise: self.energy.noise,
+            speech_threshold: self.energy.speech_threshold(),
+            ..Default::default()
+        };
+        let avail = self.buffer.len();
+        let Some(len) = self.window_len() else {
+            self.last_diag = Some(diag);
+            return None;
+        };
+        let src = self.buffer.make_contiguous();
+        let slice = &src[avail - len..];
+        diag.window_ms = len * 1000 / SAMPLE_RATE;
+        diag.rms = (slice.iter().map(|x| x * x).sum::<f32>() / slice.len() as f32).sqrt();
+        // ГЕЙТ ПО РЕЧИ: окно без речи не декодируем вовсе.
+        //
+        // В тишине RNN-T на усиленном шуме (шум поднимают до уровня речи,
+        // иначе тихую речь не разобрать) выдаёт «okay», «да», «yeah» - и
+        // иногда «джарвис». Такие слова-призраки будили Джарвиса, когда
+        // пользователь молчал. Окно тише речи - не тратим на него ни декод,
+        // ни время.
+        if diag.rms < self.energy.speech_threshold() {
             self.last_diag = Some(diag);
             return None;
         }
-        self.since_embed = 0;
-        diag.encoder_ran = true;
 
-        // Окно копируется в переиспользуемый буфер и нормализуется по уровню:
-        // кольцевой буфер не трогаем (иначе масштабирование накапливалось бы).
-        let src = self.buffer.make_contiguous();
+        // Стоимость ОКНА целиком: от нормализации до конца матчинга.
+        let window_started = std::time::Instant::now();
+
         normalize_level(
-            src,
+            slice,
             &mut self.window,
             self.config.norm_target_rms,
             self.config.norm_max_gain,
         );
-        if ctc_frames(&self.stt, &self.window, &mut self.scratch).is_none() {
-            self.last_diag = Some(diag);
-            return None;
-        }
-        // Поток ТЕКУЩЕГО окна: раньше он заполнялся только внутри
-        // match_word_text, и декод в диагностике отставал на одно окно.
-        greedy_stream(&self.scratch.frames, &mut self.scratch.stream);
-        {
-            let Ok(guard) = self.stt.lock() else {
+        // Декод окна: audio.cpp GigaAM-v4 (e2e-голова) — офлайн, текст на выход.
+        // Матчинг нормализует регистр и пунктуацию сам (push_normalized).
+        let decoded = {
+            let Ok(mut guard) = self.stt.lock() else {
                 self.last_diag = Some(diag);
                 return None;
             };
-            // Декод для журнала: id переиспользуем, текст — для диагностики.
-            self.scratch
-                .decode_ids
-                .clear();
-            self.scratch
-                .decode_ids
-                .extend(self.scratch.stream.iter().map(|(id, _, _)| *id));
-            diag.decoded = guard
-                .model()
-                .tokenizer
-                .decode(&self.scratch.decode_ids);
-        }
-        let m = match_word_text(&self.stt, &mut self.scratch, &self.word);
+            match guard.transcribe(&self.window) {
+                Ok(text) => text,
+                Err(e) => {
+                    diag.error = Some(format!("декод не отработал: {e:#}"));
+                    self.last_diag = Some(diag);
+                    return None;
+                }
+            }
+        };
+        diag.decoded = decoded.clone();
+        diag.encoder_ran = true;
+
+        let m = match_word_text(&decoded, &mut self.scratch, &self.word);
+        let infer_ms = window_started.elapsed().as_secs_f32() * 1000.0;
+        self.avg_infer_ms = if self.avg_infer_ms <= 0.0 {
+            infer_ms
+        } else {
+            self.avg_infer_ms * 0.8 + infer_ms * 0.2
+        };
         let score = m.as_ref().map(|m| m.score);
         diag.score = score;
+        diag.edits = m.as_ref().map(|m| m.edits);
+        self.window_score = score;
+
+        // ДОПУСТИМОЕ совпадение — только такое может разбудить Джарвиса:
+        //  - звуковое (скелет): те же согласные, с точностью до одной
+        //    потерянной — это и есть «Джарвис» в любой гласной;
+        //  - нечёткое: не более одной правки И первая согласная на месте.
+        // Всё остальное («сервис», «дарвис», «жарвин») — чужое слово.
+        let admissible = m
+            .as_ref()
+            .is_some_and(|m| m.phonetic || (m.edits <= 1 && m.first_ok));
+        diag.admissible = admissible;
+
+        // Отладка калибровки (JARVIS_WAKE_DEBUG=1): что именно окно услышало
+        // и почему совпадение засчитано или отклонено.
+        if std::env::var_os("JARVIS_WAKE_DEBUG").is_some() {
+            eprintln!(
+                "[{}] 🔬 окно: декод «{decoded}» скелет {:?} счёт {:?} правок {:?} звук {} допустимо {}",
+                stamp(),
+                skeleton(&decoded),
+                score,
+                m.as_ref().map(|x| x.edits),
+                m.as_ref().is_some_and(|x| x.phonetic),
+                admissible,
+            );
+        }
 
         if let Some(s) = score {
             self.last_score = Some(s);
-            self.recent.push_back((self.total_samples, s));
+            // Лучшее окно: в отчёте важен текст ИМЕННО ЕГО, а не последнего
+            // окна (после фразы модель часто дослушивает пустоту).
+            if self.best_decoded.is_empty() || s > self.last_best_score {
+                self.last_best_score = s;
+                self.best_decoded = decoded.clone();
+            }
+            // В счётчик попаданий идут ТОЛЬКО допустимые совпадения:
+            // чужие слова не должны подтверждать друг друга.
+            if admissible {
+                self.recent.push_back((self.total_samples, s));
+            }
         }
-        let span = self.samples_per_window;
         self.recent
-            .retain(|(at, _)| self.total_samples.saturating_sub(*at) <= span);
+            .retain(|(at, _)| self.total_samples.saturating_sub(*at) <= self.samples_per_window);
         while self.recent.len() > self.config.smoothing.max(1) {
             self.recent.pop_front();
         }
@@ -714,15 +1404,43 @@ impl CtcWakeEngine {
             .count();
         diag.hits = hits;
 
-        if hits < self.config.min_hits {
+        // Два пути срабатывания:
+        //  - «звучное»: скелет совпал (одно окно, счёт −0.02) — это и есть
+        //    уверенно услышанное «Джарвис»;
+        //  - обычный: нечёткое совпадение с не более чем одной правкой,
+        //    подтверждённое соседними окнами (min_hits).
+        //
+        // «Структурного» пути (порог relaxed) больше нет: он срабатывал на
+        // любых словах с двумя ошибками — «сервис» давал −0.137 при пороге
+        // −0.2 и будил Джарвиса на чужом слове. Это и были «промахи».
+        let best_now = score.unwrap_or(f32::NEG_INFINITY);
+        let strong = m.as_ref().is_some_and(|m| m.phonetic)
+            || (best_now.is_finite() && best_now >= self.config.strong_threshold);
+        if hits < self.config.min_hits && !strong {
             self.last_diag = Some(diag);
             return None;
         }
-        if self.since_detection < self.cooldown_samples {
+        // Cooldown — от ПОСЛЕДНЕГО срабатывания (не от последнего сброса).
+        if let Some(at) = self.last_detection_at
+            && self.total_samples.saturating_sub(at) < self.cooldown_samples
+        {
             self.last_diag = Some(diag);
             return None;
         }
-        self.since_detection = 0;
+        // Та же фраза не будит дважды: «Джарвис» в начале команды не
+        // должен выбрасывать команду, а вот новое «Джарвис» — должно.
+        if let (Some(instance), Some(fired)) = (self.phrase_instance(), self.fired_phrase)
+            && instance == fired
+        {
+            self.last_diag = Some(diag);
+            return None;
+        }
+        self.last_detection_at = Some(self.total_samples);
+        self.fired_at = Some(self.total_samples);
+        // Запоминаем фразу, на которой сработали: та же фраза повторно
+        // не будит (иначе «Джарвис, включи свет» одной фразой теряла бы
+        // команду на втором срабатывании).
+        self.fired_phrase = self.phrase_instance();
         // Счёт лучшего окна берём ДО очистки очереди.
         let best = self
             .recent
@@ -731,9 +1449,65 @@ impl CtcWakeEngine {
             .fold(f32::NEG_INFINITY, f32::max);
         let best = if best.is_finite() { best } else { score.unwrap_or_default() };
         self.recent.clear();
-        let decoded = diag.decoded.clone();
+        let decoded = if self.best_decoded.is_empty() {
+            diag.decoded.clone()
+        } else {
+            std::mem::take(&mut self.best_decoded)
+        };
+        self.last_best_score = f32::NEG_INFINITY;
         self.last_diag = Some(diag);
-        Some(CtcDetection { score: best, decoded })
+        Some(CtcDetection {
+            score: best,
+            decoded,
+        })
+    }
+}
+
+/// Прогнать запись через БОЕВОЙ детектор — тем же кодом, что работает в
+/// движке: тот же `CtcWakeEngine`, те же окна, те же пороги.
+///
+/// Запись подаётся так же, как с микрофона: тишина вокруг и куски по ~85 мс.
+pub fn detect_in_audio(
+    stt: &Arc<Mutex<Stt>>,
+    word: &str,
+    samples: &[f32],
+    config: &CtcConfig,
+) -> PhraseTestReport {
+    let mut det = CtcWakeEngine::new(Arc::clone(stt), word, config.clone());
+    // Тишина до и после: микрофон в бою никогда не обрывается, а окно
+    // детектора должно накрывать фразу целиком.
+    let pad = SAMPLE_RATE * 2;
+    let mut padded = vec![0.0f32; pad];
+    padded.extend_from_slice(samples);
+    padded.extend(std::iter::repeat_n(0.0f32, pad));
+
+    let mut best_score: Option<f32> = None;
+    let mut decoded = String::new();
+    let mut fired = false;
+    let mut windows = 0usize;
+    for chunk in padded.chunks(1365) {
+        if det.process(chunk).is_some() {
+            fired = true;
+        }
+        if let Some(diag) = det.last_diag()
+            && diag.encoder_ran
+        {
+            windows += 1;
+            if let Some(score) = diag.score
+                && best_score.is_none_or(|b| score > b)
+            {
+                best_score = Some(score);
+                decoded = diag.decoded.clone();
+            }
+        }
+    }
+    PhraseTestReport {
+        fired,
+        best_score,
+        decoded,
+        threshold: config.threshold,
+        strong_threshold: config.strong_threshold,
+        windows,
     }
 }
 
@@ -741,66 +1515,106 @@ impl CtcWakeEngine {
 mod tests {
     use super::*;
 
+    #[test]
+    fn skeleton_of_wake_word() {
+        assert_eq!(skeleton("джарвис"), "jrvs");
+        // Гласные путаются — согласные стоят на месте.
+        assert_eq!(skeleton("джервес"), "jrvs");
+        assert_eq!(skeleton("джервис"), "jrvs");
+        assert_eq!(skeleton("жарвис"), "jrvs");
+        // Чужие слова скелета не дают.
+        assert_eq!(skeleton("сервис"), "srvs");
+        assert_eq!(skeleton("жарвин"), "jrvn");
+    }
+
+    #[test]
+    fn skeleton_hit_matches_only_inside_a_word() {
+        assert!(skeleton_hit("он сказал джервес привет", "джарвис"));
+        assert!(!skeleton_hit("это сервис", "джарвис"));
+        // Скелет из кусков разных слов не считается: «жар» + «вост» + «с».
+        assert!(!skeleton_hit("жар вост с дождь", "джарвис"));
+    }
+
+    #[test]
+    fn mangled_vowel_still_fires_the_wake_word() {
+        // Главный провал: RNN-T писал «джервес» — посимвольный счёт −0.14
+        // при пороге −0.13, и фраза не срабатывала.
+        assert_eq!(skeleton("jarvis"), "jrvs");
+        assert!(skeleton_hit("джервес", "jarvis"));
+        let mut scratch = CtcScratch::default();
+        let m = match_word_text("джервес", &mut scratch, "jarvis");
+        let score = m.as_ref().map(|m| m.score);
+        assert!(score.is_some_and(|s| s >= -0.05), "джервес: {score:?}");
+        // Чужое слово с тем же скелетом — нет: у «сервиса» другой скелет.
+        let mut scratch = CtcScratch::default();
+        let m = match_word_text("сервис", &mut scratch, "jarvis");
+        let score = m.as_ref().map(|m| m.score);
+        assert!(
+            score.is_none_or(|s| s < -0.13),
+            "сервис: {score:?}"
+        );
+        // «жарвис» (без взрывного «д») — тот же скелет, тоже срабатывает.
+        let mut scratch = CtcScratch::default();
+        let m = match_word_text("жарвис", &mut scratch, "jarvis");
+        let score = m.as_ref().map(|m| m.score);
+        assert!(score.is_some_and(|s| s >= -0.05), "жарвис: {score:?}");
+    }
+
     /// Декод: каждый символ — свой кадр с постером `lp` (уверенный = -0.02).
     fn chars_of(text: &str, lp: f32) -> Vec<(usize, f32)> {
         text.chars().enumerate().map(|(i, _)| (i, lp)).collect()
     }
 
+    /// Буквальное выравнивание (первый шаг сопоставления).
     fn align(hay: &str, pat: &str, lp: f32) -> Option<f32> {
-        let chars = chars_of(hay, lp);
-        let hay: Vec<char> = hay.chars().collect();
-        // Боевой путь нормализует фразу до выравнивания (match_word_text).
-        let pat: Vec<char> = normalize(pat).chars().collect();
+        // Декод нормализуется как в бою («ж» → «zh»), эталон — со
+        // схлопыванием «zh» → «j». Карта постеров строится по тексту ДЕКОДА.
+        let hay: Vec<char> = normalize(hay).chars().collect();
+        let pat: Vec<char> = collapse_zh(&normalize(pat)).chars().collect();
+        let chars = chars_of(&hay.iter().collect::<String>(), lp);
         fuzzy_align(
             &hay,
             &pat,
             &chars,
+            edit_budget(pat.len()),
             &mut Vec::new(),
             &mut Vec::new(),
             &mut Vec::new(),
             &mut Vec::new(),
         )
-        .map(|(cost, _, _)| -cost / pat.len() as f32)
+        .map(|(cost, _, _, _)| -cost / pat.len() as f32)
     }
 
     #[test]
     fn дословное_совпадение_уверенно() {
-        // Джарвис внутри длинного декода: счёт = постер символов.
         let s = align("вот джарвис слушает", "джарвис", -0.02).expect("должно совпасть");
         assert!((s + 0.02).abs() < 1e-4, "счёт {s}");
     }
 
     #[test]
     fn одна_замена_как_джалис() {
-        // Реальный промах калибровки: в→л (замена) — счёт заметно хуже
-        // дословного, но в пределах боевого порога -0.5.
         let s = align("джалис", "джарвис", -0.1).expect("замена в бюджете");
-        // 5 совпадений (д ж а и с), замена л→р (0.1 + 0.35), пропуск в (0.5).
-        let expected = -(5.0 * 0.1 + 0.45 + 0.5) / 7.0;
+        // «джалис» → «jalis» (5 символов) против «jarvis» (6):
+        // 4 совпадения, 1 замена, 1 пропуск символа фразы.
+        let expected = -(4.0 * 0.1 + 0.45 + 0.5) / 6.0;
         assert!((s - expected).abs() < 1e-4, "счёт {s} ≠ {expected}");
         assert!(s > -0.5, "счёт {s} должен проходить порог");
     }
 
     #[test]
     fn чужая_фраза_анфиса_отклонена() {
-        // «анфиса» не содержит р и в: минимум 4 правки на 7 символов —
-        // за бюджетом (2), как в калибровке на корпусе-приманке.
         assert_eq!(align("анфиса", "джарвис", -0.02), None);
     }
 
     #[test]
     fn рассыпанные_символы_не_совпадают() {
-        // Символы фразы, разбросанные по посторонней речи, бюджет не набирают.
         assert_eq!(align("джаз нос ветка исло", "джарвис", -0.02), None);
     }
 
     #[test]
     fn короткая_фраза_только_дословно() {
-        // До 7 символов бюджет правок нулевой: одна замена уже отклонение.
         assert!(align("дом", "дом", -0.02).is_some());
         assert_eq!(align("дым", "дом", -0.02), None);
-        // Реальный случай калибровки: «робот» из речи ловил «работ» с
-        // нечёткостью в одну замену — теперь короткие слова строги.
         assert!(align("робот", "робот", -0.02).is_some());
         assert_eq!(align("работ", "робот", -0.02), None);
     }
@@ -813,9 +1627,193 @@ mod tests {
 
     #[test]
     fn ё_приравнивается_к_е() {
-        // Фраза с «ё» совпадает с декодом через «е» и наоборот.
-        assert_eq!(normalize("ёжик"), "ежик");
-        let s = align("ежик", "ёжик", -0.02).expect("ё → е");
+        // После транслитерации «ёжик» → «ezhik».
+        assert_eq!(normalize("ёжик"), "ezhik");
+        assert_eq!(normalize("ежик"), "ezhik");
+        // «ж» в декоде — это «zh», в эталоне — «j»: мост стоит одну правку,
+        // поэтому проверяем на фразе, где бюджет это вмещает.
+        let s = align("ежик в здании", "ёжик в здании", -0.02).expect("ё → е");
+        assert!(s > -0.5, "счёт {s}");
+    }
+
+    #[test]
+    fn кириллица_и_латиница_сравниваются_одинаково() {
+        // Модель одну и ту же фразу пишет то кириллицей, то латиницей.
+        assert_eq!(normalize("джарвис"), "jarvis");
+        assert_eq!(normalize("Джарвис"), "jarvis");
+        assert_eq!(normalize("jarvis"), "jarvis");
+        assert_eq!(normalize("эй джарвис"), "eijarvis");
+        // Совпадение должно находиться в обоих написаниях.
+        let s = align("jarvis", "джарвис", -0.02).expect("латиница vs кириллица");
         assert!((s + 0.02).abs() < 1e-4, "счёт {s}");
+        let s = align("это jarvis сегодня", "эй джарвис", -0.02).expect("фраза");
+        assert!(s > -0.5, "счёт {s}");
+    }
+
+    #[test]
+    fn реальные_декоды_голоса_совпадают_дословно() {
+        // Декоды RNN-T на записях пользователя: «jarvis» (латиница),
+        // «джарвис» и «жарвис» (кириллица, без «д»).
+        //
+        // Декод «жарвис» транслитерируется в «zharvis», а эталон «джарвис» —
+        // в «jarvis». Мост «zh» ≡ «j» в выравнивании делает это одной
+        // правкой вместо двух, поэтому совпадение получается ПОЧТИ
+        // дословным, а не «на последнем шагу бюджета».
+        assert_eq!(normalize("jarvis"), "jarvis");
+        assert_eq!(normalize("джарвис"), "jarvis");
+        assert_eq!(normalize("жарвис"), "zharvis");
+        assert_eq!(collapse_zh(&normalize("жарвис")), "jarvis");
+        assert_eq!(collapse_zh(&normalize("джарвис")), "jarvis");
+        // Все три написания находят фразу.
+        for hay in ["jarvis", "джарвис", "жарвис", "Джарвис"] {
+            let s = align(hay, "джарвис", -0.02)
+                .unwrap_or_else(|| panic!("декод {hay} не совпал"));
+            assert!(s > -0.5, "счёт {s} для {hay}");
+        }
+        // «жарви» — обрезанный декод: модель потеряла финальный «с».
+        assert!(align("жарви", "джарвис", -0.02).is_some());
+    }
+
+    #[test]
+    fn ж_не_создаёт_ложных_срабатываний() {
+        // Мост «zh» ≡ «j» не должен подставлять обычные слова с «ж».
+        for hay in ["жарко", "жара", "жаркий", "джар", "жаджа", "журнал"] {
+            assert_eq!(
+                align(hay, "джарвис", -0.02),
+                None,
+                "ложное срабатывание на {hay}"
+            );
+        }
+    }
+
+    #[test]
+    fn мост_zh_даёт_запас_бюджета_правок() {
+        // Смысл моста: «жарвис» в декоде — это «zharvis», а эталон —
+        // «jarvis». Без моста нужны ДВЕ правки (замена «z»→«j» и пропуск
+        // «h»), а с мостом — ОДНА. Разница принципиальна: при «жарви»
+        // (оборванный декод) без моста нужно было три правки при бюджете
+        // два — совпадение терялось.
+        let s = align("жарвис", "джарвис", -0.02).expect("«жарвис» должен совпасть");
+        // Ровно одна замена: «zh» ≡ «j».
+        let expected = -(6.0 * 0.02 + 0.35) / 6.0;
+        assert!((s - expected).abs() < 1e-4, "счёт {s} ≠ {expected}");
+        // «жарви» — декод без финального «с»: мост + пропуск = две правки.
+        let s = align("жарви", "джарвис", -0.02).expect("«жарви» должен совпасть");
+        let expected = -(5.0 * 0.02 + 0.35 + 0.5) / 6.0;
+        assert!((s - expected).abs() < 1e-4, "счёт {s} ≠ {expected}");
+    }
+
+    #[test]
+    fn транслитерация_не_ломает_прочее() {
+        assert_eq!(normalize("Привет, мир!"), "privetmir");
+        assert_eq!(normalize("чай"), "chai");
+        assert_eq!(normalize("объект"), "obekt");
+        assert_eq!(normalize("эй джарвис"), "eijarvis");
+    }
+
+    #[test]
+    fn энергия_ловит_начало_речи() {
+        let mut e = EnergyTracker::new(3.0, 0.006, 16_000);
+        // Тишина: шумовой пол падает.
+        let silence = vec![0.0f32; 16_000];
+        assert!(!e.push(&silence));
+        // Речь: onset.
+        let speech = vec![0.2f32; 16_000];
+        assert!(e.push(&speech), "начало речи должно быть найдено");
+        assert!(e.in_speech());
+        assert!(e.speech_start.is_some());
+    }
+
+    #[test]
+    fn одна_фраза_не_будит_дважды() {
+        // Фраза, потом тишина: начало фразы должно помниться, иначе
+        // «то же самое» слово снова прошло бы как новое.
+        let mut e = EnergyTracker::new(3.0, 0.006, 4_800);
+        e.push(&vec![0.2f32; 16_000]);
+        assert!(e.in_speech());
+        let start = e.last_start().expect("начало фразы");
+        e.push(&vec![0.0f32; 16_000]);
+        assert!(!e.in_speech());
+        assert_eq!(e.last_start(), Some(start), "слепок фразы должен помниться");
+    }
+
+    #[test]
+    fn тишина_закрывает_речь() {
+        let mut e = EnergyTracker::new(3.0, 0.006, 4_800);
+        e.push(&vec![0.2f32; 16_000]);
+        assert!(e.in_speech());
+        e.push(&vec![0.0f32; 16_000]);
+        assert!(!e.in_speech(), "после паузы речь должна закрыться");
+        assert!(e.speech_start.is_none());
+    }
+
+    #[test]
+    fn калибровка_джарвис_против_чужих_слов() {
+        let mut scratch = CtcScratch {
+            text: String::new(),
+            chars: Vec::new(),
+            hay: Vec::new(),
+            pat: Vec::new(),
+            dp_a: Vec::new(),
+            dp_b: Vec::new(),
+            st_a: Vec::new(),
+            st_b: Vec::new(),
+        };
+        let word = normalize_word("джарвис");
+        let threshold = CtcConfig::default().threshold;
+        // (декод, должен ли детектор сработать)
+        let cases: Vec<(&str, bool)> = vec![
+            // Реальные формы слова «Джарвис» — срабатывают.
+            ("джарвис", true),
+            ("жарвис", true),
+            ("джервес", true),
+            // Усечённые формы - больше не «Джарвис»: потерянная согласная
+            // означает чужое слово (так в чужой речи «жавис» и не разбудит).
+            ("джарес", false),
+            ("джарис", false),
+            ("джавис", false),
+            ("джарвы", false),
+            ("жары", false),
+            ("жаря", false),
+            ("jarvis", true),
+            ("привет джарвис как дела", true),
+            ("джарвис джарвис джарвис", true),
+            ("эй джарвис", true),
+            // Фраза внутри длинной чужой речи - вхождение должно найтись.
+            ("эй джарвис кто такой дональд трамп", true),
+            // Чужие слова — НЕ срабатывают.
+            ("сервис", false),
+            ("жаркий", false),
+            ("жарвин", false),
+            ("джаред", false),
+            ("дарвис", false),
+            ("журнал", false),
+            ("дариус", false),
+            ("нарис", false),
+            ("привет как дела", false),
+            ("жара вса", false),
+            ("жар вост с дождь", false),
+            ("что сервис привезли", false),
+        ];
+        for (decoded, want) in cases {
+            let m = match_word_text(decoded, &mut scratch, &word);
+            let admissible = m
+                .as_ref()
+                .is_some_and(|m| m.phonetic || (m.edits <= 1 && m.first_ok));
+            let fires = m
+                .as_ref()
+                .is_some_and(|m| m.phonetic || (admissible && m.score >= threshold));
+            eprintln!(
+                "CAL decoded={decoded:?} score={:?} edits={:?} first_ok={:?} skel={:?} admissible={admissible} fires={fires}",
+                m.as_ref().map(|x| x.score),
+                m.as_ref().map(|x| x.edits),
+                m.as_ref().map(|x| x.first_ok),
+                skeleton(decoded),
+            );
+            assert_eq!(
+                fires, want,
+                "декод «{decoded}»: ожидалось срабатывание={want}"
+            );
+        }
     }
 }

@@ -110,10 +110,12 @@ pub const KNOWN_NAMES: &[&str] = &[
     "wait",
     "run_command",
     "send_message",
+    "read_telegram_channel",
     "add_note",
     "create_event",
     "music_control",
     "ui_read",
+    "screen_read",
     "ui_click",
     "ui_type",
     "ui_menu",
@@ -127,15 +129,11 @@ pub const KNOWN_NAMES: &[&str] = &[
 const FIVE_SECONDS: Duration = Duration::from_secs(5);
 const THIRTY_SECONDS: Duration = Duration::from_secs(30);
 
-/// Спецификация по каноническому имени. `None` — имя вне реестра: вызов
-/// отклоняется до выполнения.
-pub fn spec_for(name: &str) -> Option<ToolSpec> {
-    // Плагины-автоматизации: спецификация из их реестра, тот же контракт.
-    // iOS: плагинов нет (см. mod plugins в lib.rs).
-    #[cfg(not(target_os = "ios"))]
-    if crate::plugins::is_plugin_tool(name) {
-        return crate::plugins::spec(name);
-    }
+/// Спецификация встроенного инструмента по каноническому имени. `None` —
+/// имя вне реестра: вызов отклоняется до выполнения. Плагины сюда не входят:
+/// их спецификации подмешивает `tools::spec_for`, чтобы `agent` не зависел
+/// от `plugins`.
+pub fn builtin_spec(name: &str) -> Option<ToolSpec> {
     // Спецификация выдаётся только для канонических имён реестра: parse
     // нормализует алиасы до вызова, так что сюда приходят именно они.
     if !KNOWN_NAMES.contains(&name) {
@@ -206,6 +204,16 @@ pub fn spec_for(name: &str) -> Option<ToolSpec> {
         "ui_read" => (
             // Чтение дерева элементов: macOS (Accessibility), Linux (AT-SPI) —
             // только смотрите, ничего не меняете.
+            RiskLevel::Low,
+            Duration::from_secs(20),
+            Postcondition::None,
+            platforms::ALL,
+        ),
+        "screen_read" => (
+            // OCR-чтение экрана: Windows Media.Ocr / macOS Vision /
+            // Linux tesseract — скриншот + текст с координатами. Только
+            // смотрите, ничего не меняете. tesseract на Linux опционален:
+            // при отсутствии инструмент честно подскажет установку.
             RiskLevel::Low,
             Duration::from_secs(20),
             Postcondition::None,
@@ -301,7 +309,21 @@ pub fn spec_for(name: &str) -> Option<ToolSpec> {
             Postcondition::ProcessState,
             platforms::ALL,
         ),
-        "send_message" | "add_note" | "create_event" => (
+        // Отправка сообщений: Telegram работает везде, «Сообщения» — только
+        // на macOS, поэтому инструмент не привязан к одной платформе.
+        "send_message" => (
+            RiskLevel::Medium,
+            FIVE_SECONDS,
+            Postcondition::None,
+            platforms::ALL,
+        ),
+        "read_telegram_channel" => (
+            RiskLevel::Low,
+            Duration::from_secs(20),
+            Postcondition::None,
+            platforms::ALL,
+        ),
+        "add_note" | "create_event" => (
             RiskLevel::Medium,
             FIVE_SECONDS,
             Postcondition::None,
@@ -411,27 +433,27 @@ mod tests {
     #[test]
     fn every_known_name_has_spec() {
         for name in KNOWN_NAMES {
-            let spec = spec_for(name).unwrap_or_else(|| panic!("нет спецификации для {name}"));
+            let spec = builtin_spec(name).unwrap_or_else(|| panic!("нет спецификации для {name}"));
             assert_eq!(spec.name, *name);
         }
     }
 
     #[test]
     fn unknown_name_has_no_spec() {
-        assert!(spec_for("delete_everything").is_none());
-        assert!(spec_for("").is_none());
+        assert!(builtin_spec("delete_everything").is_none());
+        assert!(builtin_spec("").is_none());
     }
 
     #[test]
     fn shell_and_applescript_are_medium_risk() {
-        assert_eq!(spec_for("shell").unwrap().risk, RiskLevel::Medium);
-        assert_eq!(spec_for("applescript").unwrap().risk, RiskLevel::Medium);
+        assert_eq!(builtin_spec("shell").unwrap().risk, RiskLevel::Medium);
+        assert_eq!(builtin_spec("applescript").unwrap().risk, RiskLevel::Medium);
     }
 
     #[test]
     fn music_control_requires_state_readback() {
         assert_eq!(
-            spec_for("music_control").unwrap().postcondition,
+            builtin_spec("music_control").unwrap().postcondition,
             Postcondition::StateReadback
         );
     }
@@ -440,7 +462,7 @@ mod tests {
     fn file_writes_verify_content() {
         for name in ["file_write", "file_append", "file_edit"] {
             assert_eq!(
-                spec_for(name).unwrap().postcondition,
+                builtin_spec(name).unwrap().postcondition,
                 Postcondition::FileContent
             );
         }

@@ -1,20 +1,29 @@
-//! Замер: wake word по CTC-постерам против метрического детектора.
+//! Проба детектора активационной фразы на реальном аудио и на синтезе.
 //!
-//! Печатает разделение классов на одном и том же корпусе, что и
-//! `wake_verify`: позитивы — записи [jarvis], негативы — [none].
-//! Слово задаётся аргументом: `cargo run -p jarvis-core --example wake_ctc_probe -- Джарвис`
+//! Детектор работает по эмиссиям GigaAM-v4 RNN-T: окно следует за речью,
+//! фраза ищется нечётким выравниванием в тексте декода. Пример печатает
+//! по каждой записи: что услышала модель, счёт совпадения, сработало ли и
+//! **через сколько миллисекунд после конца фразы** — это и есть «мгновенно».
 //!
-//! Запуск: JARVIS_HOME=~/.local/share/Jarvis cargo run -p jarvis-core --example wake_ctc_probe
+//! Использование:
+//!   cargo run -p jarvis-core --example wake_ctc_probe -- "эй джарвис" a.wav b.wav
+//!   ... --synth      прогнать синтез фразы разными темпами (любой тон/интонация)
+//!   ... --noise      негативы: тишина, белый шум, бытовой гул
+//!
+//! Записи подаются так же, как с микрофона: тишина вокруг, куски по ~85 мс.
 
 use anyhow::{Context, Result};
-use jarvis_core::tts_zonos::{Sampling, SpeechEngine};
+use jarvis_core::wake_ctc::{CtcConfig, CtcWakeEngine};
+use std::sync::{Arc, Mutex};
 
-fn read_window(path: &std::path::Path) -> Result<Vec<f32>> {
-    let mut reader = hound::WavReader::open(path)?;
+/// Прочитать WAV и привести к 16 кГц mono.
+fn read_mono(path: &std::path::Path) -> Result<Vec<f32>> {
+    let mut reader = hound::WavReader::open(path)
+        .with_context(|| format!("открыть {}", path.display()))?;
     let spec = reader.spec();
     let raw: Vec<f32> = reader
         .samples::<i32>()
-        .map(|s| s.unwrap() as f32 / (1 << (spec.bits_per_sample - 1)) as f32)
+        .map(|s| s.unwrap_or(0) as f32 / (1 << (spec.bits_per_sample - 1)) as f32)
         .collect();
     let mono: Vec<f32> = if spec.channels == 1 {
         raw
@@ -23,446 +32,262 @@ fn read_window(path: &std::path::Path) -> Result<Vec<f32>> {
             .map(|c| c.iter().sum::<f32>() / c.len() as f32)
             .collect()
     };
-    let mono = jarvis_core::audio::resample_audio(&mono, spec.sample_rate as usize, 16_000);
-    let window = 16_000 * 12 / 10;
-    match mono.len().cmp(&window) {
-        std::cmp::Ordering::Equal => Ok(mono),
-        std::cmp::Ordering::Greater => {
-            let extra = mono.len() - window;
-            Ok(mono[extra / 2..extra / 2 + window].to_vec())
+    Ok(jarvis_core::audio::resample_audio(
+        &mono,
+        spec.sample_rate as usize,
+        16_000,
+    ))
+}
+
+/// Результат прогона одной записи через боевой детектор.
+struct Probe {
+    /// Сработало ли.
+    fired: bool,
+    /// Время срабатывания в аудио-секундах от начала потока.
+    fired_at: Option<f32>,
+    /// Лучший счёт совпадения за прогон.
+    best_score: Option<f32>,
+    /// Что услышала модель в лучшем окне.
+    decoded: String,
+    /// Ошибка окна, если была.
+    error: Option<String>,
+}
+
+/// Прогнать запись через детектор: тишина 1 с, запись, тишина 2 с.
+fn probe(
+    stt: &Arc<Mutex<jarvis_core::stt::Stt>>,
+    word: &str,
+    samples: &[f32],
+    config: &CtcConfig,
+) -> Probe {
+    let mut det = CtcWakeEngine::new(Arc::clone(stt), word, config.clone());
+    let mut stream = vec![0.0f32; 16_000];
+    stream.extend_from_slice(samples);
+    stream.extend(std::iter::repeat_n(0.0f32, 32_000));
+
+    let mut fired = false;
+    let mut fired_at = None;
+    let mut best_score: Option<f32> = None;
+    let mut decoded = String::new();
+    let mut error: Option<String> = None;
+    // Куски по 85 мс — как буфер микрофона.
+    let mut consumed = 0usize;
+    for chunk in stream.chunks(1360) {
+        consumed += chunk.len();
+        let at = det.process(chunk);
+        if at.is_some() && !fired {
+            fired = true;
+            fired_at = Some(consumed as f32 / 16_000.0);
         }
-        std::cmp::Ordering::Less => {
-            let mut out = vec![0_f32; window];
-            let start = (window - mono.len()) / 2;
-            out[start..start + mono.len()].copy_from_slice(&mono);
-            Ok(out)
+        if let Some(diag) = det.last_diag() {
+            if let Some(err) = &diag.error {
+                error = Some(err.clone());
+            }
+            if diag.encoder_ran {
+                // Текст берём из окна с ЛУЧШИМ счётом: последнее окно после
+                // фразы обычно пустое («с», «да» — шум на тишине).
+                if let Some(score) = diag.score
+                    && best_score.is_none_or(|b| score > b)
+                {
+                    best_score = Some(score);
+                    decoded = diag.decoded.clone();
+                }
+            }
         }
+    }
+    Probe {
+        fired,
+        fired_at,
+        best_score,
+        decoded,
+        error,
     }
 }
 
-fn main() -> Result<()> {
-    jarvis_core::init_tuning();
-    let word = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "Джарвис".to_string());
-    let stt = std::sync::Arc::new(std::sync::Mutex::new(jarvis_core::stt::Stt::load(
-        &jarvis_core::paths::models_dir(),
-    )?));
+/// Синтез фразы разными темпами — проверка «любой интонации и тона».
+fn synth_cases(word: &str) -> Result<Vec<(String, Vec<f32>)>> {
+    let engine: Arc<dyn jarvis_core::tts::SpeechEngine> =
+        jarvis_core::tts::open_omnivoice_voice("jarvis")?;
+    let mut out = Vec::new();
+    for speed in [0.85f32, 0.95, 1.0, 1.05, 1.2] {
+        let Ok(audio) = engine.speak(word, speed) else {
+            continue;
+        };
+        let mono = jarvis_core::audio::resample_audio(
+            &audio,
+            jarvis_core::tts_omnivoice::SAMPLE_RATE as usize,
+            16_000,
+        );
+        out.push((format!("синтез, темп {speed}"), mono));
+    }
+    Ok(out)
+}
 
-    // Переиспользуемые буферы декода: в горячем пути аллокаций нет.
-    let mut scratch = jarvis_core::wake_ctc::CtcScratch::default();
+/// Изменить темп и тон пере-sampling'ом (линейная интерполяция):
+/// растяжение аудио замедляет речь и понижает тон, сжатие — наоборот.
+/// Для проверки «любого тона» это самый близкий к реальности вариант.
+fn resample(samples: &[f32], factor: f32) -> Vec<f32> {
+    if factor <= 0.0 || samples.is_empty() {
+        return samples.to_vec();
+    }
+    let out_len = (samples.len() as f32 / factor) as usize;
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let pos = i as f32 * factor;
+        let i0 = pos.floor() as usize;
+        let i1 = (i0 + 1).min(samples.len() - 1);
+        let f = pos - i0 as f32;
+        out.push(samples[i0] * (1.0 - f) + samples[i1] * f);
+    }
+    out
+}
 
-    let target = jarvis_core::wake_ctc::encode_word(&stt, &word)
-        .with_context(|| format!("не закодировать слово «{word}»"))?;
-    let pieces: Vec<String> = {
-        let guard = stt.lock().unwrap();
-        target
-            .iter()
-            .map(|&id| {
-                guard
-                    .model()
-                    .tokenizer
-                    .piece(id)
-                    .map(|p| p.to_string())
-                    .unwrap_or_else(|| format!("#{id}"))
-            })
-            .collect()
-    };
-    println!("🎯 слово «{word}» → {} токенов: {pieces:?}", target.len());
+/// Стресс-варианты речи: тихая, с шумом, с другим тоном и темпом.
+fn stress_cases(samples: &[f32]) -> Vec<(String, Vec<f32>)> {
+    let mut out = Vec::new();
+    // Тихая речь: модель обучена на RMS ~0.09, поэтому поднимаем уровень
+    // нормализацией окна — проверяем, что это работает.
+    out.push(("тихо (×0.08)".to_string(), resample(samples, 1.0).iter().map(|s| s * 0.08).collect()));
+    // Речь на фоне шума.
+    let rms = (samples.iter().map(|x| x * x).sum::<f32>() / samples.len() as f32).sqrt();
+    let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut noisy = samples.to_vec();
+    for s in noisy.iter_mut() {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let n = (seed % 20_000) as f32 / 20_000.0 - 0.5;
+        *s += n * rms * 0.2; // шум на 20 дБ ниже речи
+    }
+    out.push(("шум −20 дБ".to_string(), noisy));
+    // Другие тембр и темп.
+    out.push(("тон ниже, темп ниже (×1.15)".to_string(), resample(samples, 1.15)));
+    out.push(("тон выше, темп выше (×0.87)".to_string(), resample(samples, 0.87)));
+    out
+}
 
-    // Синтетические шумовые негативы: тишина, белый шум, бытовой гул,
-    // «не-речь» (шум с формантной модуляцией). Настоящего фона комнаты
-    // на машине нет — эти случаи хоть как-то проверяют ложные срабатывания.
-    let window_len = 16_000 * 12 / 10;
+/// Шумовые негативы: тишина, белый шум, бытовой гул.
+fn noise_cases() -> Vec<(String, Vec<f32>)> {
+    let n = 16_000 * 2;
     let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
-    let mut rnd = || {
+    let mut rnd = move || {
         seed ^= seed << 13;
         seed ^= seed >> 7;
         seed ^= seed << 17;
         (seed % 20_000) as f32 / 20_000.0 - 0.5
     };
-    let mut noise_cases: Vec<(&str, Vec<f32>)> = Vec::new();
-    noise_cases.push(("тишина", vec![0_f32; window_len]));
-    noise_cases.push(("белый шум", (0..window_len).map(|_| rnd()).collect()));
-    noise_cases.push((
-        "бытовой гул",
-        (0..window_len)
-            .map(|i| 0.03 * ((i as f32 * 0.037).sin() + (i as f32 * 0.011).cos()))
-            .collect(),
-    ));
-    noise_cases.push((
-        "шум с формантной модуляцией",
-        (0..window_len)
-            .map(|i| {
-                let t = i as f32 / 16_000.0;
-                0.02 * (2.0 * std::f32::consts::PI * 220.0 * t).sin()
-                    * (0.5 + 0.5 * (2.0 * std::f32::consts::PI * 3.0 * t).sin())
-            })
-            .collect(),
-    ));
-
-    // Режим --synth: синтезируем САМО слово разными «дикторами» ZONOS3
-    // (сиды сэмплирования) и меряем recall на нём. Это и есть проверка
-    // «любого активационного слова»: эталон — текст, переобучение и синтез
-    // эталона не нужны.
-    let synth = std::env::args().any(|a| a == "--synth");
-    if synth {
-        let seeds: &[u32] = &[11, 23, 37, 41, 53, 67, 71, 83];
-        let mut engine = jarvis_core::tts::open_zonos_voice("jarvis")?;
-        let mut hits = 0usize;
-        let mut total = 0usize;
-        let mut worst = f32::INFINITY;
-        for seed in seeds {
-            engine.set_sampling(Sampling {
-                seed: *seed,
-                ..Sampling::default()
-            });
-            for speed in [0.95f32, 1.0, 1.05] {
-                let Ok(audio) = engine.speak(&word, speed) else {
-                    continue;
-                };
-                let mono = jarvis_core::audio::resample_audio(&audio, 44_100, 16_000);
-                let mut w = vec![0_f32; window_len];
-                let start = (window_len - mono.len().min(window_len / 2)) / 2;
-                for (i, s) in mono.iter().take(window_len - start).enumerate() {
-                    w[start + i] = *s;
-                }
-                if jarvis_core::wake_ctc::ctc_frames(&stt, &w, &mut scratch).is_none() {
-                    continue;
-                }
-                total += 1;
-                let m = jarvis_core::wake_ctc::match_word_text(&stt, &mut scratch, &word);
-                match m {
-                    Some(m) => {
-                        hits += 1;
-                        worst = worst.min(m.score);
-                    }
-                    None => {
-                        jarvis_core::wake_ctc::greedy_stream(&scratch.frames, &mut scratch.stream);
-                        let pieces: Vec<String> = {
-                            let guard = stt.lock().unwrap();
-                            scratch
-                                .stream
-                                .iter()
-                                .map(|(id, _, _)| {
-                                    guard
-                                        .model()
-                                        .tokenizer
-                                        .piece(*id)
-                                        .map(|p| p.to_string())
-                                        .unwrap_or_default()
-                                })
-                                .collect()
-                        };
-                        println!("   промах: сид {seed} @ {speed} → CTC «{pieces:?}»");
-                    }
-                }
-            }
-        }
-        println!("🎚 синтез слова «{word}»: recall {hits}/{total}, худший счёт {worst:.4}");
-    }
-
-    let (train_dir, _) = jarvis_core::wake_train::sample_dirs();
-    let mut pos: Vec<(String, f32)> = Vec::new();
-    let mut neg: Vec<(String, f32)> = Vec::new();
-    let mut samples_printed = 0;
-
-    for entry in std::fs::read_dir(&train_dir)?.flatten() {
-        let path = entry.path();
-        if path
-            .extension()
-            .is_none_or(|e| !e.eq_ignore_ascii_case("wav"))
-        {
-            continue;
-        }
-        let name = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        let label = jarvis_core::tts::label_of_sample(&name);
-        let window = read_window(&path)?;
-        if jarvis_core::wake_ctc::ctc_frames(&stt, &window, &mut scratch).is_none() {
-            eprintln!("⚠️ {name}: постеры не посчитались");
-            continue;
-        }
-        let m = jarvis_core::wake_ctc::match_word_text(&stt, &mut scratch, &word);
-        let score = m.as_ref().map(|m| m.score).unwrap_or(f32::NEG_INFINITY);
-        if samples_printed < 3 {
-            jarvis_core::wake_ctc::greedy_stream(&scratch.frames, &mut scratch.stream);
-            let decoded: String = {
-                let guard = stt.lock().unwrap();
-                let ids: Vec<usize> = scratch.stream.iter().map(|(id, _, _)| *id).collect();
-                guard.model().tokenizer.decode(&ids)
-            };
-            println!(
-                "   {name}: CTC-декод «{decoded}» | совпадение: {:?}",
-                m.as_ref().map(|m| (m.score, m.span_frames, m.tokens))
-            );
-            samples_printed += 1;
-        }
-        match label.as_str() {
-            "jarvis" => pos.push((name, score)),
-            "none" => neg.push((name, score)),
-            _ => {}
-        }
-    }
-
-    // Шумовые случаи: считаем отдельно от корпуса.
-    for (title, w) in &noise_cases {
-        if jarvis_core::wake_ctc::ctc_frames(&stt, w, &mut scratch).is_none() {
-            eprintln!("⚠️ {title}: постеры не посчитались");
-            continue;
-        }
-        let m = jarvis_core::wake_ctc::match_word_text(&stt, &mut scratch, &word);
-        jarvis_core::wake_ctc::greedy_stream(&scratch.frames, &mut scratch.stream);
-        let decoded: String = {
-            let guard = stt.lock().unwrap();
-            let ids: Vec<usize> = scratch.stream.iter().map(|(id, _, _)| *id).collect();
-            guard.model().tokenizer.decode(&ids)
-        };
-        println!(
-            "   шум «{title}»: CTC-декод «{decoded}» | совпадение: {:?}",
-            m.as_ref().map(|m| (m.score, m.span_frames, m.tokens))
-        );
-    }
-
-    let missed: Vec<String> = pos
-        .iter()
-        .filter(|(_, s)| !s.is_finite())
-        .map(|(n, _)| n.clone())
-        .collect();
-    if !missed.is_empty() {
-        println!("   без вхождения слова: {}", missed.join(", "));
-    }
-
-    // Режим --stream: сквозная проверка потокового детектора. Корпус
-    // подаётся как живой поток (чанками по 160 сэмплов) — проверяются
-    // окно, VAD, min_hits и cooldown, а не только сопоставление слова.
-    if std::env::args().any(|a| a == "--diag") {
-        // Диагностика окон: как модель декодит слово, когда оно накрыто
-        // окном целиком, с полями и обрезано.
-        let wav_arg = std::env::args()
-            .find(|a| a.ends_with(".wav"))
-            .unwrap_or_else(|| "[jarvis]_default_ru_eduard_1.wav".to_string());
-        let body = read_window(&train_dir.join(&wav_arg))?;
-        let mut stream = vec![0_f32; 16_000 / 2];
-        stream.extend_from_slice(&body);
-        stream.extend(std::iter::repeat(0_f32).take(16_000 * 2));
-        for w in [1200usize, 1600, 2000] {
-            println!("── окно {w} мс ──");
-            let mut det = jarvis_core::wake_ctc::CtcWakeEngine::new(
-                std::sync::Arc::clone(&stt),
-                &word,
-                jarvis_core::wake_ctc::CtcConfig {
-                    window_ms: w,
-                    hop_ms: 240,
-                    min_hits: 1,
-                    ..Default::default()
-                },
-            );
-            let mut at = 0usize;
-            for chunk in stream.chunks(160) {
-                at += chunk.len();
-                det.process(chunk);
-                if let Some(diag) = det.last_diag() {
-                    if diag.encoder_ran {
-                        println!(
-                            "   t={:5.2} c: декод «{}» счёт {:?}",
-                            at as f32 / 16_000.0,
-                            diag.decoded,
-                            diag.score
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    // Фон микрофона: тихий шум вместо цифровой тишины.
-    let mut floor_seed: u64 = 0x243F_6A88_85A3_08D3;
-    let mut floor_noise = |n: usize| -> Vec<f32> {
-        let mut out = Vec::with_capacity(n);
-        for _ in 0..n {
-            floor_seed ^= floor_seed << 13;
-            floor_seed ^= floor_seed >> 7;
-            floor_seed ^= floor_seed << 17;
-            out.push((floor_seed % 20_000) as f32 / 20_000.0 - 0.5);
-        }
-        out
-    };
-
-    if std::env::args().any(|a| a == "--sweep") {
-        // Свип конфигурации окна: сколько позиций скользящего окна накрывают
-        // слово целиком — (окно − слово) / шаг. От этого зависит, наберётся
-        // ли min_hits на живом потоке.
-        let configs = [
-            (1200usize, 160usize, 2usize),
-            (1200, 240, 1),
-            (1600, 160, 2),
-            (1000, 160, 2),
-        ];
-        for (w, h, hits) in configs {
-            let mut det = jarvis_core::wake_ctc::CtcWakeEngine::new(
-                std::sync::Arc::clone(&stt),
-                &word,
-                jarvis_core::wake_ctc::CtcConfig {
-                    window_ms: w,
-                    hop_ms: h,
-                    min_hits: hits,
-                    ..Default::default()
-                },
-            );
-            let mut fired = 0usize;
-            let mut total = 0usize;
-            let mut fp = 0usize;
-            for entry in std::fs::read_dir(&train_dir)?.flatten() {
-                let path = entry.path();
-                if path
-                    .extension()
-                    .is_none_or(|e| !e.eq_ignore_ascii_case("wav"))
-                {
-                    continue;
-                }
-                let name = path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string();
-                let label = jarvis_core::tts::label_of_sample(&name);
-                let body = read_window(&path)?;
-                let mut stream = floor_noise(16_000 / 2);
-                stream.extend_from_slice(&body);
-                stream.extend(floor_noise(16_000 * 3 / 2));
-                det.reset();
-                let mut n = 0;
-                for chunk in stream.chunks(160) {
-                    if det.process(chunk).is_some() {
-                        n += 1;
-                    }
-                }
-                total += 1;
-                if label == "jarvis" {
-                    if n > 0 {
-                        fired += 1;
-                    }
-                } else if label == "none" && n > 0 {
-                    fp += 1;
-                }
-            }
-            // Шумовые потоки — в счёт ложных срабатываний.
-            let mut fp_noise = 0usize;
-            for (_, w) in &noise_cases {
-                let mut stream = floor_noise(16_000 / 2);
-                stream.extend_from_slice(w);
-                stream.extend(floor_noise(16_000 * 3 / 2));
-                det.reset();
-                for chunk in stream.chunks(160) {
-                    if det.process(chunk).is_some() {
-                        fp_noise += 1;
-                        break;
-                    }
-                }
-            }
-            println!(
-                "   окно {w} мс / шаг {h} мс / min_hits {hits}: recall {fired}/{total}, ложных {fp} (+{fp_noise} на шуме)"
-            );
-        }
-    }
-
-    if std::env::args().any(|a| a == "--stream") {
-        let mut det = jarvis_core::wake_ctc::CtcWakeEngine::new(
-            std::sync::Arc::clone(&stt),
-            &word,
-            jarvis_core::wake_ctc::CtcConfig::default(),
-        );
-        let mut fired = 0usize;
-        let mut total = 0usize;
-        let mut fp = 0usize;
-        for entry in std::fs::read_dir(&train_dir)?.flatten() {
-            let path = entry.path();
-            if path
-                .extension()
-                .is_none_or(|e| !e.eq_ignore_ascii_case("wav"))
-            {
-                continue;
-            }
-            let name = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string();
-            let label = jarvis_core::tts::label_of_sample(&name);
-            let window = read_window(&path)?;
-            // Живой поток: тишина перед словом и после — окно должно
-            // проскользить по фразе, как в микрофоне.
-            let mut stream = vec![0_f32; 16_000 / 2];
-            stream.extend_from_slice(&window);
-            stream.extend(std::iter::repeat(0_f32).take(16_000 * 3 / 2));
-            det.reset();
-            let mut hits = 0;
-            for chunk in stream.chunks(160) {
-                if det.process(chunk).is_some() {
-                    hits += 1;
-                }
-            }
-            total += 1;
-            if label == "jarvis" {
-                if hits > 0 {
-                    fired += 1;
-                } else {
-                    println!("   не сработало: {name}");
-                }
-            } else if label == "none" && hits > 0 {
-                fp += 1;
-                println!("   ЛОЖНОЕ срабатывание: {name}");
-            }
-        }
-        println!("🎚 поток: recall {fired}/{total}, ложных срабатываний на негативах: {fp}");
-    }
-
-    let stat = |v: &[(String, f32)]| {
-        let vals: Vec<f32> = v
-            .iter()
-            .map(|(_, s)| *s)
-            .filter(|s| s.is_finite())
-            .collect();
-        let hits = vals.len();
+    vec![
+        ("тишина".to_string(), vec![0.0f32; n]),
         (
-            vals.iter().cloned().fold(f32::INFINITY, f32::min),
-            vals.iter().cloned().fold(f32::NEG_INFINITY, f32::max),
-            if hits > 0 {
-                vals.iter().sum::<f32>() / hits as f32
-            } else {
-                f32::NAN
-            },
-            hits,
-        )
-    };
-    let (pmin, pmax, pmean, phits) = stat(&pos);
-    let (nmin, nmax, nmean, nhits) = stat(&neg);
-    println!("\n=== CTC wake word: слово «{word}» ===");
+            "белый шум".to_string(),
+            (0..n).map(|_| rnd()).collect(),
+        ),
+        (
+            "бытовой гул".to_string(),
+            (0..n)
+                .map(|i| 0.03 * ((i as f32 * 0.037).sin() + (i as f32 * 0.011).cos()))
+                .collect(),
+        ),
+    ]
+}
+
+fn main() -> Result<()> {
+    jarvis_core::init_tuning();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let word = args
+        .iter()
+        .find(|a| !a.starts_with("--") && !a.ends_with(".wav"))
+        .cloned()
+        .unwrap_or_else(|| "джарвис".to_string());
+    let files: Vec<String> = args
+        .iter()
+        .filter(|a| a.ends_with(".wav"))
+        .cloned()
+        .collect();
+    let want_synth = args.iter().any(|a| a == "--synth");
+    let want_noise = args.iter().any(|a| a == "--noise");
+    let want_stress = args.iter().any(|a| a == "--stress");
+
+    let stt = Arc::new(Mutex::new(jarvis_core::stt::Stt::load(
+        &jarvis_core::paths::models_dir(),
+    )?));
+    let config = CtcConfig::default();
+
+    println!("🎯 фраза «{word}»");
     println!(
-        "позитивы ({} всего, {} со словом): min {pmin:.3} / mean {pmean:.3} / max {pmax:.3}",
-        pos.len(),
-        phits
+        "   пороги: уверенное {}/обычное {}, окно ≤ {} мс, шаг {} мс",
+        config.strong_threshold,
+        config.threshold,
+        config.window_ms,
+        config.hop_ms
     );
-    println!(
-        "негативы ({} всего, {} со словом): min {nmin:.3} / mean {nmean:.3} / max {nmax:.3}",
-        neg.len(),
-        nhits
-    );
-    // Разделение: порог посередине между худшим позитивом и лучшим негативом.
-    if phits > 0 && nhits > 0 {
-        let threshold = (pmin + nmax) / 2.0;
-        let fnr = pos.iter().filter(|(_, s)| *s < threshold).count();
-        let fpr = neg.iter().filter(|(_, s)| *s >= threshold).count();
+
+    let report = |name: &str, samples: &[f32], stt: &Arc<Mutex<jarvis_core::stt::Stt>>| {
+        let p = probe(stt, &word, samples, &config);
+        let score = p
+            .best_score
+            .map(|s| format!("{s:.3}"))
+            .unwrap_or_else(|| "—".to_string());
+        // Фраза в потоке идёт после 1 с тишины: отклик — от её конца.
+        let dur = samples.len() as f32 / 16_000.0;
+        let latency = p
+            .fired_at
+            .map(|at| format!("{:+.0} мс", (at - (1.0 + dur)) * 1000.0))
+            .unwrap_or_else(|| "—".to_string());
         println!(
-            "порог {threshold:.3}: FNR {fnr}/{}, FPR {fpr}/{}, запас {:.3}",
-            pos.len(),
-            neg.len(),
-            pmin - nmax
+            "   {:<28} сработало: {:<5} счёт {score:>6} отклик {latency:>9} декод «{}»{}",
+            name,
+            if p.fired { "ДА" } else { "нет" },
+            p.decoded,
+            p.error
+                .as_ref()
+                .map(|e| format!(" [ошибка: {e}]"))
+                .unwrap_or_default()
         );
+        p.fired
+    };
+
+    let mut fired_total = 0usize;
+    let mut total = 0usize;
+
+    for f in &files {
+        let samples = read_mono(std::path::Path::new(f))?;
+        let dur = samples.len() as f32 / 16_000.0;
+        total += 1;
+        if report(&format!("{} ({dur:.2} с)", f), &samples, &stt) {
+            fired_total += 1;
+        }
     }
+
+    if want_synth {
+        for (name, samples) in synth_cases(&word)? {
+            total += 1;
+            if report(&name, &samples, &stt) {
+                fired_total += 1;
+            }
+        }
+    }
+
+    if want_stress {
+        for (name, samples) in synth_cases(&word)? {
+            for (sname, stressed) in stress_cases(&samples) {
+                total += 1;
+                if report(&format!("{name} / {sname}"), &stressed, &stt) {
+                    fired_total += 1;
+                }
+            }
+        }
+    }
+
+    if want_noise {
+        for (name, samples) in noise_cases() {
+            total += 1;
+            if report(&name, &samples, &stt) {
+                fired_total += 1;
+            }
+        }
+    }
+
+    println!("\n🎚 итог: сработало {fired_total}/{total}");
     Ok(())
 }

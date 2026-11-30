@@ -1,32 +1,33 @@
+# Сборка
 /target
 /build
+/dist
+/payload
+
+# Модели и кеши (скачиваются/создаются при запуске)
 /models
 /train
 /resources/tts_cache/
-.DS_Store
-.playwright-mcp/
-.mimosa/
-.claude/
-# Tauri / frontend
-/app/node_modules/
-/app/dist/
-/app/src-tauri/target/
-/app/src-tauri/gen/
-.zcode/
-*.toml.tmp
+
+# Пользовательские данные и секреты
 settings.toml
-.jarvis-fixes-backup-*
-vendor/
-
-# Локальные артефакты
-graphify-out/
-payload.json
-resp2.json
-
-# Пользовательские данные рядом с settings.toml (базовый каталог = cwd в тестах)
-schedule.json
+sites.json
 memory.json
 learned_commands.json
+schedule.json
+*.toml.tmp
 
-# Локальные архивы моделей, скачанные для отладки
+# Служебные каталоги инструментов
+.zcode/
+.claude/
+.playwright-mcp/
+.mimosa/
+.DS_Store
+
+# Локальные артефакты отладки
+/jarvis.mp3
+/Record*.mp3
+/clone_ru.wav
+/reactor_preview.png
+/tmp_models_probe.rs
 *.tar.gz

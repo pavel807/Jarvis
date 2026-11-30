@@ -1,16 +1,15 @@
-//! Голосовой гейт владельца и VAD на пайплайне speakrs.
+//! Фильтр говорящего на пайплайне speakrs.
 //!
 //! Библиотека speakrs (pyannote community-1 пайплайн на Rust) даёт
-//! per-frame speaker embeddings и временные границы речи. Здесь она решает
-//! две задачи:
+//! per-frame speaker embeddings. Здесь она решает одну задачу:
 //!
-//! 1. **VAD**: движок регулярно спрашивает, когда в последнем окне звучала
-//!    человеческая речь. Пока речь не кончилась, фраза не уходит в STT/LLM —
-//!    пауза посреди предложения или тихая речь больше не обрывают её.
-//! 2. **Фильтр говорящего**: профиль владельца строится из образцов wake word
-//!    (train/*[jarvis]*.wav — их записывает обучение «Джарвис»), каждая новая
-//!    фраза перед распознаванием сравнивается с профилем косинусным сходством.
-//!    Чужой голос не доходит до LLM-цепочки и инструментов.
+//! **Фильтр говорящего**: профиль владельца строится из образцов wake word
+//! (train/*[jarvis]*.wav — их записывает обучение «Джарвис»), каждая новая
+//! фраза перед распознаванием сравнивается с профилем косинусным сходством.
+//! Чужой голос не доходит до LLM-цепочки и инструментов.
+//!
+//! Собственного VAD у движка больше нет: конец фразы определяет тишина
+//! (порог `silence_timeout_secs`), а не нейронный детектор речи.
 //!
 //! Политика верификации — **fail-closed**: если профиль есть, а проверить
 //! фразу не удалось (ошибка, таймаут, короткий сегмент), фраза не проходит.
@@ -60,6 +59,11 @@ pub enum Verdict {
     /// Проверить не удалось: при включённом фильтре фраза не проходит
     /// (fail-closed), движок просит повторить.
     Unverified(&'static str),
+    /// Проверять нечем: пайплайн не загрузился (нет модели, нет прав).
+    /// Фраза ПРОХОДИТ — иначе ассистент становится глухим навсегда и
+    /// выйти из этого состояния можно только выключив фильтр в настройках.
+    /// Движок один раз за сессию сообщает, что фильтр не работает.
+    Unavailable(&'static str),
 }
 
 /// Запрос к воркеру speakrs.
@@ -74,26 +78,12 @@ pub enum SpeakerQuery {
         samples: Vec<f32>,
         threshold: f32,
     },
-    /// VAD: где в окне закончилась последняя человеческая речь.
-    SpeechProbe { id: u64, samples: Vec<f32> },
-}
-
-/// Ответ VAD на [`SpeakerQuery::SpeechProbe`].
-pub struct SpeechProbeResult {
-    /// Идентификатор запроса: движок отбрасывает устаревшие ответы.
-    pub id: u64,
-    /// Длительность окна в секундах.
-    pub total_secs: f32,
-    /// Конец последней речи от начала окна; `None` — речи нет.
-    pub last_speech_end: Option<f32>,
 }
 
 /// Ответ воркера speakrs.
 pub enum SpeakerReply {
     /// Вердикт фильтра говорящего; `id` — метка запроса [`SpeakerQuery::Verify`].
     Verified { id: u64, verdict: Verdict },
-    /// Результат VAD; `None` — пайплайн недоступен или произошла ошибка.
-    Speech(Option<SpeechProbeResult>),
 }
 
 /// Голосовой гейт: пайплайн speakrs + профиль владельца.
@@ -110,7 +100,7 @@ impl SpeakerGate {
     /// оконной верификации — короткие 3-с прогоны, а замер
     /// (`examples/speaker_bench.rs`) на этой длине даёт CPU ~98 мс против
     /// CoreML ~229 мс (диспетч-оверхед CoreML на коротком входе, тот же
-    /// эффект, что у FastConformer). CoreML остаётся запасным.
+    /// эффект, что у GigaAM). CoreML остаётся запасным.
     pub fn load(events: &crate::events::EventTx) -> Option<Self> {
         // Обе фичи (cpu/coreml) включены для macOS в Cargo.toml; остальные ОС
         // компилируют чистый CPU-путь и не тянут Apple-фреймворки.
@@ -124,7 +114,7 @@ impl SpeakerGate {
         for &(label, mode) in modes {
             match OwnedDiarizationPipeline::from_pretrained(mode) {
                 Ok(pipeline) => {
-                    println!("🎙️ speakrs: VAD и фильтр говорящего загружены ({label})");
+                    println!("🎙️ speakrs: фильтр говорящего загружен ({label})");
                     return Some(Self {
                         pipeline,
                         profile: None,
@@ -137,7 +127,7 @@ impl SpeakerGate {
             }
         }
         let _ = events.send(JarvisEvent::Log {
-            message: "VAD speakrs и фильтр говорящего недоступны (пайплайн не загрузился)".into(),
+            message: "Фильтр говорящего недоступен (пайплайн не загрузился)".into(),
         });
         None
     }
@@ -311,28 +301,6 @@ impl SpeakerGate {
         }
     }
 
-    /// VAD через сегментацию speakrs: конец последней речи в окне.
-    ///
-    /// `None` внутри `Ok` означает, что модель не нашла речи; `Err` —
-    /// пайплайн не смог её обработать (движок тогда откатывается на RMS).
-    pub fn last_speech_end(&mut self, samples: &[f32]) -> Result<Option<f32>> {
-        if samples.is_empty() {
-            return Ok(None);
-        }
-        let result = self
-            .pipeline
-            .run(samples)
-            .context("speakrs: ошибка диаризации VAD-окна")?;
-        // `segments` уже склеены и отсортированы по началу; берём самый
-        // поздний конец, потому что в окне могут быть пересекающиеся реплики.
-        Ok(result
-            .segments
-            .iter()
-            .map(|segment| segment.end)
-            .max_by(f64::total_cmp)
-            .map(|end| end as f32))
-    }
-
     /// Усреднённый эмбеддинг сегмента через пайплайн speakrs.
     fn segment_embedding(&mut self, samples: &[f32]) -> Option<Vec<f32>> {
         let result = match self.pipeline.run(samples) {
@@ -408,20 +376,22 @@ pub fn spawn_speaker_worker(
 
     std::thread::spawn(move || {
         // gate может отсутствовать (пайплайн не загрузился): верификация
-        // невозможна — fail-closed, фразы не проходят (движок вежливо просит
-        // повторить или отключить фильтр). VAD при этом тоже недоступен.
+        // невозможна. Раньше это был fail-closed, и ассистент становился
+        // глухим навсегда: любая фраза отклонялась, а выйти из этого можно
+        // было только выключив фильтр в настройках. Теперь фильтр просто
+        // не работает (fail-open) — фразы проходят, движок один раз
+        // сообщает об этом.
         let mut gate = gate;
         while let Ok(query) = rx.recv() {
             let answer = match (&mut gate, query) {
                 (None, SpeakerQuery::Rebuild) => SpeakerReply::Verified {
                     id: 0,
-                    verdict: Verdict::Unverified("пайплайн проверки голоса не загрузился"),
+                    verdict: Verdict::Unavailable("пайплайн проверки голоса не загрузился"),
                 },
                 (None, SpeakerQuery::Verify { id, .. }) => SpeakerReply::Verified {
                     id,
-                    verdict: Verdict::Unverified("пайплайн проверки голоса не загрузился"),
+                    verdict: Verdict::Unavailable("пайплайн проверки голоса не загрузился"),
                 },
-                (None, SpeakerQuery::SpeechProbe { .. }) => SpeakerReply::Speech(None),
                 (Some(g), SpeakerQuery::Rebuild) => {
                     // Стартовая пересборка: с кэшем мгновенна, без — полная.
                     // Выполняется СЕЙЧАС, чтобы первая фраза владельца не
@@ -449,20 +419,6 @@ pub fn spawn_speaker_worker(
                         Verdict::NoProfile
                     };
                     SpeakerReply::Verified { id, verdict }
-                }
-                (Some(g), SpeakerQuery::SpeechProbe { id, samples }) => {
-                    let total_secs = samples.len() as f32 / TARGET_RATE as f32;
-                    match g.last_speech_end(&samples) {
-                        Ok(last_speech_end) => SpeakerReply::Speech(Some(SpeechProbeResult {
-                            id,
-                            total_secs,
-                            last_speech_end,
-                        })),
-                        Err(e) => {
-                            eprintln!("🎙️ VAD speakrs: {e:#}");
-                            SpeakerReply::Speech(None)
-                        }
-                    }
                 }
             };
             let _ = out_tx.send(answer);

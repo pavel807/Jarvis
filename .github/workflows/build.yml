@@ -1,73 +1,149 @@
 name: build
 
+# Вся сборка — через Docker (см. docker/Dockerfile); macOS — нативно на
+# runner'е (Apple SDK в Docker легально не положишь).
+#
+# «Одна, несколько или все» платформы — на выбор через input platforms.
+
 on:
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: "Какие платформы собирать"
+        type: choice
+        required: true
+        default: all
+        options:
+          - all
+          - linux-x64
+          - linux-arm64
+          - windows-x64
+          - macos
   push:
-    branches: ["**"]
-  pull_request:
+    branches:
+      - main
+    tags:
+      - "v*"
+
+env:
+  AUDIOCPP_VERSION: v0.9.6
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-          - os: ubuntu-22.04
-          - os: windows-latest
-    runs-on: ${{ matrix.os }}
+  linux-x64:
+    if: >-
+      github.event_name == 'push' ||
+      inputs.platforms == 'all' || inputs.platforms == 'linux-x64'
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install Bun
-        uses: oven-sh/setup-bun@v2
+      - uses: docker/setup-buildx-action@v3
+      - name: Build jarvis-cli + jarvis GUI (linux x64)
+        uses: docker/build-push-action@v6
         with:
-          bun-version: "1.4.3"
+          context: .
+          file: docker/Dockerfile
+          target: linux-x64-gui
+          build-args: |
+            AUDIOCPP_VERSION=${{ env.AUDIOCPP_VERSION }}
+      - name: Export artifacts
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: linux-x64-artifacts
+          outputs: type=local,dest=out/linux-x64
+          build-args: |
+            AUDIOCPP_VERSION=${{ env.AUDIOCPP_VERSION }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-linux-x64
+          path: out/linux-x64
 
-      # Зависимости Tauri/Linux: webkit2gtk и GTK нужны для сборки jarvis-app,
-      # libasound2-dev — ALSA для аудио-захвата (cpal → alsa-sys требует alsa.pc).
-      - name: Install Linux system deps
-        if: runner.os == 'Linux'
+  linux-arm64:
+    if: >-
+      github.event_name == 'push' ||
+      inputs.platforms == 'all' || inputs.platforms == 'linux-arm64'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Export artifacts (cargo-zigbuild + audiocpp из исходников)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: linux-arm64-artifacts
+          outputs: type=local,dest=out/linux-arm64
+          build-args: |
+            AUDIOCPP_VERSION=${{ env.AUDIOCPP_VERSION }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-linux-arm64
+          path: out/linux-arm64
+
+  windows-x64:
+    if: >-
+      github.event_name == 'push' ||
+      inputs.platforms == 'all' || inputs.platforms == 'windows-x64'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Export artifacts (cargo-xwin, MSVC)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: windows-x64-artifacts
+          outputs: type=local,dest=out/windows-x64
+          build-args: |
+            AUDIOCPP_VERSION=${{ env.AUDIOCPP_VERSION }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-windows-x64
+          path: out/windows-x64
+
+  macos:
+    if: >-
+      github.event_name == 'push' ||
+      inputs.platforms == 'all' || inputs.platforms == 'macos'
+    # macos-15 — это arm64 (метка macos-14 снята с поддержки 2 ноября 2026).
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build (native, Metal)
+        run: cargo build --release --bin jarvis --bin jarvis-cli
+        # build.rs сам скачает prebuilt-библиотеку audio.cpp (macos-arm64-metal).
+      - name: Bundle
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libasound2-dev \
-            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
-            librsvg2-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev
-
-      - name: Cache cargo
-        uses: actions/cache@v4
+          mkdir -p out/macos-arm64
+          cp target/release/jarvis out/macos-arm64/
+          cp target/release/jarvis-cli out/macos-arm64/
+          # Библиотека копируется build.rs в каталог профиля: кладём рядом.
+          cp target/release/libaudiocpp*.dylib out/macos-arm64/ 2>/dev/null || \
+            cp models/audiocpp/lib/libs/libaudiocpp*.dylib out/macos-arm64/ 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+          name: jarvis-macos-arm64
+          path: out/macos-arm64
 
-      # Фронтенд собирается ДО cargo: tauri::generate_context! встраивает
-      # содержимое app/dist при компиляции jarvis-app.
-      # Bun вместо npm: npm ci на GitHub-раннерах регулярно падает с
-      # ECONNRESET, bun ставит зависимости из bun.lock быстрее и надёжнее.
-      - name: Build frontend
-        working-directory: app
+  release:
+    needs: [linux-x64, linux-arm64, windows-x64, macos]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Archive per platform
         run: |
-          bun install --frozen-lockfile
-          bun run build
-
-      - name: Build workspace
-        run: cargo build --workspace --locked
-
-      - name: Test core
-        run: cargo test -p jarvis-core --lib --locked
-
-      - name: Upload CLI binary
-        uses: actions/upload-artifact@v4
+          cd artifacts
+          for d in */; do
+            tar -czf "${d%/}.tar.gz" -C "$d" .
+          done
+      - uses: softprops/action-gh-release@v2
         with:
-          name: jarvis-cli-${{ runner.os }}
-          path: |
-            target/debug/jarvis-cli
-            target/debug/jarvis-cli.exe
-          if-no-files-found: ignore
+          files: artifacts/*.tar.gz

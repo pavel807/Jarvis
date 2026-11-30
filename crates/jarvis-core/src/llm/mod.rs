@@ -12,9 +12,12 @@
 //! откат на candle.
 
 pub mod api_backend;
+pub mod api_models;
 pub mod candle_backend;
 pub mod config;
+pub mod endpoints;
 pub mod model;
+pub mod model_list;
 pub mod qwen35;
 pub mod sampler;
 pub mod streaming;
@@ -24,8 +27,9 @@ pub mod uzu_backend;
 
 use crate::events::{EventTx, JarvisEvent};
 use crate::router;
+use crate::web::SITE_OPEN_PREFILL;
 use crate::tools;
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -93,9 +97,6 @@ pub const WEB_SYSTEM_PROMPT: &str = concat!(
     "Без markdown и эмодзи: ответ озвучивается синтезом речи."
 );
 
-/// Системный промпт нейро-нормализации текста для TTS.
-pub const NORMALIZE_SYSTEM_PROMPT: &str = "Ты нормализатор текста для синтеза речи на русском. Перепиши текст, заменив все цифры, числа, единицы измерения, сокращения и символы на их произнесение русскими словами с правильными падежами. Примеры: «2 м/с» → «два метра в секунду»; «21°C» → «двадцать один градус Цельсия»; «1000» → «тысяча»; «12:30» → «двенадцать тридцать». Ничего кроме этих замен не меняй. Верни только готовый текст одной строкой.";
-
 /// Базовый системный промпт для разговорного режима (без tool-инструкций).
 ///
 /// Универсальный ассистент: не только команды, но и любые вопросы — факты,
@@ -156,7 +157,10 @@ pub enum AudioMessage {
     SynthesizeAndPlay(String),
     /// Превью голоса в интерфейсе: фраза синтезируется указанным диктором,
     /// но выбранный голос приложения не меняет. В кэш не пишется.
-    PreviewVoice { text: String, voice: String },
+    PreviewVoice {
+        text: String,
+        voice: String,
+    },
     Stop,
 }
 
@@ -213,9 +217,7 @@ impl LlmEngine {
             }
             #[cfg(not(target_os = "macos"))]
             {
-                eprintln!(
-                    "⚠️ llm_backend = \"uzu\" работает только на macOS — использую candle"
-                );
+                eprintln!("⚠️ llm_backend = \"uzu\" работает только на macOS — использую candle");
             }
         }
         Ok(Self {
@@ -364,6 +366,15 @@ pub struct SharedLlmState {
     pub generation: AtomicU64,
     /// Фактически загруженный бэкенд. None — готового движка нет.
     pub active: Mutex<Option<BackendInfo>>,
+    /// Есть ли в слоте готовый движок — «зеркало» наличия движка.
+    ///
+    /// Отдельный флаг нужен, потому что `engine` — мьютекс, который
+    /// УДЕРЖИВАЕТСЯ ВСЮ ГЕНЕРАЦИЮ. Любая проверка готовности через
+    /// `engine.lock()` (а так проверяет и статус в интерфейсе) встаёт
+    /// в очередь за модель: опрос статуса каждые две секунды висел на
+    /// этом мьютексе до конца ответа, и IPC-канал забивался — интерфейс
+    /// не отвечал, пока Джарвис думал. Флаг читается без блокировки.
+    pub ready: AtomicBool,
 }
 
 pub type SharedLlm = Arc<SharedLlmState>;
@@ -376,6 +387,7 @@ impl SharedLlmState {
             failed: AtomicBool::new(false),
             generation: AtomicU64::new(1),
             active: Mutex::new(None),
+            ready: AtomicBool::new(false),
         }
     }
 }
@@ -396,6 +408,7 @@ fn discard_engine(shared: &SharedLlm) {
         guard.take().is_some()
     };
     *shared.active.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    shared.ready.store(false, Ordering::SeqCst);
     if had_engine {
         println!("🗑 Слот LLM очищен: предыдущий движок больше не отвечает");
     }
@@ -411,9 +424,22 @@ pub fn active_backend(shared: &SharedLlm) -> Option<BackendInfo> {
         .clone()
 }
 
+/// Последнее установленное значение яркости: платформенный слой яркость
+/// только ставит, геттера нет, а «сделай ярче» нужно от чего-то считать.
+static LAST_BRIGHTNESS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(50);
+
+/// Процент громкости/яркости из фразы: «поставь громкость на 30»,
+/// «громкость 30», «яркость 50 процентов». Числа словами STT пишет цифрами;
+/// для «громче/тише» есть дельта от текущего уровня, это не сюда.
+fn percent_from_prompt(t: &str) -> Option<u8> {
+    t.split(|c: char| !c.is_alphanumeric())
+        .find_map(|w| w.parse::<u8>().ok().filter(|p| *p <= 100))
+}
+
 /// Честное сообщение, почему модель сейчас не ответит: загрузка не удалась
 /// или ещё идёт. Формулировка — под выбранный бэкенд, чтобы подсказка была
-/// действием («проверь ключ»), а не общей «модель грузится».
+/// действием («проверь ключ»), а не общей «модель грузится». Базовые
+/// команды без нейросети работают в любом случае — об этом говорим явно.
 fn engine_unavailable_message(shared: &SharedLlm) -> &'static str {
     if shared.failed.load(Ordering::SeqCst) {
         if config::backend() == "api" {
@@ -422,17 +448,284 @@ fn engine_unavailable_message(shared: &SharedLlm) -> &'static str {
             "Модель не загрузилась: проверь выбор модели в настройках."
         }
     } else {
-        "Модель ещё загружается, повтори запрос чуть позже."
+        "Модель ещё загружается. Команды без нейросети — время, таймеры, громкость, \
+         окна, погода — работают уже сейчас."
     }
 }
 
 /// Движок недоступен (failed или не дождались): события + голосовая реплика.
-fn report_engine_unavailable(shared: &SharedLlm, events: &EventTx, audio_tx: &Sender<AudioMessage>) {
+fn report_engine_unavailable(
+    shared: &SharedLlm,
+    events: &EventTx,
+    audio_tx: &Sender<AudioMessage>,
+) {
     let message = engine_unavailable_message(shared);
     let _ = events.send(JarvisEvent::Error {
         message: message.into(),
     });
     let _ = audio_tx.send(AudioMessage::SynthesizeAndPlay(message.into()));
+}
+
+/// Базовые команды, НЕ требующие нейросети: время, погода, громкость,
+/// яркость, скриншот, чтение экрана, блокировка, буфер обмена, уведомления.
+/// Исполняются напрямую платформенным слоем и tools::execute — модель не
+/// участвует вовсе, в том числе пока она грузится или не скачана (репорт
+/// 2026-11-21: «базовую задачу не могу сделать без нейросети, подождите
+/// модель загружается»). Таймеры, будильник, утилиты и команды пользователя
+/// перехватываются раньше и без этого слоя.
+fn basic_command_answer(
+    prompt: &str,
+    audio_tx: &Sender<AudioMessage>,
+    events: &EventTx,
+) -> Option<String> {
+    let t = prompt.to_lowercase();
+    let said = |words: &[&str]| words.iter().any(|w| t.contains(w));
+    let finish = |speech: String| -> String {
+        let _ = events.send(JarvisEvent::LlmDone {
+            text: speech.clone(),
+        });
+        speech
+    };
+    // Прямое исполнение инструмента с голосом и событиями, как в agent-цикле.
+    let run = |call: crate::tools::ToolCall| -> String {
+        let outcome = crate::tools::execute(call, audio_tx, events);
+        outcome.speech
+    };
+
+    // Время суток: часы без даты — мгновенно, без кривых ответов 2B.
+    if said(&["сколько времени", "который час", "какое сейчас время"])
+    {
+        let now = chrono::Local::now();
+        return Some(finish(format!("Сейчас {}.", now.format("%H:%M"))));
+    }
+
+    // Погода: нужен только доступ в сеть, не мозг. Город — из фразы,
+    // иначе из настроек (weather_city, по умолчанию Москва).
+    if crate::weather::is_weather_question(prompt) {
+        let city = crate::weather::extract_city(prompt)
+            .or_else(|| {
+                crate::settings::Settings::load(&crate::paths::settings_file())
+                    .ok()
+                    .map(|s| s.weather_city)
+            })
+            .filter(|c| !c.trim().is_empty())
+            .unwrap_or_else(|| "Москва".to_string());
+        return Some(finish(match crate::weather::fetch(&city) {
+            Ok(w) => crate::weather::speak_answer(&w),
+            Err(e) => format!("Погоду не узнал: {e:#}."),
+        }));
+    }
+
+    // Громкость: явное число, «выключи звук», «громче/тише» — шаг ±10 от
+    // текущего уровня. Императивы обязательны, чтобы «какая громкость?»
+    // не меняла звук.
+    if said(&["громче", "тише", "громкость", "звук"])
+        && said(&[
+            "сделай",
+            "поставь",
+            "установи",
+            "увеличь",
+            "уменьши",
+            "прибавь",
+            "убавь",
+            "выключи",
+            "включи",
+        ])
+    {
+        if said(&["выключи звук"]) {
+            return Some(finish(run(crate::tools::ToolCall::SetVolume {
+                percent: 0,
+            })));
+        }
+        if said(&["включи звук"]) {
+            // Включаем на разумном уровне: точного прежнего значения нет.
+            return Some(finish(run(crate::tools::ToolCall::SetVolume {
+                percent: 50,
+            })));
+        }
+        if let Some(percent) = percent_from_prompt(&t) {
+            return Some(finish(run(crate::tools::ToolCall::SetVolume { percent })));
+        }
+        let delta: i16 = if said(&["громче", "прибавь", "увеличь"]) {
+            10
+        } else if said(&["тише", "убавь", "уменьши"]) {
+            -10
+        } else {
+            0
+        };
+        if delta != 0 {
+            let current = crate::platform::get_volume().unwrap_or(50) as i16;
+            let percent = (current + delta).clamp(0, 100) as u8;
+            return Some(finish(run(crate::tools::ToolCall::SetVolume { percent })));
+        }
+    }
+
+    // Яркость — та же схема; геттера яркости в платформенном слое нет,
+    // для дельты держим последнее установленное значение.
+    if said(&["ярче", "темнее", "яркость"])
+        && said(&[
+            "сделай",
+            "поставь",
+            "установи",
+            "увеличь",
+            "уменьши",
+            "прибавь",
+            "убавь",
+        ])
+    {
+        let percent = percent_from_prompt(&t).unwrap_or_else(|| {
+            let delta: i16 = if said(&["ярче", "прибавь", "увеличь"]) {
+                10
+            } else if said(&["темнее", "убавь", "уменьши"]) {
+                -10
+            } else {
+                0
+            };
+            (LAST_BRIGHTNESS.load(Ordering::Relaxed) as i16 + delta).clamp(0, 100) as u8
+        });
+        LAST_BRIGHTNESS.store(percent, Ordering::Relaxed);
+        return Some(finish(run(crate::tools::ToolCall::SetBrightness {
+            percent,
+        })));
+    }
+
+    // Скриншот.
+    if said(&["скриншот", "снимок экрана"]) {
+        return Some(finish(run(crate::tools::ToolCall::Screenshot)));
+    }
+
+    // Блокировка и сон: «заблокируй» без «окна» (окна — это window-план).
+    if said(&["заблокируй", "заблокируй экран"]) && !t.contains("окно")
+    {
+        return Some(finish(run(crate::tools::ToolCall::LockScreen)));
+    }
+    if said(&["спящий режим", "усыпь"]) {
+        return Some(finish(run(crate::tools::ToolCall::Sleep)));
+    }
+
+    // Экран текстом: без модели голосом говорим заголовок (приложение и
+    // окно) и число элементов, полный дамп — в интерфейс событием LlmDone.
+    if said(&[
+        "что на экране",
+        "прочитай экран",
+        "текст с экрана",
+        "что видно на экране",
+    ]) {
+        return Some(finish(match crate::auto::describe_screen() {
+            Ok(text) => {
+                let elements = text
+                    .lines()
+                    .filter(|l| l.trim_start().starts_with('['))
+                    .count();
+                let head = text.lines().next().unwrap_or("Экран пуст.").to_string();
+                let _ = events.send(JarvisEvent::LlmDone { text });
+                format!("{head}. Элементов {elements} — полный список в интерфейсе.")
+            }
+            Err(e) => format!("Экран прочитать не удалось: {e:#}."),
+        }));
+    }
+
+    // Буфер обмена.
+    if said(&["буфер"]) && said(&["прочитай", "что в буфере", "покажи"])
+    {
+        return Some(finish(run(crate::tools::ToolCall::ClipboardRead)));
+    }
+    if let Some(text) = after_marker(
+        prompt,
+        &["скопируй в буфер", "запиши в буфер", "сохрани в буфер"],
+    ) {
+        if !text.trim().is_empty() {
+            return Some(finish(run(crate::tools::ToolCall::ClipboardWrite {
+                text: text.trim().to_string(),
+            })));
+        }
+    }
+
+    // Уведомление на экране: «уведомь меня: встреча в восемь».
+    if let Some(text) = after_marker(prompt, &["уведомь", "уведомление:", "покажи уведомление"])
+    {
+        let text = text.trim();
+        if !text.is_empty() {
+            return Some(finish(run(crate::tools::ToolCall::Notify {
+                title: "Джарвис".to_string(),
+                body: text.to_string(),
+            })));
+        }
+    }
+
+    None
+}
+
+/// Текст после маркера фразы («уведомь», «запиши в буфер»): всё, что
+/// дальше, из ИСХОДНОЙ строки — регистр сохраняется. Маркер ищется в
+/// нижнерегистровой копии, позиция переводится в индексы исходной. None —
+/// маркера нет или после него пусто.
+fn after_marker(original: &str, markers: &[&str]) -> Option<String> {
+    let lower = original.to_lowercase();
+    for marker in markers {
+        if let Some(pos) = lower.find(marker) {
+            let start_chars = lower[..pos].chars().count() + marker.chars().count();
+            let rest: String = original.chars().skip(start_chars).collect();
+            let trimmed = rest.trim_start_matches(|c: char| {
+                c == ':' || c == ' ' || c == ',' || c == '—' || c == '-'
+            });
+            // Служебные слова после маркера («уведомь меня: …») не часть
+            // текста — срезаем первое слово целиком, регистр не важен.
+            let mut out = trimmed.to_string();
+            loop {
+                let first_word: String = out
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric())
+                    .collect::<String>()
+                    .to_lowercase();
+                if !["меня", "мне", "про", "что"].contains(&first_word.as_str()) {
+                    break;
+                }
+                let word_len = first_word.chars().count();
+                out = out
+                    .chars()
+                    .skip(word_len)
+                    .collect::<String>()
+                    .trim_start_matches(|c: char| c.is_whitespace() || c == ':')
+                    .to_string();
+            }
+            if !out.trim().is_empty() {
+                return Some(out);
+            }
+        }
+    }
+    None
+}
+
+/// Удаляет каталог модели по имени — те, что приложение само скачивает
+/// (candle-модели из релиза, OmniVoice, GigaAM и Mirai-каталог uzu
+/// на macOS). Пользовательские каталоги LLM (положенные в models/ руками)
+/// не трогаем.
+pub fn model_dir_remove(name: &str) -> Result<()> {
+    let dir = match name {
+        // GigaAM — распознавание речи; старый каталог fastconformer
+        // тоже даём удалить (модель больше не используется).
+        "qwen3.5-0.8b" | "gigaam" | "fastconformer" => crate::paths::models_dir().join(name),
+        // OmniVoice лежит в отдельном каталоге omnivoice.
+        "omnivoice" => crate::model_fetch::omnivoice_dir(),
+        // Mirai/uzu (macOS): кэш ~/.cache/mirai + локальная копия models/uzu.
+        // «qwen3.5-0.8b» — candle-модель, поймана первым arm'ом.
+        #[cfg(target_os = "macos")]
+        other if crate::llm::uzu_backend::registry_id(other).is_some() => {
+            if crate::llm::uzu_backend::mirai_model_remove(other)? {
+                return Ok(());
+            }
+            bail!("Модель «{other}» не скачана — удалять нечего");
+        }
+        other => bail!(
+            "Модель «{other}» не удаляется из приложения: каталог пользовательский"
+        ),
+    };
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir)
+            .with_context(|| format!("Не удалось удалить {}", dir.display()))?;
+    }
+    Ok(())
 }
 
 pub fn spawn_llm_loader(shared: &SharedLlm, events: &EventTx) {
@@ -494,6 +787,10 @@ pub fn spawn_llm_loader(shared: &SharedLlm, events: &EventTx) {
                 let mut guard = shared.engine.lock().unwrap_or_else(|e| e.into_inner());
                 *guard = Some(engine);
                 drop(guard);
+                // Готовность — отдельным флагом: читать его можно, не
+                // вставая в очередь за мьютекс движка (он занят всей
+                // генерацией).
+                shared.ready.store(true, Ordering::SeqCst);
                 shared.condvar.notify_all();
                 let _ = events.send(JarvisEvent::LlmStatus {
                     status: "ready".into(),
@@ -574,7 +871,8 @@ pub fn ask(
         && system == CHAT_SYSTEM_PROMPT
         && router::classify(&prompt) == router::Intent::Action
         && !router::reads_state(&prompt)
-        && let Some(url) = crate::site_cache::lookup(&crate::tool_guard::strip_browser_phrase(&prompt).0)
+        && let Some(url) =
+            crate::site_cache::lookup(&crate::tool_guard::strip_browser_phrase(&prompt).0)
     {
         println!("⚡ Кэш сайта: {prompt} → {url}");
         // Через общий путь исполнения: события ActionStarted/ActionResult,
@@ -601,8 +899,12 @@ pub fn ask(
         });
 
         // Календарные вопросы считаем сами: мгновенно и без кривых tool-блоков
-        // от модели («какой сейчас год» → «Сегодня 2026 год.»).
-        if let Some(answer) = crate::text::calendar_answer(&prompt) {
+        // от модели («какой сейчас год» → «Сегодня 2026 год.»). Только прямой
+        // вопрос: в промпте с результатами поиска «какой» из вопроса стоит
+        // рядом с «годом» из чужого текста, и календарь перехватывал ответ.
+        if system == CHAT_SYSTEM_PROMPT
+            && let Some(answer) = crate::text::calendar_answer(&prompt)
+        {
             println!("📅 Календарь: {answer}");
             let _ = audio_tx.send(AudioMessage::SynthesizeAndPlay(answer.clone()));
             let _ = events.send(JarvisEvent::LlmDone { text: answer });
@@ -610,8 +912,11 @@ pub fn ask(
         }
 
         // Проценты тоже считаем сами: арифметика 2B плавает
-        // (то 360, то 636 на одном и том же «15 процентов от 2400»).
-        if let Some(answer) = crate::text::percent_answer(&prompt) {
+        // (то 360, то 636 на одном и том же «15 процентов от 2400»). Как и
+        // календарь — только для прямого вопроса, не для промпта с поиском.
+        if system == CHAT_SYSTEM_PROMPT
+            && let Some(answer) = crate::text::percent_answer(&prompt)
+        {
             println!("🧮 Проценты: {answer}");
             let _ = audio_tx.send(AudioMessage::SynthesizeAndPlay(answer.clone()));
             let _ = events.send(JarvisEvent::LlmDone { text: answer });
@@ -633,7 +938,7 @@ pub fn ask(
                 println!("⏱ Быстрая отмена таймера");
                 let speech = match crate::timers::cancel(&events, &audio_tx, None, None) {
                     Some(timer) => {
-                        let what = if timer.kind == crate::timers::TimerKind::Alarm {
+                        let what = if timer.kind == crate::events::TimerKind::Alarm {
                             "будильник"
                         } else {
                             "таймер"
@@ -665,11 +970,11 @@ pub fn ask(
                 let replace = replace_verbs.iter().any(|w| lower.contains(w));
                 if replace {
                     for timer in crate::timers::active() {
-                        if timer.kind == crate::timers::TimerKind::Timer {
+                        if timer.kind == crate::events::TimerKind::Timer {
                             crate::timers::cancel(
                                 &events,
                                 &audio_tx,
-                                Some(crate::timers::TimerKind::Timer),
+                                Some(crate::events::TimerKind::Timer),
                                 Some(timer.id),
                             );
                         }
@@ -688,7 +993,7 @@ pub fn ask(
                     &audio_tx,
                     "",
                     secs,
-                    crate::timers::TimerKind::Timer,
+                    crate::events::TimerKind::Timer,
                 );
                 let _ = audio_tx.send(AudioMessage::SynthesizeAndPlay(speech.clone()));
                 let _ = events.send(JarvisEvent::LlmDone { text: speech });
@@ -748,7 +1053,7 @@ pub fn ask(
                 let speech = match crate::timers::cancel(
                     &events,
                     &audio_tx,
-                    Some(crate::timers::TimerKind::Timer),
+                    Some(crate::events::TimerKind::Timer),
                     None,
                 ) {
                     Some(timer) => {
@@ -800,7 +1105,7 @@ pub fn ask(
                 let speech = match crate::timers::cancel(
                     &events,
                     &audio_tx,
-                    Some(crate::timers::TimerKind::Alarm),
+                    Some(crate::events::TimerKind::Alarm),
                     None,
                 ) {
                     Some(alarm) if !alarm.label.is_empty() => {
@@ -814,6 +1119,18 @@ pub fn ask(
                 let _ = events.send(JarvisEvent::LlmDone { text: speech });
                 return;
             }
+        }
+
+        // Базовые команды без нейросети: время, погода, громкость, яркость,
+        // скриншот, экран, блокировка, буфер, уведомления. Работают при любом
+        // состоянии модели — в том числе пока та грузится или не скачана.
+        if system == CHAT_SYSTEM_PROMPT
+            && let Some(speech) = basic_command_answer(&prompt, &audio_tx, &events)
+        {
+            println!("⚡ Базовая команда без нейросети");
+            let _ = audio_tx.send(AudioMessage::SynthesizeAndPlay(speech.clone()));
+            let _ = events.send(JarvisEvent::LlmDone { text: speech });
+            return;
         }
 
         // Детерминированный план: приложение, файл, папка, сайт, окно или
@@ -937,6 +1254,7 @@ pub fn ask(
             ..Default::default()
         });
 
+        println!("🤖 Вопрос к LLM: \"{prompt}\"");
         let started = std::time::Instant::now();
         let mut text = match engine.generate_streaming_with_params(
             &effective_system,
@@ -1032,6 +1350,7 @@ pub fn ask(
                     | tools::ToolCall::TaskList
                     | tools::ToolCall::ScheduleList
                     | tools::ToolCall::UiRead
+                    | tools::ToolCall::ScreenRead
                     | tools::ToolCall::RunCommand { .. }
             );
             let speech = if outcome.ok && returns_data {
@@ -1139,14 +1458,73 @@ pub fn ask(
         crate::topic::remember(&prompt, &text);
         // Долговременная память: фоновая экстракция фактов из обмена
         // (логика OpenJarvis) — не тормозит диалог, ошибки молча деградируют.
-        crate::memory::extract_async(Arc::clone(&shared), prompt.clone(), text.clone());
+        extract_memory_async(Arc::clone(&shared), prompt.clone(), text.clone());
         let _ = events.send(JarvisEvent::LlmDone { text });
         ask_done();
     }))
 }
 
+/// Фоновая экстракция фактов о пользователе из завершённого обмена.
+/// Живёт здесь, а не в `memory`: экстрактору нужна модель, а стор памяти
+/// остаётся чистым хранилищем и не зависит от LLM. Ошибки не всплывают в
+/// диалог — память просто не пополняется в этот раз.
+fn extract_memory_async(shared: SharedLlm, user: String, assistant: String) {
+    // Пустая реплика или слишком короткая — модели делать нечего.
+    if user.trim().chars().count() < 8 {
+        return;
+    }
+    std::thread::spawn(move || {
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let Ok(reply) = generate_blocking(
+            &shared,
+            crate::memory::EXTRACT_SYSTEM_PROMPT,
+            &[],
+            &format!("Реплика пользователя: {user}\nОтвет ассистента: {assistant}"),
+            &cancel,
+        ) else {
+            return; // модель занята/недоступна — память в этот раз не пополняется
+        };
+        let facts = crate::memory::parse_facts(&reply);
+        if facts.is_empty() {
+            return;
+        }
+        let added = crate::memory::add_facts(&facts);
+        if added > 0 {
+            println!("🧠 Память: +{added} факт(ов)");
+        }
+    });
+}
+
 /// Сколько раз за одну фразу агент может вызвать инструмент.
 pub const MAX_TOOL_STEPS: usize = 12;
+
+/// Потолок шагов для задач с экраном: Computer Use многошаговый по природе
+/// (прочитать экран → клик → проверить → следующий элемент), простые
+/// «включи громкость» укладываются в MAX_TOOL_STEPS с запасом.
+pub const MAX_GUI_TOOL_STEPS: usize = 16;
+
+/// Похоже ли просят поработать с экраном (ui_*, screen_read, клики по
+/// координатам)? Речь только о потолке шагов, не о маршрутизации: лишнее
+/// совпадение безвредно.
+fn is_gui_task(prompt: &str) -> bool {
+    let p = prompt.to_lowercase();
+    [
+        "на экране",
+        "экран",
+        "кликни",
+        "нажми",
+        "кнопк",
+        "пункт меню",
+        "в меню",
+        "введи в поле",
+        "впиши в поле",
+        "заполни",
+        "установи галочку",
+        "поставь галочку",
+    ]
+    .iter()
+    .any(|k| p.contains(k))
+}
 
 /// С какой уверенности роутера форсировать tool-блок префиллом.
 ///
@@ -1158,8 +1536,6 @@ pub const FORCE_TOOL_CONFIDENCE: f32 = 0.7;
 /// Начало ответа, которое мы подставляем вместо модели на первом шаге.
 pub const TOOL_PREFILL: &str = "<tool>{\"name\":\"";
 
-/// Для просьб «открой сайт» имя инструмента и схему можно задать заранее.
-pub const SITE_OPEN_PREFILL: &str = "<tool>{\"name\":\"open_url\",\"args\":{\"url\":\"https://";
 
 fn action_params() -> config::GenerationParams {
     config::GenerationParams {
@@ -1258,6 +1634,67 @@ fn root_domain(host: &str) -> String {
     } else {
         last2
     }
+}
+
+/// Текст шага для истории цикла: без tool-блока.
+///
+/// В историю tool-блоки попадать не должны: модель в следующем шаге видела
+/// свой же вызов и продолжала его повторять («открой сайт… → открой
+/// сайт…»). Вместо вызова кладём короткую пометку о том, что сделано.
+fn step_note(text: &str) -> String {
+    let canon = crate::tool_guard::canon_tags(text);
+    let stripped = strip_tool_blocks(&canon);
+    let trimmed = stripped.trim();
+    if trimmed.is_empty() {
+        return "[шаг без текста]".to_string();
+    }
+    trimmed.chars().take(400).collect()
+}
+
+/// Убрать tool-блоки, оставив вместо каждого пометку о вызове.
+fn strip_tool_blocks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("<tool>") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + "<tool>".len()..];
+        match after.find("</tool>") {
+            Some(end) => {
+                out.push_str(&tool_note(after[..end].trim()));
+                rest = &after[end + "</tool>".len()..];
+            }
+            None => {
+                // Блок не закрыт — ответ обрезан на середине.
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Пометка о вызове инструмента: имя и аргументы.
+fn tool_note(inner: &str) -> String {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(inner) else {
+        return "[инструмент вызван]".to_string();
+    };
+    let name = ["name", "tool", "function", "action"]
+        .iter()
+        .find_map(|k| v.get(*k))
+        .and_then(|x| x.as_str())
+        .unwrap_or("инструмент");
+    let args = v
+        .get("args")
+        .or_else(|| v.get("arguments"))
+        .map(|a| a.to_string())
+        .unwrap_or_default();
+    format!("[вызов: {name} {args}]")
+}
+
+/// Тот же сайт уже открыт в этом цикле? Возвращает домен, если да.
+fn site_already_opened(opened: &[String], url: &str) -> Option<String> {
+    let host = host_of(url)?;
+    opened.iter().any(|h| same_site(h, &host)).then_some(host)
 }
 
 fn same_site(a: &str, b: &str) -> bool {
@@ -1486,10 +1923,12 @@ fn needs_next_step(call: &tools::ToolCall, outcome: &tools::ToolOutcome) -> bool
         // круг модели тут только добавлял «Задача завершена» после команды.
         // Неудача — наоборот: пусть модель объяснит причину словами.
         tools::ToolCall::MusicControl { .. } => !outcome.ok,
-        // Экранная автоматизация: ui_read — информация для следующего шага,
-        // как file_read; клик/ввод/меню — звенья сценария, модель сама
-        // решает, доведена ли задача (итог клика приходит со снимком экрана).
+        // Экранная автоматизация: ui_read/screen_read — информация для
+        // следующего шага, как file_read; клик/ввод/меню — звенья сценария,
+        // модель сама решает, доведена ли задача (итог клика приходит со
+        // снимком экрана).
         tools::ToolCall::UiRead { .. }
+        | tools::ToolCall::ScreenRead
         | tools::ToolCall::UiClick { .. }
         | tools::ToolCall::UiType { .. }
         | tools::ToolCall::UiMenu { .. } => true,
@@ -1513,6 +1952,7 @@ fn run_action(
     cancel: &Arc<AtomicBool>,
     history: &Arc<std::sync::Mutex<Vec<ChatTurn>>>,
 ) {
+    println!("🤖 Вопрос к LLM: \"{prompt}\"");
     // Новый запрос пользователя — новая задача: флаг отмены автоматизации от
     // прошлого «стоп» снят, экран снова можно трогать.
     crate::auto::clear_cancel();
@@ -1537,6 +1977,8 @@ fn run_action(
     let mut active_task: Option<crate::tasks::Task> = None;
     let mut nudged = false;
     let mut done_calls: Vec<String> = Vec::new();
+    // Сайты, уже открытые в этом цикле: тот же адрес второй раз не открываем.
+    let mut opened_sites: Vec<String> = Vec::new();
     let mut searched = false;
     // Роутер не был уверен, что это действие. Тогда prefill не форсируем:
     // если модель хочет ответить текстом — пусть ответит, это дешевле, чем
@@ -1594,7 +2036,12 @@ fn run_action(
         }
     }
 
-    for step in 1..=MAX_TOOL_STEPS {
+    let max_steps = if is_gui_task(prompt) {
+        MAX_GUI_TOOL_STEPS
+    } else {
+        MAX_TOOL_STEPS
+    };
+    for step in 1..=max_steps {
         let mut used_prefill: Option<&'static str> = None;
         let generated = {
             // Неудачная загрузка выбранного бэкенда — честный отказ и в
@@ -1680,7 +2127,7 @@ fn run_action(
         };
         match parsed {
             tools::ToolParse::Call(tools::ToolCall::TaskRun { id }) => {
-                if step == MAX_TOOL_STEPS {
+                if step == max_steps {
                     // Перезапись user_msg на последнем шаге раньше приводила к
                     // «слишком много шагов» без единого выполненного действия.
                     speak_cancelable(
@@ -1700,7 +2147,7 @@ fn run_action(
                     return;
                 };
                 println!("▶️ Задача {}: {}", task.id, task.text);
-                loop_history.push((user_msg.clone(), text.clone()));
+                loop_history.push((user_msg.clone(), step_note(&text)));
                 user_msg = format!(
                     "Задача {}: {}\nВыполни её инструментами, шаг за шагом. \
                      Когда всё готово — ответь одним коротким предложением без tool.",
@@ -1710,7 +2157,7 @@ fn run_action(
             }
 
             tools::ToolParse::Call(call) => {
-                println!("🔧 Tool call (шаг {step}/{MAX_TOOL_STEPS}): {call:?}");
+                println!("🔧 Tool call (шаг {step}/{max_steps}): {call:?}");
                 let mut cache_url: Option<String> = None;
                 let mut cache_confirmed = false;
                 let call = match call {
@@ -1721,11 +2168,15 @@ fn run_action(
                                 let exact = format!("https://{domain}/");
                                 cache_url = Some(exact.clone());
                                 cache_confirmed = true; // домен назван явно
-                                tools::ToolCall::OpenUrl { url: exact, browser }
+                                tools::ToolCall::OpenUrl {
+                                    url: exact,
+                                    browser,
+                                }
                             }
                             None => {
                                 let hits = take_search(&mut prefetch, site_prompt);
-                                let (candidate, confirmed) = verify_site_url(site_prompt, &url, &hits);
+                                let (candidate, confirmed) =
+                                    verify_site_url(site_prompt, &url, &hits);
                                 // Модель выдумывает адреса («дипсика» → Dipstick
                                 // на вики): если выдача её не подтвердила,
                                 // открываем верхний результат поиска — поисковик
@@ -1739,14 +2190,22 @@ fn run_action(
                                 // домен из фразы.
                                 cache_url = confirmed.then(|| final_url.clone());
                                 cache_confirmed = confirmed;
-                                tools::ToolCall::OpenUrl { url: final_url, browser }
+                                tools::ToolCall::OpenUrl {
+                                    url: final_url,
+                                    browser,
+                                }
                             }
                         }
                     }
                     other => {
                         let other = match other {
-                            tools::ToolCall::OpenUrl { url, browser: None } if browser_hint.is_some() => {
-                                tools::ToolCall::OpenUrl { url, browser: browser_hint.clone() }
+                            tools::ToolCall::OpenUrl { url, browser: None }
+                                if browser_hint.is_some() =>
+                            {
+                                tools::ToolCall::OpenUrl {
+                                    url,
+                                    browser: browser_hint.clone(),
+                                }
                             }
                             o => o,
                         };
@@ -1775,6 +2234,26 @@ fn run_action(
                     searched = true;
                 }
 
+                // Тот же сайт в этом же цикле открывать второй раз незачем:
+                // модель повторяла один и тот же адрес и «открывала» его снова
+                // и снова. Сайт уже открыт — говорим об этом модели и идём
+                // дальше, не открывая его второй раз.
+                if let tools::ToolCall::OpenUrl { url, .. } = &call {
+                    if let Some(host) = site_already_opened(&opened_sites, url) {
+                        println!("🛑 Сайт {host} уже открыт в этом цикле — повтор пропущен");
+                        user_msg = format!(
+                            "Сайт {host} уже открыт в этом цикле. Не открывай его снова и не \
+                             повторяй это действие: ответь пользователю или сделай следующий \
+                             шаг задачи."
+                        );
+                        loop_history.push((user_msg.clone(), step_note(&text)));
+                        continue;
+                    }
+                    if let Some(host) = host_of(url) {
+                        opened_sites.push(host);
+                    }
+                }
+
                 let call_key = format!("{call:?}");
                 if done_calls.contains(&call_key) {
                     println!("🛑 Повтор команды — цикл прерван: {call_key}");
@@ -1793,7 +2272,9 @@ fn run_action(
                 done_calls.push(call_key.clone());
 
                 let outcome = tools::execute(call.clone(), audio_tx, events);
-                if let (Some(url), true) = (cache_url, cache_confirmed) && outcome.ok {
+                if let (Some(url), true) = (cache_url, cache_confirmed)
+                    && outcome.ok
+                {
                     crate::site_cache::remember(site_prompt, &url);
                 }
                 // Обучение: первый шаг запроса выполнился успешно — фраза
@@ -1801,10 +2282,13 @@ fn run_action(
                 // инструменты только; shell и файлы память не учит).
                 if outcome.ok && step == 1 {
                     if crate::learned::remember(prompt, &text) {
-                        println!("🧠 Запомнил: «{prompt}» → {}", tools::tool_name_public(&call));
+                        println!(
+                            "🧠 Запомнил: «{prompt}» → {}",
+                            tools::tool_name_public(&call)
+                        );
                     }
                 }
-                let last_step = step == MAX_TOOL_STEPS;
+                let last_step = step == max_steps;
                 if last_step || !needs_next_step(&call, &outcome) {
                     // Исчерпание шагов — отказ с описанием прогресса, не
                     // молчаливое «готово»: пользователь слышит, на чём
@@ -1826,7 +2310,7 @@ fn run_action(
                     commit_action_history(history, prompt, &speech);
                     return;
                 }
-                loop_history.push((user_msg.clone(), text.clone()));
+                loop_history.push((user_msg.clone(), step_note(&text)));
                 if matches!(&call, tools::ToolCall::WebSearch { .. }) && !research {
                     // Результаты поиска — не «продолжай задачу», а материал
                     // для ответа: переключаемся на веб-промпт и отдаём
@@ -1846,7 +2330,7 @@ fn run_action(
                         RESEARCH_SYSTEM_PROMPT,
                         crate::text::today_russian()
                     );
-                    loop_history.push((user_msg.clone(), text.clone()));
+                    loop_history.push((user_msg.clone(), step_note(&text)));
                     user_msg = format!(
                         "Результаты поиска:\n{}\n\nПродолжай: если данных мало — ещё web_search по новой формулировке;                          если достаточно — финальная сводка текстом (вывод, факты, источники доменами), без tool.",
                         outcome.detail.chars().take(3000).collect::<String>()
@@ -1922,9 +2406,8 @@ fn run_action(
                         "🔧 Выдуманный инструмент «{name}» — это команда «{}»: выполняю её",
                         cmd.name
                     );
-                    let outcome = crate::commands::run_command_from(
-                        &cfg, &cmd.name, &args, audio_tx, events,
-                    );
+                    let outcome =
+                        crate::commands::run_command_from(&cfg, &cmd.name, &args, audio_tx, events);
                     speak(audio_tx, events, &outcome.speech);
                     return;
                 }
@@ -1941,12 +2424,20 @@ fn run_action(
                 }
                 if step == 1 && !nudged {
                     nudged = true;
-                    loop_history.push((user_msg.clone(), text.clone()));
+                    loop_history.push((user_msg.clone(), step_note(&text)));
                     // Подсказка держит модель на цели: выдуманного инструмента
                     // нет — исполняй цель реальным инструментом из списка, а
                     // не гугли его название и не рассказывай про него.
+                    // Подсказка зависит от причины: «нет такого инструмента» и
+                    // «не хватает поля» — разные ошибки, и модель должна
+                    // исправлять их по-разному.
+                    let advice = if reason.starts_with("неизвестный инструмент") {
+                        "Такого инструмента нет."
+                    } else {
+                        "Инструмент есть, но аргументы разобраны неверно — повтори с недостающими полями."
+                    };
                     user_msg = format!(
-                        "Твой tool-блок не разобран: {reason}. Такого инструмента нет. \
+                        "Твой tool-блок не разобран: {reason}. {advice} \
                          Цель пользователя: {prompt}. Выбери реальный инструмент строго из \
                          списка системного промпта, который исполняет эту цель, и ответь \
                          ОДНИМ корректным tool-блоком вида \
@@ -1970,7 +2461,7 @@ fn run_action(
                 // исход, дожимать tool-блок не нужно.
                 if step == 1 && !nudged && !text.trim().is_empty() && force_tool {
                     nudged = true;
-                    loop_history.push((user_msg.clone(), text.clone()));
+                    loop_history.push((user_msg.clone(), step_note(&text)));
                     user_msg = "Пользователь просил выполнить действие, а ты ответил \
                         текстом. Ответь ТОЛЬКО одним tool-блоком \
                         <tool>{\"name\":\"...\",\"args\":{...}}</tool> — без единого слова."
@@ -2028,62 +2519,6 @@ fn offer_close_task(audio_tx: &Sender<AudioMessage>, events: &EventTx, task: &cr
     );
 }
 
-pub fn sanitize_normalized(original: &str, output: &str) -> Option<String> {
-    let out = output
-        .trim()
-        .trim_start_matches(['"', '\u{ab}', '\u{bb}'])
-        .trim_end_matches(['"', '\u{ab}', '\u{bb}'])
-        .trim()
-        .to_string();
-
-    if out.is_empty() {
-        return None;
-    }
-    if !out.chars().any(|c| c.is_alphabetic()) {
-        return None;
-    }
-    if out.contains("пример") || out.contains("замени") {
-        return None;
-    }
-    let orig_chars = original.chars().count();
-    let out_chars = out.chars().count();
-    if out_chars > orig_chars * 4 + 40 || out_chars < orig_chars / 4 {
-        return None;
-    }
-    Some(out)
-}
-
-/// Нейро-нормализация текста для TTS без ожидания: если движок занят —
-/// сразу возвращает None, вызывающий откатывается на правила.
-pub fn try_normalize(shared: &SharedLlm, text: &str) -> Option<String> {
-    let Ok(mut guard) = shared.engine.try_lock() else {
-        return None;
-    };
-    let engine = guard.as_mut()?;
-    let cancel = Arc::new(AtomicBool::new(false));
-    let params = config::GenerationParams {
-        temperature: 0.2,
-        top_p: 0.8,
-        repeat_penalty: 1.15,
-        repeat_window: 64,
-        // Без обрыва: порезанная нормализация = порезанная озвучка.
-        max_tokens: 0,
-    };
-
-    let result = engine.generate_streaming_with_params(
-        NORMALIZE_SYSTEM_PROMPT,
-        &[],
-        text,
-        Some(params),
-        &cancel,
-        |_| {},
-        |_| {},
-    );
-
-    let raw = result.ok()?;
-    sanitize_normalized(text, &raw)
-}
-
 /// Синхронный вопрос-ответ (для тестов).
 pub fn generate_blocking(
     shared: &SharedLlm,
@@ -2101,6 +2536,57 @@ pub fn generate_blocking(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_site_is_detected_by_root_domain() {
+        // Тот же сайт в том же цикле открывать второй раз нельзя: домен
+        // сравнивается по корню, а не по полному имени хоста.
+        let opened = vec!["vk.com".to_string()];
+        assert_eq!(
+            site_already_opened(&opened, "https://m.vk.com/feed"),
+            Some("m.vk.com".to_string())
+        );
+        assert_eq!(site_already_opened(&opened, "https://wa.me/123"), None);
+        assert_eq!(site_already_opened(&[], "https://vk.com"), None);
+    }
+
+    #[test]
+    fn step_note_keeps_tool_blocks_out_of_history() {
+        // Tool-блок в истории — прямая причина повторов: модель видела свой
+        // же вызов и продолжала его повторять.
+        let note = step_note(
+            "<tool>{\"name\":\"open_url\",\"args\":{\"url\":\"https://example.com\"}}</tool>",
+        );
+        assert!(!note.contains("<tool>"), "{note}");
+        assert!(note.contains("open_url"), "{note}");
+    }
+
+    #[test]
+    fn percent_from_prompt_extracts_first_number() {
+        // «поставь громкость на 30» → 30; «яркость 85 процентов» → 85.
+        assert_eq!(percent_from_prompt("поставь громкость на 30"), Some(30));
+        assert_eq!(percent_from_prompt("яркость 85 процентов"), Some(85));
+        // Число > 100 — не уровень: «таймер на 200 секунд» не громкость.
+        assert_eq!(percent_from_prompt("громкость 200"), None);
+        assert_eq!(percent_from_prompt("без чисел"), None);
+    }
+
+    #[test]
+    fn after_marker_keeps_case_and_takes_rest() {
+        // Регистр текста сохраняется: маркер ищется в lower-копии, а текст
+        // вырезается из исходной строки.
+        assert_eq!(
+            after_marker("Уведомь меня: Встреча В восемь", &["уведомь"]),
+            Some("Встреча В восемь".to_string())
+        );
+        assert_eq!(
+            after_marker("запиши в буфер — Пароль 123", &["запиши в буфер"]),
+            Some("Пароль 123".to_string())
+        );
+        // Маркера нет или после него пусто — None.
+        assert_eq!(after_marker("открой хром", &["уведомь"]), None);
+        assert_eq!(after_marker("уведомь:", &["уведомь"]), None);
+    }
 
     #[test]
     fn failed_reload_discards_stale_engine_state() {
@@ -2136,17 +2622,6 @@ mod tests {
     }
 
     #[test]
-    fn normalize_sanitizer_rejects_garbage() {
-        assert_eq!(
-            sanitize_normalized("2 м/с", "два метра в секунду").unwrap(),
-            "два метра в секунду"
-        );
-        assert!(sanitize_normalized("2 м/с", "замени единицы на слова").is_none());
-        assert!(sanitize_normalized("2 м/с", "  ").is_none());
-        assert!(sanitize_normalized("2 м/с", &"два метра в секунду ".repeat(20)).is_none());
-    }
-
-    #[test]
     fn host_extraction_normalizes() {
         assert_eq!(
             host_of("https://www.apple.com/ipad-pro").as_deref(),
@@ -2169,7 +2644,10 @@ mod tests {
             tools::parse_lenient(&joined),
             tools::ToolParse::Call(_)
         ));
-        assert_eq!(joined, "<tool>{\"name\":\"set_alarm\",\"args\":{\"hours\":24,\"minutes\":0}}</tool>");
+        assert_eq!(
+            joined,
+            "<tool>{\"name\":\"set_alarm\",\"args\":{\"hours\":24,\"minutes\":0}}</tool>"
+        );
     }
 
     #[test]
@@ -2191,10 +2669,7 @@ mod tests {
     #[test]
     fn prefill_join_restores_site_open() {
         // SITE_OPEN_PREFILL: модель дописывает хвост адреса и закрывающие.
-        let joined = join_prefill(
-            SITE_OPEN_PREFILL,
-            "example.com\"}}</tool>".to_string(),
-        );
+        let joined = join_prefill(SITE_OPEN_PREFILL, "example.com\"}}</tool>".to_string());
         assert!(matches!(
             tools::parse_lenient(&joined),
             tools::ToolParse::Call(tools::ToolCall::OpenUrl { url, .. })

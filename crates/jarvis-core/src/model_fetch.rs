@@ -1,6 +1,6 @@
 //! Загрузка моделей, у которых нет внешнего источника (HF/Mirai).
 //!
-//! Qwen3.5-0.8B (бэкенд candle) и FastConformer (распознавание) лежат
+//! Qwen3.5-0.8B (бэкенд candle) и GigaAM-v4 (распознавание) лежат
 //! в отдельном релизе GitHub — по умолчанию `pavel807/jarvis-models`, тег
 //! `models-v1`. Базовый URL можно переопределить переменной окружения
 //! `JARVIS_MODELS_BASE_URL`.
@@ -48,29 +48,6 @@ pub fn base_url() -> String {
     std::env::var("JARVIS_MODELS_BASE_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.to_string())
 }
 
-/// Докачать файл вакворда из релиза (jarvis_model_2.rpw, jarvis_model.jref):
-/// маленький файл, прогресс не важен. Ошибка — честная (ассет может быть
-/// ещё не выложен), вызывающий решает сам.
-pub fn ensure_wakeword(name: &str) -> Result<()> {
-    let dest = crate::paths::wakeword_model_file(name);
-    if dest.exists() {
-        return Ok(());
-    }
-    let dir = dest.parent().context("нет родителя у пути модели")?;
-    std::fs::create_dir_all(dir).with_context(|| format!("не создать {}", dir.display()))?;
-    let url = format!("{}/{}", base_url(), name);
-    // Ассет может быть не выложен (опциональная модель) — это не ошибка:
-    // движок умеет жить без него (метрический эталон или обучение в приложении).
-    let expected = remote_size(&url);
-    if expected == 0 {
-        println!("ℹ️ В релизе нет «{name}» — пропускаю докачку");
-        return Ok(());
-    }
-    println!("📥 Загрузка модели вакворда: {url}");
-    download(&url, &dest, expected, &mut |_| {})
-        .with_context(|| format!("не удалось скачать {name}"))
-}
-
 /// Гарантирует наличие файлов Qwen3.5-0.8B в `dir` (config, tokenizer, веса),
 /// иначе качает `qwen3.5-0.8b.tar.gz` из релиза.
 pub fn ensure_qwen35(dir: &Path) -> Result<()> {
@@ -95,61 +72,144 @@ pub fn ensure_qwen35_with_progress(dir: &Path, progress: &mut dyn FnMut(u8)) -> 
     }
 }
 
-/// Гарантирует файлы FastConformer-Hybrid Large RU в `models/fastconformer/`.
+/// Репозиторий GigaAM-v4 RNN-T на HuggingFace (MIT).
+const GIGAAM_OWNER: &str = "ai-sage";
+const GIGAAM_REPO: &str = "GigaAM-v4";
+
+/// Готовый пакет GigaAM-v4 для audio.cpp на HuggingFace: собран
+/// официальным конвертером audio.cpp (та же схема: энкодер F16, головы F32,
+/// обе головы и токенизаторы внутри одного GGUF).
+const GIGAAM_GGUF_OWNER: &str = "amx-community";
+const GIGAAM_GGUF_REPO: &str = "GigaAM-v4-GGUF";
+const GIGAAM_GGUF_FILE: &str = "gigaam-v4-rnnt-f16.gguf";
+
+/// Файлы модели GigaAM-v4: веса, конфиг и два SentencePiece-токенизатора.
+const GIGAAM_FILES: [&str; 4] = [
+    "model.safetensors",
+    "config.json",
+    "raw_tokenizer.model",
+    "e2e_tokenizer.model",
+];
+
+
+/// Готовый пакет GigaAM-v4 для audio.cpp: GGUF с двумя RNN-T-головыми.
 ///
-/// Источник один: архив `fastconformer.tar.gz` (~460 МБ) из GitHub-релиза —
-/// модель распознавания речи встроена в программу, настройка не нужна.
-pub fn ensure_fastconformer() -> Result<()> {
+/// Спека модели gigaam_asr (из сборки audio.cpp) — нужна конвертеру,
+/// который собирает GGUF.
+const CONVERTER_SPEC: &str = include_str!("../assets/gigaam_asr_spec.json");
+
+/// Гарантирует наличие модели GigaAM-v4 в models/gigaam/.
+///
+/// Нужна готовая модель: пакет GGUF (его ест audio.cpp) — если его нет,
+/// скачивается снапшот с HuggingFace (ai-sage/GigaAM-v4, MIT) и
+/// конвертируется официальным конвертером audio.cpp в GGUF.
+pub fn ensure_gigaam() -> Result<()> {
     let mut noop = |_pct: u8| {};
-    ensure_fastconformer_with_progress(&mut noop)
+    ensure_gigaam_with_progress(&mut noop)
 }
 
-/// Как [`ensure_fastconformer`], но с отчётом о прогрессе (0..=100).
-pub fn ensure_fastconformer_with_progress(progress: &mut dyn FnMut(u8)) -> Result<()> {
-    let dir = crate::paths::models_dir().join("fastconformer");
-    if fastconformer_ready(&dir) {
+/// Как ensure_gigaam, но с отчётом о прогрессе (0..=100).
+pub fn ensure_gigaam_with_progress(progress: &mut dyn FnMut(u8)) -> Result<()> {
+    let dir = crate::paths::models_dir().join("gigaam");
+    std::fs::create_dir_all(&dir).with_context(|| format!("не создать {}", dir.display()))?;
+    let gguf = dir.join(crate::asr::audiocpp::GGUF_NAME);
+    if gguf.exists() {
         progress(100);
         return Ok(());
     }
-    ensure_archive("fastconformer.tar.gz", progress)?;
-    if fastconformer_ready(&dir) {
+    DOWNLOAD_CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
+    progress(0);
+    // 1. Готовый пакет с HuggingFace: качать нечего конвертировать, движок
+    //    ест его как есть.
+    let mut gguf_progress = |pct: u8| {
+        progress((5 + (pct.min(99) as usize) * 65 / 100) as u8);
+    };
+    match hf_file(
+        GIGAAM_GGUF_OWNER,
+        GIGAAM_GGUF_REPO,
+        GIGAAM_GGUF_FILE,
+        &gguf,
+        &mut gguf_progress,
+    ) {
+        Ok(()) => {
+            progress(100);
+            return Ok(());
+        }
+        Err(e) => {
+            // Сеть или репозиторий недоступны — падаем на локальную сборку
+            // из снапшота (медленнее, но работает без сети после загрузки).
+            crate::logging::warn(format!(
+                "Готовый пакет GigaAM-v4 с HuggingFace не скачался ({e:#}) — собираю локально"
+            ));
+            let _ = std::fs::remove_file(&gguf);
+        }
+    }
+    // 2. Снапшот с HuggingFace — источник для локальной конвертации.
+    let total = GIGAAM_FILES.len();
+    for (i, filename) in GIGAAM_FILES.iter().enumerate() {
+        ensure_not_cancelled()?;
+        let dest = dir.join(filename);
+        let base = i * 70 / total;
+        let share = 70 / total;
+        let mut file_progress = |pct: u8| {
+            progress((base + (pct.min(99) as usize) * share / 100) as u8);
+        };
+        if !dest.exists() {
+            hf_file(GIGAAM_OWNER, GIGAAM_REPO, filename, &dest, &mut file_progress)
+                .with_context(|| format!("не удалось скачать {filename} с HuggingFace"))?;
+        }
+        progress(((i + 1) * 70 / total) as u8);
+    }
+    // 3. Конвертация в GGUF: audio.cpp ест только его.
+    progress(75);
+    convert_gigaam_to_gguf(&dir, &gguf)?;
+    if gigaam_ready() {
+        progress(100);
         Ok(())
     } else {
-        bail!(
-            "После загрузки FastConformer в {:?} нет model.safetensors/config.json/tokenizer.vocab",
-            dir
-        )
+        bail!("После конвертации GigaAM в {:?} нет файла модели", dir)
     }
 }
 
-/// Размер файлов FastConformer, если модель на месте; иначе `None`.
-pub fn fastconformer_status() -> Option<u64> {
-    let dir = crate::paths::models_dir().join("fastconformer");
-    fastconformer_ready(&dir).then(|| dir_size(&dir))
+/// Готова ли модель GigaAM-v4: пакет GGUF на месте.
+pub fn gigaam_ready() -> bool {
+    crate::asr::audiocpp::gguf_path(&crate::paths::models_dir()).exists()
 }
 
-/// Удаляет каталог модели по имени — те, что приложение само скачивает.
-/// Пользовательские каталоги LLM (положенные в models/ руками) не трогаем.
-pub fn model_dir_remove(name: &str) -> Result<()> {
-    let dir = match name {
-        "qwen3.5-0.8b" | "fastconformer" => crate::paths::models_dir().join(name),
-        // ZONOS3 лежит в отдельном каталоге zonos3.
-        "zonos" => zonos3_dir(),
-        other => bail!(
-            "Модель «{other}» не удаляется из приложения: каталог пользовательский"
-        ),
-    };
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir)
-            .with_context(|| format!("Не удалось удалить {}", dir.display()))?;
+/// Размер файлов GigaAM, если модель на месте; иначе None.
+pub fn gigaam_status() -> Option<u64> {
+    let dir = crate::paths::models_dir().join("gigaam");
+    gigaam_ready().then(|| dir_size(&dir))
+}
+
+/// Конвертировать снапшот GigaAM-v4 в GGUF: перекладка тензоров делается
+/// на Rust (без python), сборку пакета — бинарник audiocpp_gguf.
+fn convert_gigaam_to_gguf(dir: &Path, gguf: &Path) -> Result<()> {
+    let converter = find_gguf_converter()?;
+    crate::asr::gguf_convert::convert_v4_to_gguf(dir, gguf, &converter, CONVERTER_SPEC)
+        .context("Не сконвертировать GigaAM-v4 в GGUF")
+}
+
+/// Найти бинарник audiocpp_gguf: он умеет собирать GGUF из safetensors.
+fn find_gguf_converter() -> Result<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    candidates.push(crate::paths::models_dir().join("audiocpp/audiocpp_gguf"));
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("audiocpp_gguf"));
+        candidates.push(dir.join("../audiocpp/audiocpp_gguf"));
     }
-    Ok(())
-}
-
-fn fastconformer_ready(dir: &Path) -> bool {
-    dir.join("model.safetensors").is_file()
-        && dir.join("config.json").is_file()
-        && dir.join("tokenizer.vocab").is_file()
+    // Каталог репозитория (dev-сборка): models/audiocpp/audiocpp_gguf.
+    candidates.push(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/audiocpp/audiocpp_gguf"),
+    );
+    for cand in candidates {
+        if cand.exists() {
+            return Ok(cand);
+        }
+    }
+    bail!("Найти audiocpp_gguf не удалось: положите бинарник в models/audiocpp/ (он входит в сборку audio.cpp)")
 }
 
 /// Размер файлов Qwen3.5 в `dir`, если модель на месте; иначе `None`.
@@ -247,58 +307,127 @@ fn content_length(response: &ureq::http::Response<ureq::Body>) -> Option<u64> {
     length
 }
 
-/// Каталог с весами ZONOS3-Mini (GGUF с HuggingFace).
-pub fn zonos3_dir() -> PathBuf {
-    crate::paths::models_dir().join("zonos3")
+/// Каталог с моделью OmniVoice (нативный GGUF audio.cpp с зашитым спеком
+/// или пакет k2-fsa — см. omnivoice_model_path).
+pub fn omnivoice_dir() -> PathBuf {
+    crate::paths::models_dir().join("omnivoice")
 }
 
-/// Имена файлов ZONOS3, которые нужны движку. Декодер — компактный
-/// `zac-keep2` (дефолт web/ggml-серверов: 2 слоя на стадию), полный
-/// `zac.gguf` не нужен: тот же звук, но заметно тяжелее.
-pub const ZONOS3_FILES: &[(&str, &str)] = &[
-    ("backbone-ptq.gguf", "gguf/backbone-ptq.gguf"),
-    ("zac-keep2.gguf", "gguf/zac-keep2.gguf"),
-    ("spk-encoder.gguf", "gguf/spk-encoder.gguf"),
+/// Каталог voice-ref WAV (голоса = образцы речи, см. tts_omnivoice).
+pub fn omnivoice_voices_dir() -> PathBuf {
+    omnivoice_dir().join("voices")
+}
+
+/// Каталог кеша библиотеки audio.cpp (сюда её кладёт build.rs при сборке).
+pub fn audiocpp_dir() -> PathBuf {
+    crate::paths::models_dir().join("audiocpp")
+}
+
+/// GGUF-модель OmniVoice: единый файл Q8_0 (~1.3 ГБ) с зашитым пакетным
+/// спеком. Конвертируется один раз из весов k2-fsa утилитой `audiocpp_gguf`
+/// (см. tools/make_omnivoice_gguf.sh) и раздаётся из релиза jarvis-models.
+pub const OMNIVOICE_GGUF: &str = "omnivoice-Q8_0.gguf";
+
+/// Пакет-фолбэк: оригинальные веса OmniVoice (k2-fsa) — та раскладка,
+/// которую audio.cpp ждёт от «настоящего» пакета (config.json + веса +
+/// audio_tokenizer). Тяжелее GGUF (~3.2 ГБ), но качается всегда, пока
+/// релиз с конвертированным GGUF не выложен.
+const K2FSA_PACKAGE_FILES: &[&str] = &[
+    "config.json",
+    "model.safetensors",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "chat_template.jinja",
+    "audio_tokenizer/config.json",
+    "audio_tokenizer/model.safetensors",
+    "audio_tokenizer/preprocessor_config.json",
 ];
 
-/// Гарантирует, что веса ZONOS3 на месте, иначе качает их с HuggingFace.
-///
-/// Файлы крупные (бэкбон ~660 МБ, компактный декодер и спикер-энкодер —
-/// сотни МБ и ~45 МБ), поэтому скачивание идёт с отчётом о прогрессе и
-/// только по отсутствующим.
-pub fn ensure_zonos3_with_progress(progress: &mut dyn FnMut(u8)) -> Result<()> {
-    let dir = zonos3_dir();
+/// Путь к модели OmniVoice для audio.cpp: GGUF, если скачан, иначе пакет
+/// k2-fsa. `None` — ничего ещё нет, нужен ensure_omnivoice.
+pub fn omnivoice_model_path() -> Option<PathBuf> {
+    let dir = omnivoice_dir();
+    let gguf = dir.join(OMNIVOICE_GGUF);
+    if gguf.exists() {
+        return Some(gguf);
+    }
+    // Пакет k2-fsa готов, только когда ВСЕ его файлы на месте: половина
+    // пакета (config.json без весов) — не модель, а повод для криптичной
+    // ошибки audiocpp_model_load.
+    let package = dir.join("k2fsa");
+    if K2FSA_PACKAGE_FILES.iter().all(|f| package.join(f).exists()) {
+        return Some(package);
+    }
+    None
+}
+
+/// Гарантирует, что модель OmniVoice на месте. Порядок:
+/// 1. `JARVIS_OMNIVOICE_GGUF_URL` — прямой URL на GGUF;
+/// 2. релиз jarvis-models (`omnivoice-Q8_0.gguf`, ~1.3 ГБ) — основной путь,
+///    как только релиз выложен;
+/// 3. фолбэк — оригинальный пакет k2-fsa с HuggingFace (~3.2 ГБ), он есть
+///    всегда, поэтому первый запуск работает до выкладки релиза.
+pub fn ensure_omnivoice_with_progress(progress: &mut dyn FnMut(u8)) -> Result<()> {
+    let dir = omnivoice_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("не создать {}", dir.display()))?;
     DOWNLOAD_CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
-    let total = ZONOS3_FILES.len();
-    for (i, (local, remote)) in ZONOS3_FILES.iter().enumerate() {
+    progress(0);
+
+    // Уже есть что-то из этого — качать не надо.
+    if omnivoice_model_path().is_some() {
+        progress(100);
+        return Ok(());
+    }
+
+    let gguf = dir.join(OMNIVOICE_GGUF);
+    let direct_url = std::env::var("JARVIS_OMNIVOICE_GGUF_URL")
+        .unwrap_or_else(|_| format!("{}/{}", base_url(), OMNIVOICE_GGUF));
+    let download_gguf = download(&direct_url, &gguf, 0, progress);
+    if download_gguf.is_ok() {
+        progress(100);
+        return Ok(());
+    }
+    // Частичный файл не оставляем.
+    let _ = std::fs::remove_file(&gguf);
+    let gguf_err = download_gguf.unwrap_err();
+    crate::logging::warn(format!(
+        "⚠️ {OMNIVOICE_GGUF} из релиза недоступен ({gguf_err:#}) — качаю пакет k2-fsa с HuggingFace"
+    ));
+
+    // Фолбэк: пакет k2-fsa (config.json + веса + audio_tokenizer).
+    let package = dir.join("k2fsa");
+    std::fs::create_dir_all(&package)
+        .with_context(|| format!("не создать {}", package.display()))?;
+    let total = K2FSA_PACKAGE_FILES.len();
+    for (i, filename) in K2FSA_PACKAGE_FILES.iter().enumerate() {
         ensure_not_cancelled()?;
-        let dest = dir.join(local);
-        if !dest.exists() {
-            println!("📥 Загрузка ZONOS3: {local}...");
-            // Сквозной прогресс: база за скачанные файлы + доля текущего файла.
-            let base = i * 100 / total;
-            let share = 100 / total;
-            let mut file_progress = |pct: u8| {
-                progress((base + (pct.min(99) as usize) * share / 100) as u8);
-            };
-            hf_file("Zyphra", "ZONOS3-Mini", remote, &dest, &mut file_progress)
-                .with_context(|| format!("не удалось скачать {remote}"))?;
+        let dest = package.join(filename);
+        if dest.exists() {
+            progress(((i + 1) * 100 / total) as u8);
+            continue;
         }
+        println!("📥 Загрузка OmniVoice (k2-fsa): {filename}...");
+        let base = i * 100 / total;
+        let share = 100 / total;
+        let mut file_progress = |pct: u8| {
+            progress((base + (pct.min(99) as usize) * share / 100) as u8);
+        };
+        hf_file("k2-fsa", "OmniVoice", filename, &dest, &mut file_progress)
+            .with_context(|| format!("не удалось скачать {filename} с HuggingFace"))?;
         progress(((i + 1) * 100 / total) as u8);
     }
+    progress(100);
     Ok(())
 }
 
-/// Гарантирует, что веса ZONOS3 на месте.
-pub fn ensure_zonos3() -> Result<()> {
-    ensure_zonos3_with_progress(&mut |_| {})
+/// Гарантирует, что OmniVoice готов.
+pub fn ensure_omnivoice() -> Result<()> {
+    ensure_omnivoice_with_progress(&mut |_| {})
 }
 
-/// Готовы ли веса ZONOS3.
-pub fn zonos3_ready() -> bool {
-    let dir = zonos3_dir();
-    ZONOS3_FILES.iter().all(|(local, _)| dir.join(local).exists())
+/// Готов ли OmniVoice: модель (GGUF или пакет k2-fsa) на месте.
+pub fn omnivoice_ready() -> bool {
+    omnivoice_model_path().is_some()
 }
 
 /// Файл `filename` из репозитория HuggingFace `owner/name` в `dest`.

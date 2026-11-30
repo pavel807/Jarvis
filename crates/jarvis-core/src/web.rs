@@ -16,6 +16,9 @@ const CACHE_TTL: Duration = Duration::from_secs(120);
 /// Размер кэша выдач (LRU).
 const CACHE_CAP: usize = 64;
 
+/// Для просьб «открой сайт» имя инструмента и схему можно задать заранее.
+pub const SITE_OPEN_PREFILL: &str = "<tool>{\"name\":\"open_url\",\"args\":{\"url\":\"https://";
+
 /// Результат поиска: заголовок, адрес, отрывок.
 #[derive(Clone)]
 pub struct SearchHit {
@@ -264,7 +267,7 @@ fn normalize_href(href: &str) -> String {
 }
 
 /// Убирает теги и разворачивает основные HTML-сущности.
-fn strip_tags(fragment: &str) -> String {
+pub(crate) fn strip_tags(fragment: &str) -> String {
     let mut out = String::with_capacity(fragment.len());
     let mut in_tag = false;
     let mut chars = fragment.chars().peekable();
@@ -732,6 +735,34 @@ fn remove_block(html: &str, tag: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summary_prompt_is_not_a_calendar_question() {
+        // Промпт с результатами поиска не должен выглядеть как вопрос о
+        // календаре: иначе «какой» из вопроса и «год» из заголовка давали
+        // «Сейчас 2026 год» вместо ответа по сути.
+        let hits = vec![
+            SearchHit {
+                title: "Лучший принтер 2024 года: HP LaserJet MFP".to_string(),
+                url: "https://example.com/printers".to_string(),
+                snippet: "Сколько стоит хороший принтер для дома и какой год выгоднее".to_string(),
+            },
+            SearchHit {
+                title: "Принтеры до 90000 рублей".to_string(),
+                url: "https://example.com/best".to_string(),
+                snippet: "Обзор моделей 2024 года.".to_string(),
+            },
+        ];
+        let prompt = build_summary_prompt(
+            "какой принтер самый лучший в категории 90 000 рублей",
+            &hits,
+        )
+        .expect("промпт");
+        assert!(
+            crate::text::calendar_answer(&prompt).is_none(),
+            "промпт с поиском не должен быть вопросом о календаре"
+        );
+    }
 
     #[test]
     fn factual_question_detection() {

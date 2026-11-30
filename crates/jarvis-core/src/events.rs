@@ -10,6 +10,16 @@ pub struct ChoiceOptionView {
     pub label: String,
 }
 
+/// Чем является запись таймера: обычный таймер или будильник. Живёт в
+/// протоколе событий: `timers` публикует событие с этим полем, а `events`
+/// не должен зависеть от реализации таймеров.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimerKind {
+    Timer,
+    Alarm,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum JarvisEvent {
@@ -90,14 +100,14 @@ pub enum JarvisEvent {
         id: u64,
         label: String,
         seconds: u64,
-        kind: crate::timers::TimerKind,
+        kind: TimerKind,
     },
     /// Таймер сработал: голос уже озвучил, окно мигает, рингтон звенит.
     TimerFired {
         id: u64,
         label: String,
         seconds: u64,
-        kind: crate::timers::TimerKind,
+        kind: TimerKind,
     },
     /// Таймер отменён («останови таймер» или кнопкой).
     TimerStopped {
@@ -113,24 +123,6 @@ pub enum JarvisEvent {
     /// Проиграть сборку реактора заново — эстетика интерфейса, поэтому
     /// событие идёт в UI, а не в систему.
     ReactorIntro,
-    TrainProgress {
-        epoch: usize,
-        total: usize,
-        loss: f64,
-    },
-    TrainDone {
-        path: String,
-    },
-    RecordSaved {
-        path: String,
-    },
-    /// Итог диктанта для профиля голоса: совпадение слов с фразой (0..1)
-    /// и расшифровка. `ok` — диктант принят и сохранён в профиль.
-    VoiceCheck {
-        ok: bool,
-        overlap: f32,
-        transcript: String,
-    },
     /// Ход загрузки модели: что качается и сколько готово (0..=100).
     /// Событие только для UI (прогресс-бар), движок его не слушает.
     DownloadProgress {

@@ -3,7 +3,9 @@
 //! Один контракт — системные примитивы каждой ОС:
 //! - macOS: **Accessibility (System Events) + AppleScript** (`ax.rs`);
 //! - Linux: **AT-SPI2** (`atspi_linux.rs`) — дерево доступности GTK/Qt
-//!   через шину at-spi2-core, работает и на X11, и на Wayland.
+//!   через шину at-spi2-core, работает и на X11, и на Wayland;
+//! - Windows: **UI Automation** (`windows.rs`) — через xa11y/xa11y-windows,
+//!   провайдер UIA в дереве зависимостей только под windows-target.
 //!
 //! Вместо скриншота и нейросети-зрения основная LLM читает экран текстом
 //! (приложение, окна, кнопки, поля) и действует по именам элементов: клик
@@ -21,7 +23,7 @@ use anyhow::Result;
 
 /// Роли, которые перечисляет `ui_read` и принимает `ui_click`/`ui_type`.
 /// Словарь один на все ОС: Linux переводит классы в свои роли AT-SPI
-/// (`atspi_linux::atspi_roles`).
+/// (`atspi_linux::atspi_roles`), Windows — в роли UIA (`windows::xa_role`).
 pub const ELEMENT_ROLES: &[&str] = &[
     "button",
     "checkbox",
@@ -32,6 +34,11 @@ pub const ELEMENT_ROLES: &[&str] = &[
     "static text",
     "link",
     "slider",
+    // Windows даёт сверх словаря: пункты меню, вкладки, элементы списков.
+    "menu item",
+    "tab",
+    "list item",
+    "tree item",
 ];
 
 /// Канонизация роли: русские и частые синонимы → класс словаря.
@@ -72,22 +79,29 @@ pub use atspi_linux::{
     click_element, describe_app, menu_path, read_screen, set_field_value, ScreenDump,
 };
 
+// Windows: полная реализация через UI Automation (xa11y-windows).
+#[cfg(target_os = "windows")]
+pub mod windows;
+
+#[cfg(target_os = "windows")]
+pub use windows::{click_element, menu_path, read_screen, set_field_value, ScreenDump};
+
 // Остальные ОС: честная причина невозможности — реализация не написана.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn ui_unavailable() -> anyhow::Error {
     anyhow::anyhow!(
-        "Работа с элементами интерфейса (Accessibility) поддерживается на macOS и Linux"
+        "Работа с элементами интерфейса (Accessibility) поддерживается на macOS, Linux и Windows"
     )
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ScreenDump {
     pub app: String,
     pub report: String,
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 impl ScreenDump {
     pub fn to_text(&self) -> String {
         if self.report.trim().is_empty() {
@@ -101,12 +115,12 @@ impl ScreenDump {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 pub fn read_screen() -> Result<ScreenDump> {
     Err(ui_unavailable())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 pub fn click_element(
     _app: Option<&str>,
     _role: &str,
@@ -116,7 +130,7 @@ pub fn click_element(
     Err(ui_unavailable())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 pub fn set_field_value(
     _app: Option<&str>,
     _role: &str,
@@ -128,7 +142,7 @@ pub fn set_field_value(
     Err(ui_unavailable())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 pub fn menu_path(_app: Option<&str>, _path: &[&str]) -> Result<String> {
     Err(ui_unavailable())
 }

@@ -1,46 +1,122 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <defs>
-    <radialGradient id="bg" cx="50%" cy="42%" r="72%">
-      <stop offset="0%" stop-color="#10202c"/>
-      <stop offset="60%" stop-color="#070d12"/>
-      <stop offset="100%" stop-color="#03070a"/>
+    <radialGradient id="bg" cx="50%" cy="38%" r="78%">
+      <stop offset="0%" stop-color="#122634"/>
+      <stop offset="52%" stop-color="#08131b"/>
+      <stop offset="100%" stop-color="#02060a"/>
     </radialGradient>
     <linearGradient id="metal" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#7f95a6"/>
-      <stop offset="45%" stop-color="#2b3a46"/>
-      <stop offset="100%" stop-color="#425665"/>
+      <stop offset="0%" stop-color="#9db3c3"/>
+      <stop offset="18%" stop-color="#5d7687"/>
+      <stop offset="46%" stop-color="#263742"/>
+      <stop offset="76%" stop-color="#3c5363"/>
+      <stop offset="100%" stop-color="#17242d"/>
     </linearGradient>
-    <radialGradient id="coreGlow" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#bdf2ff"/>
-      <stop offset="55%" stop-color="#4bcbff"/>
-      <stop offset="100%" stop-color="#0b4a68"/>
+    <linearGradient id="bevel" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#d7f4ff" stop-opacity="0.85"/>
+      <stop offset="35%" stop-color="#4bcbff" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#0b4a68" stop-opacity="0.05"/>
+    </linearGradient>
+    <radialGradient id="well" cx="50%" cy="50%" r="62%">
+      <stop offset="0%" stop-color="#0d3b52"/>
+      <stop offset="58%" stop-color="#071722"/>
+      <stop offset="100%" stop-color="#030a0f"/>
     </radialGradient>
+    <radialGradient id="coreGlow" cx="50%" cy="42%" r="58%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="22%" stop-color="#c9f6ff"/>
+      <stop offset="52%" stop-color="#4bcbff"/>
+      <stop offset="82%" stop-color="#0f7fb4"/>
+      <stop offset="100%" stop-color="#083349"/>
+    </radialGradient>
+    <radialGradient id="halo" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#4bcbff" stop-opacity="0.42"/>
+      <stop offset="46%" stop-color="#2ea8dc" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#4bcbff" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="soft" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="18"/>
+    </filter>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="18" stdDeviation="26" flood-color="#000000" flood-opacity="0.55"/>
+    </filter>
+    <clipPath id="card">
+      <rect width="1024" height="1024" rx="228"/>
+    </clipPath>
   </defs>
 
-  <rect width="1024" height="1024" rx="229" fill="url(#bg)"/>
+  <g clip-path="url(#card)">
+    <rect width="1024" height="1024" fill="url(#bg)"/>
 
-  <!-- Колодец под ядром -->
-  <path d="M533.1,641.1 490.9,641.1 389.7,465.7 410.8,429.2 613.2,429.2 634.3,465.7 Z" fill="#0b4a68" fill-opacity="0.35"/>
-  <path d="M549.9,744.0 474.1,744.0 292.1,428.8 330.0,363.2 694.0,363.2 731.9,428.8 Z" fill="none" stroke="#4bcbff" stroke-width="4.7"
-        stroke-opacity="0.28"/>
+    <!-- Тонкая инженерная сетка -->
+    <g stroke="#4bcbff" stroke-opacity="0.055" stroke-width="2">
+      <circle cx="512" cy="512" r="438" fill="none"/>
+      <circle cx="512" cy="512" r="404" fill="none"/>
+      <path d="M512 74v876M74 512h876M202 202l620 620M822 202 202 822" fill="none"/>
+    </g>
 
-  <!-- Корпус -->
-  <path d="M562.2,819.3 461.8,819.3 220.8,401.8 271.0,314.9 753.0,314.9 803.2,401.8 Z M742.1,425.0 702.4,356.3 321.6,356.3 281.9,425.0 472.3,754.8 551.7,754.8 Z" fill="url(#metal)" stroke="#0d161d" stroke-width="7.9"/>
-  <path d="M562.2,819.3 461.8,819.3 220.8,401.8 271.0,314.9 753.0,314.9 803.2,401.8 Z M742.1,425.0 702.4,356.3 321.6,356.3 281.9,425.0 472.3,754.8 551.7,754.8 Z" fill="none" stroke="#4bcbff" stroke-width="6.3"
-        stroke-opacity="0.5"/>
+    <!-- Внешнее свечение -->
+    <circle cx="512" cy="512" r="330" fill="url(#halo)"/>
 
-  <!-- Внутреннее кольцо и канал -->
-  <path d="M540.6,687.1 483.4,687.1 346.0,449.2 374.6,399.6 649.4,399.6 678.0,449.2 Z M640.1,463.5 618.0,425.3 406.0,425.3 383.9,463.5 489.9,647.2 534.1,647.2 Z" fill="#070d12" fill-opacity="0.72" stroke="#2b3a46"
-        stroke-width="7.1"/>
-  <path d="M537.4,667.2 486.6,667.2 364.9,456.4 390.3,412.5 633.7,412.5 659.1,456.4 Z" fill="none" stroke="#4bcbff" stroke-width="26.8" stroke-opacity="0.1" stroke-linejoin="round"/><path d="M537.4,667.2 486.6,667.2 364.9,456.4 390.3,412.5 633.7,412.5 659.1,456.4 Z" fill="none" stroke="#4bcbff" stroke-width="15.0" stroke-opacity="0.22" stroke-linejoin="round"/><path d="M537.4,667.2 486.6,667.2 364.9,456.4 390.3,412.5 633.7,412.5 659.1,456.4 Z" fill="none" stroke="#4bcbff" stroke-width="7.9" stroke-opacity="0.85" stroke-linejoin="round"/>
+    <!-- Корпус: скошенный шестиугольник -->
+    <g filter="url(#shadow)">
+      <path d="M512 128 866 334v356L512 896 158 690V334Z" fill="url(#metal)" stroke="#050c11" stroke-width="14" stroke-linejoin="round"/>
+      <path d="M512 128 866 334v356L512 896 158 690V334Z" fill="none" stroke="url(#bevel)" stroke-width="7" stroke-linejoin="round"/>
+      <path d="M512 206 798 376v272L512 818 226 648V376Z" fill="#050b10" stroke="#0d1a22" stroke-width="10" stroke-linejoin="round"/>
+      <path d="M512 206 798 376v272L512 818 226 648V376Z" fill="none" stroke="#4bcbff" stroke-opacity="0.45" stroke-width="4" stroke-linejoin="round"/>
 
-  <!-- Излучатели по серединам длинных рёбер -->
-  <line x1="341.3" y1="610.6" x2="395.9" y2="579.0" stroke="#7f95a6" stroke-width="21.7" stroke-linecap="round"/><line x1="341.3" y1="610.6" x2="395.9" y2="579.0" stroke="#bdf2ff" stroke-width="7.1" stroke-linecap="round" stroke-opacity="0.9"/><circle cx="395.9" cy="579.0" r="13.8" fill="#4bcbff" fill-opacity="0.85"/><line x1="512.0" y1="314.9" x2="512.0" y2="378.0" stroke="#7f95a6" stroke-width="21.7" stroke-linecap="round"/><line x1="512.0" y1="314.9" x2="512.0" y2="378.0" stroke="#bdf2ff" stroke-width="7.1" stroke-linecap="round" stroke-opacity="0.9"/><circle cx="512.0" cy="378.0" r="13.8" fill="#4bcbff" fill-opacity="0.85"/><line x1="682.7" y1="610.6" x2="628.1" y2="579.0" stroke="#7f95a6" stroke-width="21.7" stroke-linecap="round"/><line x1="682.7" y1="610.6" x2="628.1" y2="579.0" stroke="#bdf2ff" stroke-width="7.1" stroke-linecap="round" stroke-opacity="0.9"/><circle cx="628.1" cy="579.0" r="13.8" fill="#4bcbff" fill-opacity="0.85"/>
+      <!-- Швы и фаски корпуса -->
+      <g stroke-linecap="round">
+        <path d="M512 128 512 206M866 334 798 376M866 690 798 648M512 896 512 818M158 690 226 648M158 334 226 376"
+              stroke="#050c11" stroke-width="9"/>
+        <path d="M512 128 512 206M866 334 798 376M866 690 798 648M512 896 512 818M158 690 226 648M158 334 226 376"
+              stroke="#9db3c3" stroke-opacity="0.35" stroke-width="2"/>
+        <path d="M512 128 866 334 798 376 512 206 226 376 158 334Z" fill="#ffffff" fill-opacity="0.055"/>
+        <path d="M512 896 158 690 226 648 512 818 798 648 866 690Z" fill="#000000" fill-opacity="0.18"/>
+        <path d="M240 350 512 192 784 350M240 674 512 832 784 674"
+              fill="none" stroke="#d7f4ff" stroke-opacity="0.10" stroke-width="3"/>
+      </g>
+    </g>
 
-  <!-- Ядро -->
-  <circle cx="512.0" cy="512.0" r="194.6" fill="#4bcbff" fill-opacity="0.10"/>
-  <circle cx="512.0" cy="512.0" r="134.3" fill="#4bcbff" fill-opacity="0.16"/>
-  <path d="M512.0,604.6 431.8,558.3 431.8,465.7 512.0,419.4 592.2,465.7 592.2,558.3 Z" fill="url(#coreGlow)" stroke="#bdf2ff" stroke-width="8.7"
-        stroke-opacity="0.9" stroke-linejoin="round"/>
-  <circle cx="512.0" cy="512.0" r="38.9" fill="#bdf2ff"/>
+    <!-- Внутренний колодец -->
+    <path d="M512 246 762 392v240L512 778 262 632V392Z" fill="url(#well)"/>
+
+    <!-- Катушки-сегменты по внутреннему кольцу -->
+    <g fill="none" stroke="#4bcbff" stroke-linejoin="round">
+      <path d="M512 272 736 402v220L512 752 288 622V402Z" stroke-opacity="0.10" stroke-width="30"/>
+      <path d="M512 272 736 402v220L512 752 288 622V402Z" stroke-opacity="0.24" stroke-width="14"/>
+      <path d="M512 272 736 402v220L512 752 288 622V402Z" stroke-opacity="0.85" stroke-width="5"/>
+    </g>
+
+    <!-- Радиальные засечки -->
+    <g stroke="#7fe4ff" stroke-opacity="0.5" stroke-width="5" stroke-linecap="round">
+      <path d="M512 300v54M512 670v54M336 404l47 27M641 581l47 27M688 404l-47 27M383 581l-47 27"/>
+    </g>
+
+    <!-- Излучатели на рёбрах -->
+    <g>
+      <circle cx="512" cy="206" r="20" fill="#0a1c26" stroke="#7f95a6" stroke-width="8"/>
+      <circle cx="512" cy="206" r="9" fill="#bdf2ff"/>
+      <circle cx="798" cy="376" r="20" fill="#0a1c26" stroke="#7f95a6" stroke-width="8"/>
+      <circle cx="798" cy="376" r="9" fill="#bdf2ff"/>
+      <circle cx="798" cy="648" r="20" fill="#0a1c26" stroke="#7f95a6" stroke-width="8"/>
+      <circle cx="798" cy="648" r="9" fill="#bdf2ff"/>
+      <circle cx="512" cy="818" r="20" fill="#0a1c26" stroke="#7f95a6" stroke-width="8"/>
+      <circle cx="512" cy="818" r="9" fill="#bdf2ff"/>
+      <circle cx="226" cy="648" r="20" fill="#0a1c26" stroke="#7f95a6" stroke-width="8"/>
+      <circle cx="226" cy="648" r="9" fill="#bdf2ff"/>
+      <circle cx="226" cy="376" r="20" fill="#0a1c26" stroke="#7f95a6" stroke-width="8"/>
+      <circle cx="226" cy="376" r="9" fill="#bdf2ff"/>
+    </g>
+
+    <!-- Ядро -->
+    <circle cx="512" cy="512" r="186" fill="#4bcbff" fill-opacity="0.10"/>
+    <circle cx="512" cy="512" r="150" fill="#4bcbff" fill-opacity="0.14" filter="url(#soft)"/>
+    <circle cx="512" cy="512" r="122" fill="none" stroke="#4bcbff" stroke-opacity="0.5" stroke-width="6"/>
+    <circle cx="512" cy="512" r="103" fill="none" stroke="#bdf2ff" stroke-opacity="0.22" stroke-width="3"/>
+
+    <path d="M512 414 597 463v98l-85 49-85-49v-98Z" fill="url(#coreGlow)" stroke="#d9f9ff" stroke-width="7" stroke-linejoin="round"/>
+    <path d="M512 451 565 481v62l-53 31-53-31v-62Z" fill="#e9fcff" fill-opacity="0.9"/>
+    <circle cx="512" cy="512" r="22" fill="#ffffff"/>
+  </g>
 </svg>

@@ -1,13 +1,44 @@
-# Пример личных настроек Jarvis. Реальный settings.toml не хранится в git
-# (содержит API-ключ) и создаётся автоматически при первом запуске —
-# значения по умолчанию см. в crates/jarvis-core/src/settings.rs.
-# Ключ облака вводится в интерфейсе: Настройки → Модель.
+# Пример пользовательских настроек Джарвиса.
+# При первом запуске приложение само создаст settings.toml со значениями
+# по умолчанию. Этот файл — шпаргалка по ключевым полям.
+#
+# settings.toml содержит API-ключи и личные данные — не коммить его в git.
 
-llm_backend = "uzu"
-llm_model = "qwen3.5-2b-mirai-l"
-api_preset = "yandex"
-api_base_url = "https://llm.api.cloud.yandex.net/v1"
+# --- Распознавание речи ---
+# Голова ASR одна — e2e (пунктуация и регистр). Настройки выбора нет.
+
+# --- LLM ---
+# "api" — облачный OpenAI-совместимый API, "uzu"/"candle" — локальная модель.
+llm_backend = "api"
+llm_temperature = 0.6
+llm_max_tokens = 0
+
+# Облачный провайдер: "yandex", "openai", "gigachat".
+api_preset = "openai"
+api_base_url = "https://foundation-models.api.cloud.ru/v1"
 api_key = ""
-api_model = "yandexgpt-lite"
+api_model = "GigaChat/GigaChat-4-708B-A41"
 api_folder_id = ""
-asr_hf_repo = "pavel00002013/fastconformer-ru"
+api_scope = "GIGACHAT_API_PERS"
+
+# --- TTS ---
+tts_voice = "jarvis"
+tts_speed = 1.0
+# Шаги диффузии синтеза (OmniVoice): больше — чётче произношение, но медленнее.
+tts_inference_steps = 20
+tts_speak_answers = true
+
+# --- Поведение ---
+wake_word = "джарвис"
+weather_city = "Москва"
+assistant_name = "Джарвис"
+barge_in = true
+speaker_filter = false
+
+# --- Telegram ---
+telegram_bot_token = ""
+telegram_chat_ids = ""
+telegram_execute = true
+
+# --- Безопасность ---
+allow_shell = false

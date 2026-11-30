@@ -76,6 +76,16 @@ pub fn backend() -> String {
         .clone()
 }
 
+/// Локальный бэкенд этой платформы: uzu на macOS, candle на остальных.
+/// Нужен, чтобы вернуть облаку локальные веса одним действием.
+pub fn local_backend() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "uzu"
+    } else {
+        "candle"
+    }
+}
+
 /// Задать бэкенд (вызывается из `Settings::apply`).
 pub fn set_backend(name: &str) {
     let value = match name {
@@ -104,6 +114,23 @@ static API_BASE_URL: std::sync::OnceLock<std::sync::RwLock<String>> = std::sync:
 static API_KEY: std::sync::OnceLock<std::sync::RwLock<String>> = std::sync::OnceLock::new();
 static API_MODEL: std::sync::OnceLock<std::sync::RwLock<String>> = std::sync::OnceLock::new();
 static API_FOLDER_ID: std::sync::OnceLock<std::sync::RwLock<String>> = std::sync::OnceLock::new();
+static API_SCOPE: std::sync::OnceLock<std::sync::RwLock<String>> = std::sync::OnceLock::new();
+
+/// Пресеты облачного провайдера, которые понимает движок.
+pub const API_PRESETS: [&str; 3] = ["yandex", "gigachat", "openai"];
+
+/// Нормализация пресета: пробелы и регистр не должны ломать выбор, а
+/// неизвестный пресет — молча уводить запросы в чужой API.
+pub fn normalize_preset(preset: &str) -> Result<String> {
+    let normalized = preset.trim().to_lowercase();
+    if API_PRESETS.contains(&normalized.as_str()) {
+        Ok(normalized)
+    } else {
+        anyhow::bail!(
+            "Неизвестный пресет облака «{preset}» — доступны: yandex|gigachat|openai"
+        )
+    }
+}
 
 fn api_lock(
     slot: &'static std::sync::OnceLock<std::sync::RwLock<String>>,
@@ -122,7 +149,7 @@ pub fn api_preset() -> String {
 
 /// Базовый адрес OpenAI-совместимого API.
 pub fn api_base_url() -> String {
-    api_lock(&API_BASE_URL, crate::llm::api_backend::YANDEX_BASE_URL)
+    api_lock(&API_BASE_URL, crate::llm::endpoints::YANDEX_BASE_URL)
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
@@ -138,7 +165,7 @@ pub fn api_key() -> String {
 
 /// Имя модели у провайдера.
 pub fn api_model() -> String {
-    api_lock(&API_MODEL, crate::llm::api_backend::YANDEX_DEFAULT_MODEL)
+    api_lock(&API_MODEL, crate::llm::endpoints::YANDEX_DEFAULT_MODEL)
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
@@ -152,13 +179,42 @@ pub fn api_folder_id() -> String {
         .clone()
 }
 
+/// Scope GigaChat (только пресет gigachat): тип доступа. Физлицу — PERS,
+/// юрлицу — B2B/CORP, поэтому scope живёт в настройках, а не в коде.
+pub fn api_scope() -> String {
+    api_lock(
+        &API_SCOPE,
+        crate::llm::endpoints::GIGACHAT_DEFAULT_SCOPE,
+    )
+    .read()
+    .unwrap_or_else(|e| e.into_inner())
+    .clone()
+}
+
 /// Задать параметры облачного провайдера (вызывается из `Settings::apply`).
-pub fn set_api_config(preset: &str, base_url: &str, key: &str, model: &str, folder_id: &str) {
-    *api_lock(&API_PRESET, "").write().unwrap_or_else(|e| e.into_inner()) = preset.to_string();
+/// Пресет проверяется: опечатка в настройках раньше тихо уводила запросы
+/// в чужой API (с чужой схемой авторизации).
+pub fn set_api_config(
+    preset: &str,
+    base_url: &str,
+    key: &str,
+    model: &str,
+    folder_id: &str,
+    scope: &str,
+) -> Result<()> {
+    let preset = normalize_preset(preset)?;
+    *api_lock(&API_PRESET, "").write().unwrap_or_else(|e| e.into_inner()) = preset;
     *api_lock(&API_BASE_URL, "").write().unwrap_or_else(|e| e.into_inner()) = base_url.to_string();
     *api_lock(&API_KEY, "").write().unwrap_or_else(|e| e.into_inner()) = key.to_string();
     *api_lock(&API_MODEL, "").write().unwrap_or_else(|e| e.into_inner()) = model.to_string();
     *api_lock(&API_FOLDER_ID, "").write().unwrap_or_else(|e| e.into_inner()) = folder_id.to_string();
+    *api_lock(
+        &API_SCOPE,
+        crate::llm::endpoints::GIGACHAT_DEFAULT_SCOPE,
+    )
+    .write()
+    .unwrap_or_else(|e| e.into_inner()) = scope.trim().to_string();
+    Ok(())
 }
 
 /// Каталог модели LLM: по умолчанию Qwen3.5-0.8B.
@@ -391,5 +447,15 @@ mod tests {
         // Без искусственного лимита: длинные ответы и команды досказываются
         // до конца, стоп — EOS и фильтр зацикливания, а не обрыв по счёту.
         assert_eq!(p.max_tokens, 0);
+    }
+
+    #[test]
+    fn preset_is_normalized_and_validated() {
+        assert_eq!(normalize_preset(" GigaChat ").unwrap(), "gigachat");
+        assert_eq!(normalize_preset("YANDEX").unwrap(), "yandex");
+        assert_eq!(normalize_preset("openai").unwrap(), "openai");
+        // Неизвестный пресет — с явным списком доступных.
+        let err = normalize_preset("gpt4").unwrap_err().to_string();
+        assert!(err.contains("yandex|gigachat|openai"), "{err}");
     }
 }

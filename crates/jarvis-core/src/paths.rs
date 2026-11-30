@@ -162,6 +162,12 @@ pub fn tts_cache_dir() -> PathBuf {
     resources_dir().join("tts_cache")
 }
 
+/// Маркер первого запуска: пока файла нет, интерфейс показывает
+/// приветственное меню (скачать модели / начать).
+pub fn first_run_file() -> PathBuf {
+    app_data_dir().join("first_run_done")
+}
+
 /// Пользовательские плагины-автоматизации (.sk на Spark): системная папка
 /// данных — то, что пользователь добавил сам.
 pub fn plugins_dir() -> PathBuf {
@@ -174,12 +180,6 @@ pub fn plugins_cache_dir() -> PathBuf {
     app_data_dir().join("plugins_cache")
 }
 
-/// Активная модель wake word: имя файла задаётся настройкой
-/// `wakeword_model` в settings.toml (см. `Settings::default`).
-pub fn wakeword_model_file(name: &str) -> PathBuf {
-    models_dir().join(name)
-}
-
 /// Путь из конфигов (относительные пути отсчитываются от корня данных).
 pub fn resolve_data_path(path: &str) -> PathBuf {
     let p = PathBuf::from(path);
@@ -188,4 +188,12 @@ pub fn resolve_data_path(path: &str) -> PathBuf {
     } else {
         base_dir().join(p)
     }
+}
+/// Путь во временном каталоге системы. Общий для снимков экрана и
+/// временных артефактов инструментов.
+pub fn temp_path(filename: &str) -> String {
+    std::env::temp_dir()
+        .join(filename)
+        .to_string_lossy()
+        .to_string()
 }

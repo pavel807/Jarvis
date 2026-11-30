@@ -94,6 +94,11 @@ pub fn send_message(_to: &str, _text: &str) -> Result<String, String> {
     Err("Отправка сообщений поддерживается только на macOS".to_string())
 }
 
+/// Системных контактов на этой платформе нет: писать можно только в Telegram.
+pub fn known_contacts() -> Vec<String> {
+    Vec::new()
+}
+
 pub fn add_note(_title: &str, _body: &str) -> Result<String, String> {
     Err("Заметки поддерживаются только на macOS".to_string())
 }

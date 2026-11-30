@@ -2061,7 +2061,7 @@ pub fn get_volume() -> Option<u8> {
 }
 
 pub fn screenshot() -> Option<String> {
-    let path = crate::tools::temp_path("jarvis_screenshot.png");
+    let path = crate::paths::temp_path("jarvis_screenshot.png");
     // Старый файл от прошлого раза не должен сойти за свежий снимок:
     // иначе проверка «файл существует» прошла бы даже при неудаче утилиты.
     let _ = std::fs::remove_file(&path);
@@ -2201,6 +2201,12 @@ pub fn send_message(to: &str, _text: &str) -> Result<String, String> {
     Err(format!(
         "Отправка сообщений через системное приложение не поддерживается на Linux ({to})"
     ))
+}
+
+/// Контактов, которым можно написать, на Linux нет: «Сообщения» — это
+/// macOS. Писать можно только в Telegram.
+pub fn known_contacts() -> Vec<String> {
+    Vec::new()
 }
 
 pub fn add_note(_title: &str, _body: &str) -> Result<String, String> {

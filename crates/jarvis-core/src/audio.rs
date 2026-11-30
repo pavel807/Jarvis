@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use hound::WavReader;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -293,11 +293,7 @@ fn mic_probe() -> &'static str {
     let has_mic = String::from_utf8_lossy(&out.stdout)
         .lines()
         .any(|l| !l.trim().is_empty() && !l.contains(".monitor"));
-    if has_mic {
-        "authorized"
-    } else {
-        "unknown"
-    }
+    if has_mic { "authorized" } else { "unknown" }
 }
 
 pub fn calculate_rms(samples: &[f32]) -> f32 {
@@ -322,10 +318,18 @@ pub fn downmix_f32(data: &[f32], channels: usize) -> Vec<f32> {
 /// поток продолжает работать, но сыпятся десятками в секунду. Логируем
 /// первую ошибку и далее раз в 30 секунд.
 pub fn stream_error_handler() -> impl FnMut(cpal::Error) + Send + 'static {
+    stream_error_counting(Arc::new(AtomicU64::new(0)))
+}
+
+/// То же, что [`stream_error_handler`], плюс счётчик ошибок: замер фактической
+/// частоты считает раунд с underrun'ами недостоверным — голодный колбэк
+/// недосчитывает кадры и выдаёт фиктивно низкую «частоту устройства».
+pub fn stream_error_counting(counter: Arc<AtomicU64>) -> impl FnMut(cpal::Error) + Send + 'static {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
     let last = Mutex::new(None::<Instant>);
     move |e| {
+        counter.fetch_add(1, Ordering::Relaxed);
         let Ok(mut last) = last.lock() else { return };
         if last.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) {
             *last = Some(Instant::now());
@@ -352,31 +356,128 @@ pub fn downmix_u16(data: &[u16], channels: usize) -> Vec<f32> {
 }
 
 /// Линейная интерполяция без антиалиасинга — для речи достаточно.
+///
+/// ИСТОРИЯ: здесь была линейная интерполяция без фильтра. Она складывала
+/// 8–24 кГц микрофона обратно в речевую полосу (алиасинг) и рвала фазу на
+/// стыках чанков. Теперь это — качественный sinc-ресемплер с антиалиасингом
+/// и сохранением состояния (см. [`crate::resample`]).
+///
+/// ⚠️ Для ПОТОКА (микрофон → модель, TTS → устройство) эта функция не годится:
+/// она обрабатывает буфер целиком и не хранит состояние между вызовами.
+/// Там нужен [`crate::resample::Resampler`].
 pub fn resample_audio(samples: &[f32], src_rate: usize, target_rate: usize) -> Vec<f32> {
-    if src_rate == target_rate || samples.is_empty() {
-        return samples.to_vec();
-    }
-
-    let ratio = target_rate as f32 / src_rate as f32;
-    let target_length = (samples.len() as f32 * ratio) as usize;
-    let last_idx = samples.len() - 1;
-
-    let mut resampled = Vec::with_capacity(target_length);
-
-    for i in 0..target_length {
-        let src_idx_float = i as f32 / ratio;
-        let idx_low = src_idx_float.floor() as usize;
-        let idx_high = (idx_low + 1).min(last_idx);
-        let weight = src_idx_float - idx_low as f32;
-
-        let sample = samples[idx_low] * (1.0 - weight) + samples[idx_high] * weight;
-        resampled.push(sample);
-    }
-
-    resampled
+    crate::resample::resample_buffer(samples, src_rate, target_rate)
 }
 
 /// Открывает микрофон по умолчанию и шлёт моно-f32 чанки в канал.
+///
+/// Возвращает **уже запущенный** поток и фактическую частоту кадров.
+/// Запуск делается здесь, а не у вызывающего кода: реальную частоту можно
+/// измерить только по фактическим кадрам, а cpal до `play()` колбэк не
+/// вызывает — замер «до запуска» всегда давал заявленную частоту, и
+/// проверка была мёртвым кодом. Устройство может отдавать данные не на
+/// заявленной частоте (встроенный микрофон на Apple Silicon физически
+/// работает на ~24 кГц, а поток называется 48k) — тогда речь растягивается
+/// вдвое и CTC декодирует мусор.
+/// Вердикт замера фактической частоты потока.
+#[derive(Debug, PartialEq)]
+enum RateVerdict {
+    /// Совпадает с заявленной в пределах допуска.
+    Declared,
+    /// Устойчиво отличается — реальная частота устройства.
+    Trusted(usize),
+    /// Недостоверно (голод колбэка, разброс, ошибки потока) — нужен ещё раунд.
+    Inconclusive,
+}
+
+/// Допуск «совпадает с заявленной», доля от заявленной.
+const RATE_TOLERANCE: f64 = 0.05;
+/// Реальная частота устройства ниже этой — не частота, а артефакт замера.
+const RATE_MIN_PLAUSIBLE: usize = 8000;
+/// Насколько под-окна должны сойтись, чтобы поверить отклонению (max/min).
+const RATE_SPREAD_MAX: f64 = 1.3;
+
+/// Вердикт по под-оконным скоростям (кадры/сек, нулевые окна уже отброшены).
+///
+/// Логика: медиана в допуске от заявленной — верим заявленной (голод не
+/// меняет частоту устройства). Отклонение признаём реальным (как у
+/// встроенных микрофонов Apple Silicon: заявлено 48k, физически 24k) только
+/// если под-окна сходятся между собой и в окне не было ошибок потока —
+/// голодный колбэк недосчитывает кадры и рисует фиктивно низкую частоту.
+fn rate_verdict(sub_rates: &mut Vec<f64>, declared: usize, had_errors: bool) -> RateVerdict {
+    if sub_rates.len() < 3 {
+        return RateVerdict::Inconclusive;
+    }
+    sub_rates.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median = sub_rates[sub_rates.len() / 2];
+    let declared_f = declared as f64;
+    if (median - declared_f).abs() <= declared_f * RATE_TOLERANCE {
+        return RateVerdict::Declared;
+    }
+    if had_errors || (median as usize) < RATE_MIN_PLAUSIBLE || median > declared_f * 1.1 {
+        return RateVerdict::Inconclusive;
+    }
+    let (min, max) = (sub_rates[0], sub_rates[sub_rates.len() - 1]);
+    if min > 0.0 && max / min <= RATE_SPREAD_MAX {
+        RateVerdict::Trusted(median.round() as usize)
+    } else {
+        RateVerdict::Inconclusive
+    }
+}
+
+/// Измерить фактическую частоту кадров запущенного входного потока.
+///
+/// Замер дробится на под-окна по 250 мс: голодный колбэк (старт приложения,
+/// прогрев моделей, underrun у гарнитур) даёт провальные окна, которые
+/// режутся медианой. Отклонение от заявленной принимается только при
+/// сходимости под-окон и без ошибок потока; иначе — повторный раунд, а
+/// после трёх неудач — заявленная частота (голод — не частота устройства).
+fn measure_stream_rate(counter: &AtomicU64, errors: &AtomicU64, declared: usize) -> usize {
+    const WARMUP: Duration = Duration::from_millis(300);
+    const WINDOW: Duration = Duration::from_millis(250);
+    const WINDOWS: usize = 6;
+    const ROUNDS: usize = 3;
+    const SETTLE: Duration = Duration::from_millis(300);
+
+    // Прогрев: первые кадры — переходные (заполнение буферов устройства).
+    std::thread::sleep(WARMUP);
+    for round in 0..ROUNDS {
+        if round > 0 {
+            std::thread::sleep(SETTLE);
+        }
+        let err_before = errors.load(Ordering::Relaxed);
+        let mut rates: Vec<f64> = Vec::with_capacity(WINDOWS);
+        for _ in 0..WINDOWS {
+            let f0 = counter.load(Ordering::Relaxed);
+            let t0 = std::time::Instant::now();
+            std::thread::sleep(WINDOW);
+            let dt = t0.elapsed().as_secs_f64();
+            let frames = counter.load(Ordering::Relaxed).saturating_sub(f0);
+            if dt > 0.0 && frames > 0 {
+                rates.push(frames as f64 / dt);
+            }
+        }
+        let had_errors = errors.load(Ordering::Relaxed) != err_before;
+        match rate_verdict(&mut rates, declared, had_errors) {
+            RateVerdict::Declared => return declared,
+            RateVerdict::Trusted(r) => return r,
+            RateVerdict::Inconclusive => {
+                eprintln!(
+                    "🎤 Замер частоты микрофона недостоверный (раунд {}/{}): под-окон {}, ошибок потока {} — досматриваю",
+                    round + 1,
+                    ROUNDS,
+                    rates.len(),
+                    if had_errors { "были" } else { "нет" }
+                );
+            }
+        }
+    }
+    eprintln!(
+        "⚠️ Фактическую частоту микрофона измерить не удалось — беру заявленную {declared} Гц"
+    );
+    declared
+}
+
 pub fn spawn_stream(tx: SyncSender<Vec<f32>>) -> Result<(cpal::Stream, usize)> {
     println!("🔍 Поиск аудиоустройств...");
 
@@ -448,43 +549,58 @@ pub fn spawn_stream(tx: SyncSender<Vec<f32>>) -> Result<(cpal::Stream, usize)> {
             }
         };
         let ch = sup.channels() as usize;
-        let sr = sup.sample_rate() as usize;
+        let declared_sr = sup.sample_rate() as usize;
         let mut cfg: cpal::StreamConfig = sup.into();
-        // Сначала фиксированный буфер, при отказе — дефолтный размер.
-        for buffer in [cpal::BufferSize::Fixed(4096), cpal::BufferSize::Default] {
+        // Дефолтный буфер первым: Fixed(4096) на CoreAudio искажал захват
+        // (дамп входа транскрибировался в кашу «градус три шага», репорт
+        // 2026-11-21) — wake/STT на таком звуке глухи. Каденция чанков для
+        // wake-воркера не критична: самопочинка теперь по длительности.
+        for buffer in [cpal::BufferSize::Default, cpal::BufferSize::Fixed(4096)] {
             cfg.buffer_size = buffer.clone();
+            // Счётчик кадров и ошибок для измерения фактической частоты
+            // потока: раунд замера с underrun'ами недостоверен.
+            let frame_counter = Arc::new(AtomicU64::new(0));
+            let error_counter = Arc::new(AtomicU64::new(0));
+            let counter_cb = Arc::clone(&frame_counter);
+            let ch_cb = ch;
             let built = match sup.sample_format() {
                 cpal::SampleFormat::F32 => dev.build_input_stream(
                     cfg.clone(),
                     {
                         let tx = tx.clone();
+                        let counter = Arc::clone(&counter_cb);
                         move |d: &[f32], _| {
+                            counter.fetch_add((d.len() / ch_cb.max(1)) as u64, Ordering::Relaxed);
                             let _ = tx.send(downmix_f32(d, ch));
                         }
                     },
-                    crate::audio::stream_error_handler(),
+                    crate::audio::stream_error_counting(Arc::clone(&error_counter)),
                     None,
                 ),
                 cpal::SampleFormat::I16 => dev.build_input_stream(
                     cfg.clone(),
                     {
                         let tx = tx.clone();
+                        let counter = Arc::clone(&counter_cb);
                         move |d: &[i16], _| {
+                            counter.fetch_add((d.len() / ch_cb.max(1)) as u64, Ordering::Relaxed);
                             let _ = tx.send(downmix_i16(d, ch));
                         }
                     },
-                    crate::audio::stream_error_handler(),
+                    crate::audio::stream_error_counting(Arc::clone(&error_counter)),
                     None,
                 ),
                 cpal::SampleFormat::U16 => dev.build_input_stream(
                     cfg.clone(),
                     {
                         let tx = tx.clone();
+                        let counter = Arc::clone(&counter_cb);
                         move |d: &[u16], _| {
+                            counter.fetch_add((d.len() / ch_cb.max(1)) as u64, Ordering::Relaxed);
                             let _ = tx.send(downmix_u16(d, ch));
                         }
                     },
-                    crate::audio::stream_error_handler(),
+                    crate::audio::stream_error_counting(Arc::clone(&error_counter)),
                     None,
                 ),
                 f => bail!("Неподдерживаемый формат микрофона: {f:?}"),
@@ -493,9 +609,46 @@ pub fn spawn_stream(tx: SyncSender<Vec<f32>>) -> Result<(cpal::Stream, usize)> {
                 Ok(stream) => {
                     println!(
                         "🎙️ Микрофон: «{name}» ({}ch {}Hz {:?}, буфер {:?})",
-                        ch, sr, sup.sample_format(), buffer
+                        ch,
+                        declared_sr,
+                        sup.sample_format(),
+                        buffer
                     );
-                    println!("✅ Аудиопоток микрофона создан");
+                    // Поток запускаем ЗДЕСЬ: без запуска cpal не вызывает
+                    // колбэк, кадры не идут, и замер ниже всегда возвращал
+                    // заявленную частоту (проверка была мёртвым кодом).
+                    if let Err(e) = stream.play() {
+                        last_error = Some(format!("«{name}»: не запустить поток: {e}"));
+                        continue;
+                    }
+                    // Автоопределение фактической частоты: устройство может
+                    // отдавать данные не на заявленной (встроенный микрофон
+                    // Apple Silicon физически ~24k при потоке 48k), а голодный
+                    // колбэк — рисовать фиктивно низкую. JARVIS_MIC_RATE
+                    // отключает определение и фиксирует частоту вручную.
+                    let forced = std::env::var("JARVIS_MIC_RATE")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .filter(|r| (1000..=256000).contains(r));
+                    let sr = match forced {
+                        Some(r) => {
+                            println!("🎙️ Частота микрофона фиксирована вручную: {r} Гц (заявлена {declared_sr})");
+                            r
+                        }
+                        None => match measure_stream_rate(&frame_counter, &error_counter, declared_sr) {
+                            r if r == declared_sr => {
+                                println!("🎙️ Частота микрофона: {r} Гц (совпадает с заявленной)");
+                                r
+                            }
+                            r => {
+                                println!(
+                                    "⚠️ Устройство отдаёт {r} Гц вместо заявленных {declared_sr} — ресемплинг по факту"
+                                );
+                                r
+                            }
+                        },
+                    };
+                    println!("✅ Аудиопоток микрофона создан и запущен");
                     return Ok((stream, sr));
                 }
                 Err(e) => {
@@ -682,7 +835,11 @@ mod tests {
         let src = vec![0.5f32; 1600]; // 0.1s @ 16k
         let out = resample_audio(&src, 16_000, 48_000);
         assert_eq!(out.len(), 4800);
-        assert!(out.iter().all(|&s| (s - 0.5).abs() < 1e-6));
+        // sinc-фильтр имеет стартовый выброс (переходная зона окна), поэтому
+        // постоянство проверяем в середине, а не по всему буферу.
+        let mid = &out[2_000..2_800];
+        let worst = mid.iter().map(|s| (s - 0.5).abs()).fold(0.0f32, f32::max);
+        assert!(worst < 1e-3, "DC гуляет: {worst}");
     }
 
     #[test]
@@ -709,5 +866,74 @@ mod tests {
         assert_eq!(calculate_rms(&[]), 0.0);
         assert_eq!(calculate_rms(&[0.0; 100]), 0.0);
         assert!(calculate_rms(&[0.5; 100]) > 0.49);
+    }
+
+    /// Вердикт замера: совпадение с заявленной в допуске 5%.
+    #[test]
+    fn rate_verdict_matches_declared() {
+        let mut rates = vec![47_900.0, 48_100.0, 48_050.0, 47_950.0, 48_000.0, 48_020.0];
+        assert_eq!(rate_verdict(&mut rates, 48_000, false), RateVerdict::Declared);
+    }
+
+    /// Реальное отклонение (встроенный микрофон Apple Silicon: заявлено 48k,
+    /// физически ~24k): сходимые под-окна без ошибок — верим измерению.
+    #[test]
+    fn rate_verdict_trusts_consistent_deviation() {
+        let mut rates = vec![24_050.0, 23_980.0, 24_010.0, 24_020.0, 23_990.0, 24_005.0];
+        assert_eq!(
+            rate_verdict(&mut rates, 48_000, false),
+            RateVerdict::Trusted(24_010)
+        );
+    }
+
+    /// Голод колбэка на старте (репорт 2026-11-22: «9509 Гц вместо 48000»
+    /// при прогреве моделей): все окна занижены и скачут — недостоверно,
+    /// досматриваем.
+    #[test]
+    fn rate_verdict_starvation_inconclusive() {
+        let mut rates = vec![9_500.0, 9_800.0, 9_100.0, 12_000.0, 8_900.0, 9_400.0];
+        assert_eq!(
+            rate_verdict(&mut rates, 48_000, false),
+            RateVerdict::Inconclusive
+        );
+    }
+
+    /// Половина окон голодная, половина полная: медиана честно попадает на
+    /// заявленную — полные окна говорят правду, голод не переубеждает.
+    #[test]
+    fn rate_verdict_half_starved_still_declared() {
+        let mut rates = vec![48_000.0, 48_000.0, 9_000.0, 9_500.0, 48_000.0, 9_100.0];
+        assert_eq!(rate_verdict(&mut rates, 48_000, false), RateVerdict::Declared);
+    }
+
+    /// Ошибки потока в окне замера: отклонение не признаётся, даже если
+    /// под-окна сошлись — голод рисует фиктивно низкую частоту.
+    #[test]
+    fn rate_verdict_with_errors_inconclusive() {
+        let mut rates = vec![9_509.0, 9_510.0, 9_508.0, 9_511.0];
+        assert_eq!(
+            rate_verdict(&mut rates, 48_000, true),
+            RateVerdict::Inconclusive
+        );
+    }
+
+    /// Слишком низкая «частота» — артефакт замера, не свойство устройства.
+    #[test]
+    fn rate_verdict_implausibly_low_inconclusive() {
+        let mut rates = vec![3_000.0, 3_010.0, 2_995.0, 3_005.0];
+        assert_eq!(
+            rate_verdict(&mut rates, 48_000, false),
+            RateVerdict::Inconclusive
+        );
+    }
+
+    /// Меньше трёх под-окон — вердикта нет.
+    #[test]
+    fn rate_verdict_needs_three_windows() {
+        let mut rates = vec![24_000.0, 24_010.0];
+        assert_eq!(
+            rate_verdict(&mut rates, 48_000, false),
+            RateVerdict::Inconclusive
+        );
     }
 }

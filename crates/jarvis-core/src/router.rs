@@ -608,7 +608,6 @@ pub fn calendar_question(text: &str) -> bool {
 /// Инструменты, которые есть в промпте всегда: это «руки» ассистента и его
 /// страховка. Даже если срез интента не угадан, сделать работу будет чем.
 const CORE_TOOLS: &str = "\
-  shell {\"cmd\":\"ls ~/Downloads\"} — терминал: всё, для чего нет своего инструмента
   open_app {\"name\":\"Chrome\"} — запустить приложение; quit_app {\"name\":\"Telegram\"} — закрыть приложение
   open_url {\"url\":\"wikipedia.org\",\"browser\":\"Safari\"} — открыть сайт; open_path {\"path\":\"~/Downloads\"} — папку/файл
   file_read {\"path\":\"src/main.rs\",\"offset\":1,\"limit\":80} — прочитать файл строками
@@ -617,6 +616,7 @@ const CORE_TOOLS: &str = "\
   file_list {\"path\":\".\"} / file_search {\"query\":\"текст\",\"path\":\".\"} / file_glob {\"pattern\":\"*.rs\",\"path\":\".\"} — файлы
   web_search {\"query\":\"курс доллара\"} — найти в интернете
   read_page {\"url\":\"…\"} — прочитать страницу: что там написано
+  calc {\"expr\":\"23400*0.17\"} — точная арифметика: проценты, крупные числа, скобки
   system_info — система; notify {\"title\":\"..\",\"body\":\"..\"} — уведомление; clipboard_write {\"text\":\"..\"} — буфер
   desktop_input {\"action\":\"type_text\",\"text\":\"Привет\"} — клавиатура/мышь: type_text | press_key | hotkey | click | move | scroll
   ui_read — прочитать экран: приложение, окна, кнопки, поля, меню
@@ -624,6 +624,12 @@ const CORE_TOOLS: &str = "\
   ui_type {\"name\":\"Поиск\",\"text\":\"запрос\",\"submit\":true} — вписать текст в поле по имени
   ui_menu {\"app\":\"TextEdit\",\"path\":[\"Файл\",\"Сохранить\"]} — пункт меню
   wait {\"seconds\":2} — пауза между шагами";
+
+/// Строка с описанием терминала. Показывается модели ТОЛЬКО когда команды
+/// терминала разрешены настройкой: упоминать инструмент, который запрещён,
+/// бессмысленно — модель будет пытаться его вызвать и получать отказ.
+const SHELL_TOOL_LINE: &str =
+    "  shell {\"cmd\":\"ls ~/Downloads\"} — терминал: всё, для чего нет своего инструмента\n";
 
 /// Срезы инструментов: в промпт попадают только те, что нужны по интенту.
 /// Полный список из 32 инструментов стоил 940 токенов и был для модели 0.8B
@@ -693,8 +699,14 @@ const TOOL_SLICES: &[(&str, &[&str], &str)] = &[
             "курсор",
             "прокрути",
             "прокрутка",
+            "что на экране",
+            "текст с экрана",
+            "прочитай экран",
+            "считай экран",
+            "кликни",
+            "нажми",
         ],
-        "  window {\"action\":\"minimize\",\"app\":\"имя\"} — окна: minimize/maximize/fullscreen/close/focus/list; без app — Джарвис, «активное» — передний план\n  window: {\"action\":\"desktop\",\"desktop\":\"3\"} — стол 3; movetodesktop {app,desktop} — окно на стол; minimizeall — свернуть все окна; half_left/half_right {app} — окно на половину экрана («рядом» = два вызова); вкладки браузера: tab_new (новая), tab_close, tab_close_all, tab_restore (вернуть закрытую), tab_next/tab_prev {app: браузер или активное}; соседний стол: desktop_next/desktop_prev; переключить окно: window_next\n  window: столы, раскладка, вкладки — только window; desktop_input — мышь и клавиатура\n  open_utils {\"tab\":\"timer\"} — открыть окно утилит; tab: timer | stopwatch | calendar (без tab — таймер)\n  close_utils — закрыть окно утилит\n  play_reactor_intro — показать сборку реактора ещё раз (анимация интерфейса)\n  set_volume {\"percent\":50} / set_brightness {\"percent\":70}\n  desktop_input {\"action\":\"type_text\",\"text\":\"текст\"} — ввод текста\n  desktop_input {\"action\":\"press_key\",\"key\":\"ENTER\"} — клавиша\n  desktop_input {\"action\":\"hotkey\",\"keys\":[\"CTRL\",\"S\"]} — сочетание\n  desktop_input {\"action\":\"scroll\",\"direction\":\"down\",\"amount\":3} — прокрутка\n  screenshot / lock_screen / sleep",
+        "  window {\"action\":\"minimize\",\"app\":\"имя\"} — окна: minimize/maximize/fullscreen/close/focus/list; без app — Джарвис, «активное» — передний план\n  window: {\"action\":\"desktop\",\"desktop\":\"3\"} — стол 3; movetodesktop {app,desktop} — окно на стол; minimizeall — свернуть все окна; half_left/half_right {app} — окно на половину экрана («рядом» = два вызова); вкладки браузера: tab_new (новая), tab_close, tab_close_all, tab_restore (вернуть закрытую), tab_next/tab_prev {app: браузер или активное}; соседний стол: desktop_next/desktop_prev; переключить окно: window_next\n  window: столы, раскладка, вкладки — только window; desktop_input — мышь и клавиатура\n  open_utils {\"tab\":\"timer\"} — открыть окно утилит; tab: timer | stopwatch | calendar (без tab — таймер)\n  close_utils — закрыть окно утилит\n  play_reactor_intro — показать сборку реактора ещё раз (анимация интерфейса)\n  set_volume {\"percent\":50} / set_brightness {\"percent\":70}\n  desktop_input {\"action\":\"type_text\",\"text\":\"текст\"} — ввод текста\n  screen_read — считать текст с экрана через OCR (строки с координатами: клик по надписи через desktop_input click)\n  desktop_input {\"action\":\"press_key\",\"key\":\"ENTER\"} — клавиша\n  desktop_input {\"action\":\"hotkey\",\"keys\":[\"CTRL\",\"S\"]} — сочетание\n  desktop_input {\"action\":\"scroll\",\"direction\":\"down\",\"amount\":3} — прокрутка\n  screenshot / lock_screen / sleep",
     ),
     (
         "таймеры",
@@ -785,13 +797,37 @@ const TOOL_SLICES: &[(&str, &[&str], &str)] = &[
         ],
         "  ui_read / ui_click / ui_type / ui_menu — сперва прочитай экран, затем кликай, вписывай и выбирай меню ПО ИМЕНИ элемента (см. ядро)\n  desktop_input {\"action\":\"click\",\"x\":500,\"y\":300} — клик мышью ТОЛЬКО по точным координатам от пользователя; координаты наугад запрещены\n  desktop_input {\"action\":\"hotkey\",\"keys\":[\"CTRL\",\"S\"]} — сочетание клавиш",
     ),
+    (
+        "сообщения и каналы",
+        &[
+            "напиши",
+            "написать",
+            "отправь",
+            "отправить",
+            "сообщение",
+            "сообщи",
+            "телеграм",
+            "telegram",
+            "канал",
+            "новости",
+            "пост",
+            "мессенджер",
+            "sms",
+        ],
+        "  send_message {\"to\":\"Имя\",\"text\":\"текст\",\"channel\":\"telegram|messages\"} — отправить сообщение; пустые поля спросят голосом
+  read_telegram_channel {\"channel\":\"имя_канала\",\"query\":\"что нужно\"} — последние посты публичного канала Telegram",
+    ),
 ];
 
 /// Собирает список инструментов под конкретную просьбу: ядро всегда, плюс
 /// только те срезы, чьи слова действительно встретились.
 fn tool_block_for(prompt: &str) -> String {
     let compact = normalize(prompt);
-    let mut out = String::from(CORE_TOOLS);
+    let mut out = String::new();
+    if crate::tools::shell_allowed() {
+        out.push_str(SHELL_TOOL_LINE);
+    }
+    out.push_str(CORE_TOOLS);
     for (_name, keywords, body) in TOOL_SLICES {
         if keywords.iter().any(|k| compact.contains(&normalize(k))) {
             out.push('\n');
@@ -833,20 +869,7 @@ pub fn is_research_request(prompt: &str) -> bool {
 }
 
 #[cfg(test)]
-mod research_tests {
-    use super::*;
-
-    #[test]
-    fn research_phrases_match_and_normal_searches_do_not() {
-        assert!(is_research_request("исследуй рынок электрокаров 2026"));
-        assert!(is_research_request("собери информацию про FastConformer"));
-        assert!(is_research_request("Проведи расследование: куда пропал LLama 4"));
-        // Обычный поиск — одна выдача, не исследование.
-        assert!(!is_research_request("найди цену на бензин"));
-        assert!(!is_research_request("какая погода в Москве"));
-        assert!(!is_research_request("открой ютуб"));
-    }
-}
+mod tests;
 
 pub fn action_prompt_for(prompt: &str) -> String {
     let os = crate::tools::os_name();
@@ -877,9 +900,12 @@ pub fn action_prompt_for(prompt: &str) -> String {
         // «Терминал» — категория, а не имя в списке: без подсказки модель
         // не свяжет «Foot» с «открой терминал» и возьмёт правдоподобный
         // мусор (реальный случай: Docker вместо терминала).
-        let hint = crate::platform::terminal_app_name(&catalog, &crate::platform::terminal_category_names())
-            .map(|t| format!("\nПОДСКАЗКА: «терминал» = {t}"))
-            .unwrap_or_default();
+        let hint = crate::platform::terminal_app_name(
+            &catalog,
+            &crate::platform::terminal_category_names(),
+        )
+        .map(|t| format!("\nПОДСКАЗКА: «терминал» = {t}"))
+        .unwrap_or_default();
         format!(
             "\nУСТАНОВЛЕННЫЕ ПРИЛОЖЕНИЯ (open_app — только эти имена):\n{}{hint}\n",
             catalog.join(", ")
@@ -1256,7 +1282,10 @@ fn plan_open(
     let (without_browser, browser) = crate::tool_guard::strip_browser_phrase(&tokens.join(" "));
     let stripped: Vec<String>;
     let tokens: &[String] = if browser.is_some() {
-        stripped = without_browser.split_whitespace().map(String::from).collect();
+        stripped = without_browser
+            .split_whitespace()
+            .map(String::from)
+            .collect();
         &stripped
     } else {
         tokens
@@ -1299,10 +1328,16 @@ fn plan_open(
     let site_marker = site_words(&lower);
 
     if let Some(url) = plan_explicit_url(&target) {
-        return Some(crate::tools::ToolCall::OpenUrl { url, browser: browser.clone() });
+        return Some(crate::tools::ToolCall::OpenUrl {
+            url,
+            browser: browser.clone(),
+        });
     }
     if let Some(url) = plan_domain(&target) {
-        return Some(crate::tools::ToolCall::OpenUrl { url, browser: browser.clone() });
+        return Some(crate::tools::ToolCall::OpenUrl {
+            url,
+            browser: browser.clone(),
+        });
     }
     // Браузер назван, а адреса нет: приложение/папку не угадываем, решает
     // разрешение сайта (кэш, выдача поиска) в цикле действий.
@@ -1371,13 +1406,36 @@ fn plan_quit(
 pub fn reads_state(prompt: &str) -> bool {
     let t = normalize(prompt);
     let read_verbs = [
-        "прочитай", "прочитать", "почитай", "проверь", "проверить", "посмотри",
-        "посмотреть", "скажи", "сколько", "какие", "что там", "покажи", "показать",
-        "зачитай", "объяви", "перечисли", "напиши что", "есть ли",
+        "прочитай",
+        "прочитать",
+        "почитай",
+        "проверь",
+        "проверить",
+        "посмотри",
+        "посмотреть",
+        "скажи",
+        "сколько",
+        "какие",
+        "что там",
+        "покажи",
+        "показать",
+        "зачитай",
+        "объяви",
+        "перечисли",
+        "напиши что",
+        "есть ли",
     ];
     let read_objects = [
-        "непрочитан", "сообщени", "письм", "писем", "почт", "уведомлен", "чат", "диалог",
-        "пропущен", "входящ",
+        "непрочитан",
+        "сообщени",
+        "письм",
+        "писем",
+        "почт",
+        "уведомлен",
+        "чат",
+        "диалог",
+        "пропущен",
+        "входящ",
     ];
     let has_verb = read_verbs.iter().any(|v| t.contains(v));
     let has_object = read_objects.iter().any(|o| t.contains(o));
@@ -1385,7 +1443,8 @@ pub fn reads_state(prompt: &str) -> bool {
     let not_about_apps = ["времени", "погода", "погоду", "дата", "день"]
         .iter()
         .any(|w| t.contains(w));
-    has_verb && (has_object || (t.contains("непрочитан") || t.contains("уведомлен")))
+    has_verb
+        && (has_object || (t.contains("непрочитан") || t.contains("уведомлен")))
         && !not_about_apps
 }
 
@@ -1448,7 +1507,25 @@ pub fn plan_system_command_with(
                 lookup(&name).unwrap_or(name)
             }
         });
-        return Some(crate::tools::ToolCall::Window { action, app, desktop: None });
+        return Some(crate::tools::ToolCall::Window {
+            action,
+            app,
+            desktop: None,
+        });
+    }
+
+    // Отправка сообщения — детерминированно, без модели: «напиши Ивану что
+    // завтра в десять» разбирается здесь, иначе маленькая модель теряет
+    // шаг «кому» и выдумывает имя.
+    if let Some(req) = crate::messaging::parse_send_request(prompt) {
+        return Some(crate::tools::ToolCall::SendMessage {
+            to: req.contact.unwrap_or_default(),
+            text: req.text.unwrap_or_default(),
+            channel: req.channel.map(|c| match c {
+                crate::messaging::Channel::Telegram => "telegram".to_string(),
+                crate::messaging::Channel::Messages => "messages".to_string(),
+            }),
+        });
     }
 
     if PLAN_QUIT_TRIGGERS.contains(&first.as_str()) {
@@ -1460,564 +1537,3 @@ pub fn plan_system_command_with(
     None
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn browser_marker_is_stripped_from_target() {
-        // «открой браузер файт фокс» = «открой Firefox»: маркер не часть имени.
-        let lookup = |want: &str| {
-            (matches!(want, "файт фокс" | "зум" | "хром"))
-                .then(|| format!("{want}-resolved"))
-        };
-        let call = plan_system_command_with("открой браузер файт фокс", lookup);
-        assert_eq!(
-            call,
-            Some(crate::tools::ToolCall::OpenApp {
-                name: "файт фокс-resolved".to_string()
-            })
-        );
-        // Голый «браузер» — браузер по умолчанию.
-        let call = plan_system_command_with("открой браузер", |_| None);
-        assert_eq!(
-            call,
-            Some(crate::tools::ToolCall::OpenApp {
-                name: "браузер".to_string()
-            })
-        );
-    }
-
-    #[test]
-    fn read_state_requests_are_not_intercepted() {
-        // Диагноз задания: «прочитай непрочитанные в Telegram» превращался
-        // в запуск Telegram. Теперь фраза чтения уходит агенту.
-        for phrase in [
-            "прочитай непрочитанные в телеграме",
-            "сколько непрочитанных в почте",
-            "проверь сообщения в телеграме",
-            "что там в почте",
-            "прочитай письма",
-            "сколько уведомлений",
-        ] {
-            assert!(
-                plan_system_command_with(phrase, |_| None).is_none(),
-                "чтение состояния не должно перехватываться планом: {phrase}"
-            );
-        }
-    }
-
-    #[test]
-    fn plain_open_quit_still_intercepted() {
-        // Регрессии прежних сценариев недопустимы: явные действия работают.
-        let lookup = |want: &str| (want == "телеграм").then(|| "Telegram".to_string());
-        assert!(plan_system_command_with("открой aviasales.ru", |_| None).is_some());
-        assert!(plan_system_command_with("закрой телеграм", lookup).is_some());
-        assert!(plan_system_command_with("открой телеграм", lookup).is_some());
-    }
-
-    #[test]
-    fn reads_state_understands_meaning_not_verb() {
-        assert!(reads_state("прочитай непрочитанные в телеграме"));
-        assert!(reads_state("сколько писем пришло"));
-        assert!(reads_state("проверь почту"));
-        // Не состояние приложений:
-        assert!(!reads_state("сколько времени"));
-        assert!(!reads_state("какая погода"));
-        // Явное действие без чтения:
-        assert!(!reads_state("открой телеграм"));
-        assert!(!reads_state("закрой хром"));
-    }
-
-    #[test]
-    fn weather_question_still_plans_weather_path() {
-        // «проверь погоду» — не перехватывается планом (погода в движке).
-        assert!(plan_system_command_with("проверь погоду в москве", |_| None).is_none());
-    }
-
-    #[test]
-    fn action_recognized() {
-        assert_eq!(classify("открой хром"), Intent::Action);
-        assert_eq!(classify("запусти таймер на 5 минут"), Intent::Action);
-        assert_eq!(classify("выполни команду ls"), Intent::Action);
-        assert_eq!(classify("напиши файл на рабочий стол"), Intent::Action);
-        assert_eq!(classify("посмотри свободное место"), Intent::Action);
-    }
-
-    #[test]
-    fn action_wins_over_fresh_info_keywords() {
-        // «сейчас» и «сайт» не должны превращать команду в веб-вопрос.
-        for text in [
-            "открой сейчас дипсик сайт дипсика",
-            "открой сайт нетология",
-            "запусти сейчас таймер на 5 минут",
-            "найди сейчас файл с заметками",
-            "напиши сейчас файл на рабочий стол",
-        ] {
-            assert_eq!(classify(text), Intent::Action, "{text}");
-        }
-    }
-
-    #[test]
-    fn chat_recognized() {
-        assert_eq!(classify("как дела"), Intent::Chat);
-        assert_eq!(classify("расскажи анекдот"), Intent::Chat);
-        assert_eq!(classify("почему небо синее"), Intent::Chat);
-    }
-
-    #[test]
-    fn ambiguous_defaults_to_chat() {
-        // Не явное действие — но модель сама решит через tool если нужно.
-        assert_eq!(classify("погода в москве"), Intent::Chat);
-    }
-
-    /// Регрессия на живую боль: 13 из 29 фраз уезжали в action-ветку, где
-    /// принудительный prefill `<tool>{"name":"` не оставлял модели права
-    /// ответить текстом. Она обязана была выдумать инструмент — пользователь
-    /// слышал чушь и называл это «галлюцинирует».
-    #[test]
-    fn questions_about_abstract_things_are_not_actions() {
-        for text in [
-            "покажи мне смысл этой фразы",
-            "найди смысл жизни",
-            "сколько у меня будет пенсия",
-            "какая у меня температура тела при простуде",
-            "проверь, правильно ли я говорю по-английски",
-            "посмотри, это хорошая идея или нет",
-            "температура кипения воды",
-            "загрузка мозга во время сна",
-            "версия для печати этого документа",
-            "напиши мне стихотворение",
-            "переведи это на английский",
-            "посчитай, сколько лет я проживу",
-            "напомни мне, что такое совесть",
-            "что такое квантовая запутанность",
-            "сколько будет два плюс два",
-            "кто написал войну и мир",
-        ] {
-            assert_eq!(classify(text), Intent::Chat, "{text}");
-        }
-    }
-
-    /// Обратная сторона: настоящие действия не должны потеряться.
-    #[test]
-    fn real_actions_still_actions() {
-        for text in [
-            "открой хром",
-            "сверни зум",
-            "запиши файл на рабочий стол",
-            "выключи музыку",
-            "какая у меня версия макоса",
-            "сколько у меня свободного места",
-            "что в задачнике",
-            "сделай потише",
-            "прочитай буфер",
-            "отправь сообщение маме",
-            "поставь таймер на 10 минут",
-            "заведи будильник на 7 утра",
-            "почисти корзину",
-            "открой папку загрузки",
-            "что у меня на экране",
-        ] {
-            assert_eq!(classify(text), Intent::Action, "{text}");
-        }
-    }
-
-    /// Уверенность важна не меньше интента: ниже порога prefill не форсируется.
-    #[test]
-    fn confidence_separates_sure_actions_from_guesses() {
-        assert!(classify_detailed("открой хром").confidence >= 0.85);
-        assert!(classify_detailed("какая у меня версия макоса").confidence >= 0.9);
-        // Слабый глагол без объекта — догадка, tool форсировать нельзя.
-        assert!(classify_detailed("сделай красиво").confidence < 0.7);
-        assert_eq!(
-            classify_detailed("покажи мне смысл этой фразы").intent,
-            Intent::Chat
-        );
-    }
-
-    /// Живой случай: «поставь на паузу» — это про музыку, а не про окна.
-    /// Раньше срез «окна и экран» не содержал паузы, и модель искала плеер
-    /// среди окон, а музыка играла дальше.
-    #[test]
-    fn pause_requests_pull_the_music_slice() {
-        for text in [
-            "поставь на паузу",
-            "пауза",
-            "останови музыку",
-            "выключи музыку",
-            "следующий трек",
-        ] {
-            let prompt = action_prompt_for(text);
-            assert!(
-                prompt.contains("music_control"),
-                "для «{text}» в промпте нет music_control"
-            );
-            assert!(
-                prompt.contains("stop|next"),
-                "для «{text}» не описаны действия плеера"
-            );
-        }
-    }
-
-    #[test]
-    fn explicit_web_request_detected() {
-        for text in [
-            "да посмотри в интернете",
-            "а что скажет интернет",
-            "погугли курс доллара",
-            "загугли это",
-            "поищи в яндексе",
-        ] {
-            assert!(explicit_web_request(text), "{text}");
-        }
-        for text in ["какая погода", "расскажи анекдот", "открой сайт дипсик"]
-        {
-            assert!(!explicit_web_request(text), "{text}");
-        }
-    }
-
-    #[test]
-    fn web_query_strips_command_words() {
-        assert_eq!(
-            web_query_from("да посмотри в интернете кто выиграл матч"),
-            Some("кто выиграл матч".into())
-        );
-        // Предмета нет — движок возьмёт последнюю тему из памяти.
-        assert_eq!(web_query_from("да посмотри в интернете"), None);
-        assert_eq!(
-            web_query_from("погугли лариса долина"),
-            Some("лариса долина".into())
-        );
-    }
-
-    #[test]
-    fn calendar_questions_skip_web() {
-        for text in [
-            "а какой сегодня день недели",
-            "какой день будет послезавтра",
-            "какое сегодня число",
-            "какой сейчас год",
-        ] {
-            assert!(calendar_question(text), "{text}");
-        }
-        for text in ["какая сегодня погода", "кто выиграл вчера"] {
-            assert!(!calendar_question(text), "{text}");
-        }
-    }
-
-    #[test]
-    fn action_prompt_has_no_literal_domains() {
-        // Реальная ошибка: домен-пример «deepseek.com» в промпте модель
-        // копировала на любой запрос про сайт. Та же болезнь с окнами:
-        // пример `"app":"зум"` — на «сверни приложение рио» модель писала
-        // «зум». В промпте не должно быть конкретных адресов и имён
-        // приложений — только слова из просьбы пользователя.
-        // Каталоги установленных приложений и пользовательских команд —
-        // динамические данные, а не примеры промпта: на машине с DeepSeek
-        // или YouTube-клиентом они законно содержат эти слова. Проверяем
-        // только статическую часть инструкции.
-        let prompt = action_prompt();
-        let static_part = prompt
-            .split("\nКОМАНДЫ ПОЛЬЗОВАТЕЛЯ")
-            .next()
-            .unwrap_or(prompt.as_str());
-        let static_part = static_part
-            .split("\nУСТАНОВЛЕННЫЕ ПРИЛОЖЕНИЯ")
-            .next()
-            .unwrap_or(static_part)
-            .to_lowercase();
-        for bad in [
-            "deepseek",
-            "youtube.com",
-            "github.com",
-            "http://",
-            "www.",
-            "зум",
-        ] {
-            assert!(
-                !static_part.contains(bad),
-                "в action-промпте не должно быть домена/примера «{bad}»"
-            );
-        }
-    }
-
-    #[test]
-    fn tool_slices_appear_only_when_the_request_needs_them() {
-        // Оконный инструмент существует, но модель о нём не знала —
-        // «сверни программу» не выполнялся. Теперь просьба сама вытягивает
-        // нужный срез в промпт.
-        let window = action_prompt_for("сверни зум");
-        for must in ["window", "minimize", "set_volume", "screenshot"] {
-            assert!(window.contains(must), "в промпте нет «{must}»");
-        }
-        let desktop = action_prompt_for("введи текст и нажми Ctrl+S в редакторе");
-        for must in ["desktop_input", "type_text", "hotkey", "wait"] {
-            assert!(desktop.contains(must), "в промпте управления ПК нет «{must}»");
-        }
-        let timer = action_prompt_for("поставь таймер на 10 минут");
-        for must in ["set_timer", "set_alarm"] {
-            assert!(timer.contains(must), "в промпте нет «{must}»");
-        }
-        let message = action_prompt_for("отправь сообщение маме");
-        for must in ["send_message", "add_note", "create_event"] {
-            assert!(message.contains(must), "в промпте нет «{must}»");
-        }
-        // А для простого «открой хром» срезы не нужны и в промпт не попадают:
-        // каждый лишний инструмент — шум для модели 0.8B.
-        let simple = action_prompt_for("открой хром");
-        assert!(!simple.contains("set_timer"));
-        assert!(!simple.contains("music_control"));
-        // Ядро инструментов на месте всегда — это страховка от неверного среза.
-        for must in ["shell", "open_app", "open_url", "web_search", "file_write"] {
-            assert!(simple.contains(must), "в ядре промпта нет «{must}»");
-        }
-    }
-
-    // ---------------------------------------------------------------------
-    // Детерминированный план: команды, которые не должны зависеть от LLM.
-    // ---------------------------------------------------------------------
-
-    fn fake_lookup(name: &str) -> Option<String> {
-        [
-            "Max",
-            "Telegram",
-            "Google Chrome",
-            "Safari",
-            "Zoom",
-            "Music",
-        ]
-        .iter()
-        .find(|app| crate::platform::process_matches(app, name))
-        .map(|app| (*app).to_string())
-    }
-
-    fn plan(prompt: &str) -> Option<crate::tools::ToolCall> {
-        plan_system_command_with(prompt, fake_lookup)
-    }
-
-    fn open_app(prompt: &str, want: &str) {
-        match plan(prompt) {
-            Some(crate::tools::ToolCall::OpenApp { name }) => assert_eq!(name, want, "{prompt}"),
-            other => panic!("для «{prompt}» ждали open_app {want}, получили {other:?}"),
-        }
-    }
-
-    fn open_path(prompt: &str, want: &str) {
-        match plan(prompt) {
-            Some(crate::tools::ToolCall::OpenPath { path }) => assert_eq!(path, want, "{prompt}"),
-            other => panic!("для «{prompt}» ждали open_path {want}, получили {other:?}"),
-        }
-    }
-
-    fn open_url(prompt: &str, want: &str) {
-        match plan(prompt) {
-            Some(crate::tools::ToolCall::OpenUrl { url, .. }) => assert_eq!(url, want, "{prompt}"),
-            other => panic!("для «{prompt}» ждали open_url {want}, получили {other:?}"),
-        }
-    }
-
-    fn window(prompt: &str, want_action: &str, want_app: Option<&str>) {
-        match plan(prompt) {
-            Some(crate::tools::ToolCall::Window { action, app, .. }) => {
-                assert_eq!(action, want_action, "{prompt}");
-                assert_eq!(app.as_deref(), want_app, "{prompt}");
-            }
-            other => {
-                panic!("для «{prompt}» ждали окно {want_action}/{want_app:?}, получили {other:?}")
-            }
-        }
-    }
-
-    fn quit_app(prompt: &str, want: &str) {
-        match plan(prompt) {
-            Some(crate::tools::ToolCall::QuitApp { name }) => assert_eq!(name, want, "{prompt}"),
-            other => panic!("для «{prompt}» ждали quit_app {want}, получили {other:?}"),
-        }
-    }
-
-    #[test]
-    fn planner_opens_installed_apps_with_original_case() {
-        open_app("Открой Max", "Max");
-        open_app("открой приложение Max", "Max");
-        open_app("запусти телеграм", "Telegram");
-        open_app("запусти телеграма", "Telegram");
-        open_app("открой сафари", "Safari");
-
-        // Имя приложения передаётся в поиск с исходным регистром: настоящий
-        // app_lookup сам приводит его к нижнему регистру, а терять «Max» до
-        // поиска нельзя.
-        let exact = plan_system_command_with("Открой Max", |name| {
-            (name == "Max").then(|| "Max".to_string())
-        });
-        assert!(matches!(
-            exact,
-            Some(crate::tools::ToolCall::OpenApp { name }) if name == "Max"
-        ));
-    }
-
-    #[test]
-    fn planner_distinguishes_folder_file_path_and_site() {
-        open_path("открой папку загрузки", "~/Downloads");
-        open_path("Открой загрузки", "~/Downloads");
-        open_path("открой документы", "~/Documents");
-        open_path("Открой файл README.md", "README.md");
-        open_path("открой /Applications", "/Applications");
-        open_url("открой сайт example.com", "example.com");
-        open_url(
-            "Открой https://Example.COM/Path",
-            "https://Example.COM/Path",
-        );
-    }
-
-    #[test]
-    fn planner_passes_the_named_browser_to_open_url() {
-        match plan("открой aviasales.ru в сафари") {
-            Some(crate::tools::ToolCall::OpenUrl { url, browser }) => {
-                assert_eq!(url, "aviasales.ru");
-                assert_eq!(browser.as_deref(), Some("Safari"));
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-        // Без адреса и с названным браузером приложение не угадывается.
-        assert!(plan("открой сайт авиасейлс в сафари").is_none());
-    }
-
-    #[test]
-    fn planner_does_not_invent_app_or_site() {
-        // Незнакомое приложение — не повод открывать одноимённый файл/сайт.
-        assert_eq!(plan("открой неизвестноеприложение"), None);
-        // «Сайт без домена» решает обучаемый кэш/LLM, а не случайный app lookup.
-        assert_eq!(plan("открой сайт нетология"), None);
-        // Музыка — управление плеером, не запуск Music.app.
-        assert_eq!(plan("включи музыку"), None);
-        assert_eq!(plan("запусти трек"), None);
-        // Вопросы не исполняем как команды.
-        assert_eq!(plan("как открыть телеграм"), None);
-        assert_eq!(plan("что открой ютуб значит"), None);
-    }
-
-    #[test]
-    fn planner_routes_window_actions() {
-        window("Сверни окно телеграма", "minimize", Some("Telegram"));
-        window("сверни окно голосового помощника", "minimize", None);
-        window("разверни окно сафари", "maximize", Some("Safari"));
-        window("Окно телеграма сверни", "minimize", Some("Telegram"));
-        window("восстанови окно джарвиса", "restore", None);
-        window("сверни активное окно", "minimize", Some("активное"));
-        window("переключись на телеграм", "focus", Some("Telegram"));
-        window("покажи список окон", "list", None);
-        window("какие окна открыты", "list", None);
-        // Вопрос про окно — не команда.
-        assert_eq!(plan("как свернуть окно телеграма"), None);
-    }
-
-    #[test]
-    fn planner_separates_window_close_from_app_quit() {
-        window("закрой окно телеграма", "close", Some("Telegram"));
-        quit_app("закрой телеграм", "Telegram");
-        quit_app("Закрой Telegram", "Telegram");
-        quit_app("закрой приложение телеграм", "Telegram");
-        quit_app("заверши телеграм", "Telegram");
-        // Чужой файл/папку/сайт не «закрываем» выходом приложения.
-        assert_eq!(plan("закрой файл README.md"), None);
-        assert_eq!(plan("закрой папку загрузки"), None);
-        // Собственный процесс голосовой командой не убиваем.
-        assert_eq!(plan("закрой джарвис"), None);
-        assert_eq!(
-            plan("закрой окно джарвиса"),
-            Some(crate::tools::ToolCall::Window {
-                action: "close".into(),
-                app: None,
-                desktop: None,
-            })
-        );
-    }
-
-    #[test]
-    fn planner_switches_desktops_by_phrase() {
-        // «Открой стол 2» — это переключение стола, а не запуск приложения.
-        match plan("открой стол 2") {
-            Some(crate::tools::ToolCall::Window { action, app, desktop }) => {
-                assert_eq!(action, "desktop");
-                assert!(app.is_none());
-                assert_eq!(desktop.as_deref(), Some("2"));
-            }
-            other => panic!("ждали desktop, получили {other:?}"),
-        }
-        // Число словами тоже читается.
-        match plan("перейди на третий стол") {
-            Some(crate::tools::ToolCall::Window { action, desktop, .. }) => {
-                assert_eq!(action, "desktop");
-                assert_eq!(desktop.as_deref(), Some("3"));
-            }
-            other => panic!("ждали desktop, получили {other:?}"),
-        }
-    }
-
-    #[test]
-    fn planner_opens_new_tab_without_llm_in_any_word_order() {
-        // Реальный лог: «Открой вкладку в браузере новую» уходило в LLM
-        // (падавший с 401) — порядок слов не мешает: сравниваются слова,
-        // а не подстрока. Названия сайтов не покрыты — они для LLM.
-        for phrase in [
-            "открой новую вкладку браузера",
-            "открой вкладку в браузере новую",
-            "открой вкладку в браузере",
-            "еще одну вкладку пожалуйста",
-            "новая вкладка",
-        ] {
-            match plan(phrase) {
-                Some(crate::tools::ToolCall::Window { action, app, .. }) => {
-                    assert_eq!(action, "tab_new", "{phrase}");
-                    assert_eq!(app.as_deref(), Some("активное"), "{phrase}");
-                }
-                other => panic!("{phrase}: ждали tab_new, получили {other:?}"),
-            }
-        }
-        // С названием сайта — не быстрый путь: сайт знает LLM/память.
-        assert!(matches!(
-            plan("открой вкладку яндекс"),
-            Some(crate::tools::ToolCall::OpenUrl { .. })
-        ) || plan("открой вкладку яндекс").is_none());
-    }
-
-    #[test]
-    fn planner_minimizes_all_windows_not_own_window() {
-        // Реальная жалоба: «сверни все окна» сворачивало окно Джарвиса,
-        // потому что app=None означало «своё».
-        match plan("сверни все окна") {
-            Some(crate::tools::ToolCall::Window { action, app, .. }) => {
-                assert_eq!(action, "minimizeall");
-                assert!(app.is_none());
-            }
-            other => panic!("ждали minimizeall, получили {other:?}"),
-        }
-        match plan("покажи рабочий стол") {
-            Some(crate::tools::ToolCall::Window { action, .. }) => {
-                assert_eq!(action, "minimizeall");
-            }
-            other => panic!("ждали minimizeall, получили {other:?}"),
-        }
-        // Обычное «сверни окно» — не «свернуть всё».
-        window("сверни окно телеграма", "minimize", Some("Telegram"));
-    }
-
-    #[test]
-    fn window_layout_phrases_classify_as_action() {
-        // Раньше «перенеси окно на стол 2» уезжало в разговорную ветку,
-        // где каталога инструментов нет, и модель выдумывала «finder».
-        for phrase in [
-            "перенеси окно терминала на стол 2",
-            "расположи окна рядом",
-            "во весь левый край",
-            "терминал на правую половину экрана",
-        ] {
-            assert_eq!(
-                crate::router::classify_detailed(phrase).intent,
-                crate::router::Intent::Action,
-                "{phrase}"
-            );
-        }
-    }
-}
