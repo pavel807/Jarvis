@@ -30,6 +30,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         pkg-config build-essential file curl ca-certificates unzip cmake perl \
         libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev \
         libfontconfig-dev libasound2-dev \
+        libssl-dev \
+        clang \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 
@@ -53,7 +55,7 @@ RUN mkdir -p /opt/audiocpp \
 
 # Библиотека audio.cpp под ARM64: готового релиза нет — собираем из исходников.
 # GGML_NATIVE=OFF: generic-ядро, совместимое с любым ARM64.
-FROM debian:bookworm-slim AS audiocpp-arm64
+FROM --platform=linux/arm64 debian:bookworm-slim AS audiocpp-arm64
 ARG AUDIOCPP_VERSION
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential cmake curl ca-certificates \
@@ -74,6 +76,7 @@ RUN cmake -S /src -B /build -DCMAKE_BUILD_TYPE=Release \
 FROM --platform=linux/arm64 debian:bookworm-slim AS debian-arm64
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libasound2 libasound2-dev \
+        libssl-dev libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 
 # ============================================================
@@ -116,9 +119,17 @@ RUN cargo install cargo-zigbuild \
     && mkdir -p /opt/arm64-libs
 COPY --from=debian-arm64 /usr/lib/aarch64-linux-gnu/libasound.so.2 /opt/arm64-libs/
 COPY --from=debian-arm64 /usr/lib/aarch64-linux-gnu/libasound.so /opt/arm64-libs/
+# OpenSSL arm64: speakrs и uzu тянут native-tls, а openssl-sys ищет
+# библиотеку целевой архитектуры через pkg-config.
+COPY --from=debian-arm64 /usr/lib/aarch64-linux-gnu/libssl.so* /opt/arm64-libs/
+COPY --from=debian-arm64 /usr/lib/aarch64-linux-gnu/libcrypto.so* /opt/arm64-libs/
+COPY --from=debian-arm64 /usr/lib/aarch64-linux-gnu/pkgconfig /opt/arm64-sysroot/usr/lib/aarch64-linux-gnu/pkgconfig
+COPY --from=debian-arm64 /usr/include/openssl /opt/arm64-sysroot/usr/include/openssl
 COPY --from=audiocpp-arm64 /opt/audiocpp /opt/audiocpp
 ENV AUDIOCPP_LIB_DIR=/opt/audiocpp
 ENV RUSTFLAGS="-L native=/opt/arm64-libs"
+ENV PKG_CONFIG_PATH=/opt/arm64-sysroot/usr/lib/aarch64-linux-gnu/pkgconfig
+ENV PKG_CONFIG_SYSROOT_DIR=/opt/arm64-sysroot
 COPY . .
 RUN cargo zigbuild --release --target aarch64-unknown-linux-gnu -p jarvis-cli
 
