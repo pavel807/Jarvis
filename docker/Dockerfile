@@ -104,12 +104,14 @@ COPY . .
 RUN cargo build --release -p jarvis -p jarvis-cli
 
 # Артефакт CLI: бинарник + библиотека. Без GUI-зависимостей.
-FROM debian:bookworm-slim AS linux-x64-artifacts
+#
+# scratch, а не debian-slim: buildx с `outputs: type=local` экспортирует
+# весь rootfs образа, и в out/ попадали root-only каталоги базовой системы
+# (/var/lock/lvm) — upload-artifact падал с EACCES. rpath $ORIGIN уже
+# прописан build.rs, поэтому соседняя libaudiocpp.so находится и без env.
+FROM scratch AS linux-x64-artifacts
 COPY --from=builder-linux-x64 /src/target/release/jarvis-cli /app/jarvis-cli
 COPY --from=audiocpp-lib-linux-x64 /opt/audiocpp/libs/ /app/
-ENV LD_LIBRARY_PATH=/app
-WORKDIR /app
-CMD ["/app/jarvis-cli"]
 
 # Артефакт GUI: glibc + системные библиотеки ввода/вывода GPUI.
 FROM debian:bookworm-slim AS linux-x64-gui
@@ -129,8 +131,17 @@ CMD ["/app/jarvis"]
 # Линкуем против настоящих arm64-библиотек Debian (ALSA).
 # ============================================================
 FROM builder-base AS builder-linux-arm64
-RUN cargo install cargo-zigbuild \
+# cargo-zigbuild — только фронтенд: сам zig он не ставит (ошибка «Failed
+# to find zig»). Берём тулчейн из PyPI и кладём обёртку `python-zig` в PATH
+# под именем zig: cargo-zigbuild ищет именно его.
+RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-pip \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip3 install --no-cache-dir --break-system-packages ziglang \
+    && ln -sf "$(command -v python-zig)" /usr/local/bin/zig \
+    && cargo install --locked cargo-zigbuild \
     && rustup target add aarch64-unknown-linux-gnu \
+    && zig version \
+    && cargo zigbuild --version \
     && mkdir -p /opt/arm64-libs
 COPY --from=debian-arm64 /usr/lib/aarch64-linux-gnu/libasound.so.2 /opt/arm64-libs/
 COPY --from=debian-arm64 /usr/lib/aarch64-linux-gnu/libasound.so /opt/arm64-libs/
@@ -148,12 +159,11 @@ ENV PKG_CONFIG_SYSROOT_DIR=/opt/arm64-sysroot
 COPY . .
 RUN cargo zigbuild --release --target aarch64-unknown-linux-gnu -p jarvis-cli
 
-FROM debian:bookworm-slim AS linux-arm64-artifacts
+# scratch — по той же причине, что и у linux-x64-artifacts: экспорт полного
+# rootfs Debian тянул root-only каталоги и ломал upload-artifact.
+FROM scratch AS linux-arm64-artifacts
 COPY --from=builder-linux-arm64 /src/target/aarch64-unknown-linux-gnu/release/jarvis-cli /app/jarvis-cli
 COPY --from=audiocpp-arm64 /opt/audiocpp/ /app/audiocpp/
-ENV LD_LIBRARY_PATH=/app/audiocpp/libs:/app
-WORKDIR /app
-CMD ["/app/jarvis-cli"]
 
 # ============================================================
 # Windows x64: кросс-сборка jarvis-cli через cargo-xwin (MSVC-таргет).

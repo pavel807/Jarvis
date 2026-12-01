@@ -4946,6 +4946,7 @@ dependencies = [
  "uzu",
  "xa11y",
  "xa11y-windows",
+ "zip",
 ]
 
 [[package]]
@@ -12408,6 +12409,7 @@ checksum = "2d8dbe089cf6b0448b78f5fc50139ab5aaa40d08ac07cdc1baf2c13add35fcce"
 dependencies = [
  "constant_time_eq 0.6.2",
  "crc32fast",
+ "flate2",
  "getrandom 0.4.3",
  "indexmap 2.14.2",
  "libc",

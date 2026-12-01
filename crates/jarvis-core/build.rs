@@ -93,36 +93,12 @@ fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<(), String> {
     ar.unpack(dest).map_err(|e| e.to_string())
 }
 
-/// zip (Windows): на Windows-хосте — PowerShell, на остальных (Docker,
-/// кросс-сборка под Windows из Linux) — штатный unzip.
+/// zip (Windows): распаковываем крейтом, без внешних `unzip`/PowerShell —
+/// на Windows у них бывает несовместимый набор модулей и перегрузок .NET.
 fn extract_zip(archive: &Path, dest: &Path) -> Result<(), String> {
-    if std::env::consts::OS != "windows" {
-        let status = std::process::Command::new("unzip")
-            .args(["-o", &archive.to_string_lossy(), "-d", &dest.to_string_lossy()])
-            .status()
-            .map_err(|e| format!("не запустить unzip: {e}"))?;
-        if status.success() {
-            return Ok(());
-        }
-        return Err("unzip завершился с ошибкой".into());
-    }
-    let status = std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-Command",
-            &format!(
-                "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
-                archive.display(),
-                dest.display()
-            ),
-        ])
-        .status()
-        .map_err(|e| e.to_string())?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err("Expand-Archive завершился с ошибкой".into())
-    }
+    let file = std::fs::File::open(archive).map_err(|e| e.to_string())?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    zip.extract(dest).map_err(|e| e.to_string())
 }
 
 /// Все файлы библиотеки (основная + версионные сиблинги-линки содержания).

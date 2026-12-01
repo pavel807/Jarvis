@@ -108,6 +108,10 @@ xa11y-windows = { version = "0.16", default-features = false }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 flate2 = "1"
 tar = "0.4"
+# Windows-ассет audio.cpp — zip. Распаковываем сами, без PowerShell: на
+# раннере в PSModulePath попадают модули PowerShell 7, которые зовут
+# .NET-овский ZipFileExtensions с неподдерживаемой перегрузкой.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
 tempfile = "3"

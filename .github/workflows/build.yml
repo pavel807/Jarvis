@@ -119,10 +119,13 @@ jobs:
           git checkout --quiet $env:AUDIOCPP_COMMIT
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DAUDIOCPP_BUILD_C_API=ON -DENGINE_ENABLE_OPENMP=OFF -DAUDIOCPP_MODEL_SET=custom -DAUDIOCPP_MODELS="$env:AUDIOCPP_MODELS"
           cmake --build build --target audiocpp --config Release
-          New-Item -ItemType Directory -Force -Path out\audiocpp\libs, out\audiocpp\include | Out-Null
-          Copy-Item (Get-ChildItem build -Recurse -Filter audiocpp.dll) out\audiocpp\libs\
-          Copy-Item (Get-ChildItem build -Recurse -Filter audiocpp.lib) out\audiocpp\libs\
-          Copy-Item include\audiocpp.h out\audiocpp\include\
+          # Шаг выполняется из audio.cpp: абсолютный путь от workspace, а не
+          # относительный out\audiocpp (он оказался бы внутри audio.cpp).
+          $libDir = Join-Path $env:GITHUB_WORKSPACE "out\audiocpp"
+          New-Item -ItemType Directory -Force -Path "$libDir\libs", "$libDir\include" | Out-Null
+          Copy-Item (Get-ChildItem build -Recurse -Filter audiocpp.dll) "$libDir\libs\"
+          Copy-Item (Get-ChildItem build -Recurse -Filter audiocpp.lib) "$libDir\libs\"
+          Copy-Item include\audiocpp.h "$libDir\include\"
       - name: Build (native, MSVC)
         env:
           AUDIOCPP_LIB_DIR: ${{ github.workspace }}\out\audiocpp
@@ -160,14 +163,16 @@ jobs:
             -DAUDIOCPP_BUILD_C_API=ON -DENGINE_ENABLE_OPENMP=OFF \
             -DAUDIOCPP_MODEL_SET=custom -DAUDIOCPP_MODELS=$AUDIOCPP_MODELS
           cmake --build build --target audiocpp -j "$(sysctl -n hw.ncpu)"
-          mkdir -p "$HOME/audiocpp/libs" "$HOME/audiocpp/include"
-          find build -name 'libaudiocpp.dylib*' -exec cp {} "$HOME/audiocpp/libs/" \;
-          cp include/audiocpp.h "$HOME/audiocpp/include/"
+          # $HOME в env: шага GitHub Actions не раскрывает — передаём
+          # абсолютный путь через $GITHUB_WORKSPACE и его же пишем в env.
+          mkdir -p "$GITHUB_WORKSPACE/out/audiocpp/libs" "$GITHUB_WORKSPACE/out/audiocpp/include"
+          find build -name 'libaudiocpp.dylib*' -exec cp {} "$GITHUB_WORKSPACE/out/audiocpp/libs/" \;
+          cp include/audiocpp.h "$GITHUB_WORKSPACE/out/audiocpp/include/"
       - name: Build (native, Metal)
         # -p, а не --bin: jarvis-cli — отдельный пакет воркспейса, и --bin
         # его в текущем (корневом) пакете не находит.
         env:
-          AUDIOCPP_LIB_DIR: $HOME/audiocpp
+          AUDIOCPP_LIB_DIR: ${{ github.workspace }}/out/audiocpp
         run: cargo build --release -p jarvis -p jarvis-cli
         # build.rs сам скачает prebuilt-библиотеку audio.cpp (macos-arm64-metal).
       - name: Bundle
@@ -176,8 +181,8 @@ jobs:
           cp target/release/jarvis out/macos-arm64/
           cp target/release/jarvis-cli out/macos-arm64/
           # Библиотека копируется build.rs в каталог профиля: кладём рядом.
-          cp target/release/libaudiocpp*.dylib out/macos-arm64/ 2>/dev/null || \
-            cp models/audiocpp/lib/libs/libaudiocpp*.dylib out/macos-arm64/ 2>/dev/null || true
+          cp out/audiocpp/libs/libaudiocpp*.dylib out/macos-arm64/ 2>/dev/null || \
+            cp target/release/libaudiocpp*.dylib out/macos-arm64/ 2>/dev/null || true
       - uses: actions/upload-artifact@v4
         with:
           name: jarvis-macos-arm64
