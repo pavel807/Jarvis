@@ -141,7 +141,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 python3
     && cargo install --locked cargo-zigbuild \
     && rustup target add aarch64-unknown-linux-gnu \
     && zig version \
-    && cargo zigbuild --version \
+    && cargo zigbuild --help >/dev/null \
     && mkdir -p /opt/arm64-libs
 COPY --from=debian-arm64 /usr/lib/aarch64-linux-gnu/libasound.so.2 /opt/arm64-libs/
 COPY --from=debian-arm64 /usr/lib/aarch64-linux-gnu/libasound.so /opt/arm64-libs/
