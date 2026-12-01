@@ -163,7 +163,9 @@ RUN cargo zigbuild --release --target aarch64-unknown-linux-gnu -p jarvis-cli
 # rootfs Debian тянул root-only каталоги и ломал upload-artifact.
 FROM scratch AS linux-arm64-artifacts
 COPY --from=builder-linux-arm64 /src/target/aarch64-unknown-linux-gnu/release/jarvis-cli /app/jarvis-cli
-COPY --from=audiocpp-arm64 /opt/audiocpp/ /app/audiocpp/
+# Библиотеки — рядом с бинарником: rpath $ORIGIN ищет их там, а не в
+# вложенном audiocpp/libs (ENV из образа при type=local не сохраняется).
+COPY --from=audiocpp-arm64 /opt/audiocpp/libs/ /app/
 
 # ============================================================
 # Windows x64: кросс-сборка jarvis-cli через cargo-xwin (MSVC-таргет).
