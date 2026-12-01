@@ -88,14 +88,32 @@ pub fn duration_seconds(args: &Value) -> Option<u64> {
     );
     let minutes = sum_group(
         args,
-        &["minutes", "minute", "mins", "min", "минут", "минуты", "минута"],
+        &[
+            "minutes",
+            "minute",
+            "mins",
+            "min",
+            "минут",
+            "минуты",
+            "минута",
+        ],
         60.0,
     );
     let seconds = sum_group(
         args,
         &[
-            "seconds", "second", "secs", "sec", "time", "duration", "delay", "timeout",
-            "in_seconds", "секунд", "секунды", "секунда",
+            "seconds",
+            "second",
+            "secs",
+            "sec",
+            "time",
+            "duration",
+            "delay",
+            "timeout",
+            "in_seconds",
+            "секунд",
+            "секунды",
+            "секунда",
         ],
         1.0,
     );
@@ -107,11 +125,14 @@ pub fn duration_seconds(args: &Value) -> Option<u64> {
 // Shell
 // ---------------------------------------------------------------------------
 
-const WRAPPERS: &[&str] = &["sudo", "env", "command", "nohup", "time", "exec", "nice", "doas"];
+const WRAPPERS: &[&str] = &[
+    "sudo", "env", "command", "nohup", "time", "exec", "nice", "doas",
+];
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish"];
 
 fn unquote(tok: &str) -> String {
-    tok.trim_matches(|c| c == '"' || c == '\'' || c == '`').to_string()
+    tok.trim_matches(|c| c == '"' || c == '\'' || c == '`')
+        .to_string()
 }
 
 /// Цель удаления, приведённая к виду без хвостовых `/` и `/*`.
@@ -173,7 +194,8 @@ fn first_word<'a>(tokens: &'a [String]) -> Option<(usize, &'a str)> {
     while i < tokens.len() {
         let t = tokens[i].as_str();
         let base = t.rsplit('/').next().unwrap_or(t);
-        if WRAPPERS.contains(&base) || (t.contains('=') && !t.starts_with('-') && !t.contains('/')) {
+        if WRAPPERS.contains(&base) || (t.contains('=') && !t.starts_with('-') && !t.contains('/'))
+        {
             i += 1;
             continue;
         }
@@ -197,13 +219,13 @@ fn segment_destructive(segment: &str) -> bool {
     let targets = || args.iter().filter(|t| !t.starts_with('-'));
     match cmd.as_str() {
         "rm" | "rmdir" | "unlink" | "shred" | "trash" => targets().any(|t| catastrophic_target(t)),
-        "mv" | "cp" | "ln" => args
-            .iter()
-            .filter(|t| !t.starts_with('-'))
-            .take(1)
-            .any(|t| catastrophic_target(t) && cmd == "mv")
-            || (cmd == "mv"
-                && args.last().is_some_and(|l| l.starts_with("/dev/null"))),
+        "mv" | "cp" | "ln" => {
+            args.iter()
+                .filter(|t| !t.starts_with('-'))
+                .take(1)
+                .any(|t| catastrophic_target(t) && cmd == "mv")
+                || (cmd == "mv" && args.last().is_some_and(|l| l.starts_with("/dev/null")))
+        }
         "find" => {
             let deletes = args
                 .iter()
@@ -224,7 +246,10 @@ fn segment_destructive(segment: &str) -> bool {
         c if c.starts_with("mkfs") => true,
         "diskutil" => args.first().is_some_and(|a| {
             let a = a.to_lowercase();
-            a.starts_with("erase") || a.starts_with("zero") || a.starts_with("reformat") || a == "secureerase"
+            a.starts_with("erase")
+                || a.starts_with("zero")
+                || a.starts_with("reformat")
+                || a == "secureerase"
         }),
         _ => false,
     }
@@ -250,7 +275,8 @@ pub fn is_destructive_shell(cmd: &str) -> bool {
                 if (w == "curl" || w == "wget" || w == "fetch")
                     && stages[i + 1..].iter().any(|next| {
                         let nw: Vec<String> = next.split_whitespace().map(unquote).collect();
-                        first_word(&nw).is_some_and(|(_, c)| SHELLS.contains(&c.to_lowercase().as_str()))
+                        first_word(&nw)
+                            .is_some_and(|(_, c)| SHELLS.contains(&c.to_lowercase().as_str()))
                     })
                 {
                     return true;
@@ -277,7 +303,8 @@ pub fn canonical_browser(raw: &str) -> Option<String> {
         .to_lowercase();
     let name = if w.starts_with("сафари") || w == "safari" {
         "Safari"
-    } else if w.starts_with("хром") || w == "chrome" || w == "google chrome" || w == "googlechrome" {
+    } else if w.starts_with("хром") || w == "chrome" || w == "google chrome" || w == "googlechrome"
+    {
         "Google Chrome"
     } else if w.starts_with("файрфокс")
         || w.starts_with("фаерфокс")
@@ -359,9 +386,15 @@ mod tests {
 
     #[test]
     fn truncation_inside_string_is_detected() {
-        assert!(ends_inside_string(r#"<tool>{"name":"shell","args":{"cmd":"rm -rf /tmp/bu"#));
-        assert!(!ends_inside_string(r#"<tool>{"name":"shell","args":{"cmd":"ls"}"#));
-        assert!(!ends_inside_string(r#"<tool>{"name":"shell","args":{"cmd":"ls"}}</tool>"#));
+        assert!(ends_inside_string(
+            r#"<tool>{"name":"shell","args":{"cmd":"rm -rf /tmp/bu"#
+        ));
+        assert!(!ends_inside_string(
+            r#"<tool>{"name":"shell","args":{"cmd":"ls"}"#
+        ));
+        assert!(!ends_inside_string(
+            r#"<tool>{"name":"shell","args":{"cmd":"ls"}}</tool>"#
+        ));
         assert!(!ends_inside_string(r#"<tool>{"name":"timer_stop""#));
         assert!(!ends_inside_string("просто текст"));
         // кавычка внутри строки экранирована
@@ -371,11 +404,20 @@ mod tests {
 
     #[test]
     fn duration_sums_all_units() {
-        assert_eq!(duration_seconds(&json!({"minutes":5,"seconds":0})), Some(300));
-        assert_eq!(duration_seconds(&json!({"hours":1,"minutes":30})), Some(5400));
+        assert_eq!(
+            duration_seconds(&json!({"minutes":5,"seconds":0})),
+            Some(300)
+        );
+        assert_eq!(
+            duration_seconds(&json!({"hours":1,"minutes":30})),
+            Some(5400)
+        );
         assert_eq!(duration_seconds(&json!({"minutes":"1.5"})), Some(90));
         assert_eq!(duration_seconds(&json!({"seconds":"50"})), Some(50));
-        assert_eq!(duration_seconds(&json!({"minutes":2,"seconds":15})), Some(135));
+        assert_eq!(
+            duration_seconds(&json!({"minutes":2,"seconds":15})),
+            Some(135)
+        );
         assert_eq!(duration_seconds(&json!({"seconds":0})), None);
         assert_eq!(duration_seconds(&json!({"minutes":-5})), None);
         assert_eq!(duration_seconds(&json!({"time":"14:30"})), None);

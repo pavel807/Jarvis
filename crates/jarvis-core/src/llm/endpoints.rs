@@ -28,7 +28,7 @@ pub const GIGACHAT_BASE_URL: &str = "https://api.giga.chat/v1";
 pub const GIGACHAT_LEGACY_BASE_URL: &str = "https://gigachat.devices.sberbank.ru/api/v1";
 /// Выдача access-токена: домен не менялся вместе с чат-хостом.
 pub const GIGACHAT_OAUTH_URL: &str = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth";
-pub const GIGACHAT_DEFAULT_MODEL: &str = "GigaChat-2";// Имя "GigaChat" провайдер больше не принимает (404 "No such model");
+pub const GIGACHAT_DEFAULT_MODEL: &str = "GigaChat-2"; // Имя "GigaChat" провайдер больше не принимает (404 "No such model");
 /// Scope по умолчанию — физическое лицо. У юрлиц свой (GIGACHAT_API_B2B /
 /// GIGACHAT_API_CORP), поэтому scope вынесен в настройки.
 pub const GIGACHAT_DEFAULT_SCOPE: &str = "GIGACHAT_API_PERS";

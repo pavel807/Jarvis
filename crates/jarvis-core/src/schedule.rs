@@ -7,7 +7,7 @@
 //! что пора. Управление голосом: инструменты schedule_add / schedule_list /
 //! schedule_remove.
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -221,9 +221,7 @@ fn is_due(task: &Task, now: chrono::DateTime<chrono::Local>) -> bool {
                     .last_run
                     .map(|r| chrono::DateTime::from_timestamp(r as i64, 0))
                     .flatten()
-                    .map(|r| {
-                        r.with_timezone(&now.timezone()).date_naive() == now.date_naive()
-                    })
+                    .map(|r| r.with_timezone(&now.timezone()).date_naive() == now.date_naive())
                     .unwrap_or(false)
         }
         Schedule::Interval { minutes } => match task.last_run {
@@ -285,25 +283,27 @@ pub fn spawn(
 ) {
     std::thread::Builder::new()
         .name("schedule-poller".into())
-        .spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_secs(20));
-            let now = chrono::Local::now();
-            let mut tasks = load();
-            let mut changed = false;
-            for task in tasks.iter_mut() {
-                if !is_due(task, now) {
-                    continue;
+        .spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(20));
+                let now = chrono::Local::now();
+                let mut tasks = load();
+                let mut changed = false;
+                for task in tasks.iter_mut() {
+                    if !is_due(task, now) {
+                        continue;
+                    }
+                    run_task(task, &shared, &audio_tx, &events);
+                    task.last_run = Some(now.timestamp() as u64);
+                    // Разовый запуск выключается после выполнения.
+                    if matches!(task.schedule, Schedule::Once { .. }) {
+                        task.enabled = false;
+                    }
+                    changed = true;
                 }
-                run_task(task, &shared, &audio_tx, &events);
-                task.last_run = Some(now.timestamp() as u64);
-                // Разовый запуск выключается после выполнения.
-                if matches!(task.schedule, Schedule::Once { .. }) {
-                    task.enabled = false;
+                if changed {
+                    save(&tasks);
                 }
-                changed = true;
-            }
-            if changed {
-                save(&tasks);
             }
         })
         .expect("поток планировщика");
@@ -322,21 +322,49 @@ mod tests {
 
     #[test]
     fn add_validates_schedule_format() {
-        assert!(Schedule::Daily { hhmm: "8:00".into() }.validate().is_ok());
-        assert!(Schedule::Daily { hhmm: "23:59".into() }.validate().is_ok());
-        assert!(Schedule::Daily { hhmm: "24:00".into() }.validate().is_err());
-        assert!(Schedule::Daily { hhmm: "утром".into() }.validate().is_err());
+        assert!(
+            Schedule::Daily {
+                hhmm: "8:00".into()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            Schedule::Daily {
+                hhmm: "23:59".into()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            Schedule::Daily {
+                hhmm: "24:00".into()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Schedule::Daily {
+                hhmm: "утром".into()
+            }
+            .validate()
+            .is_err()
+        );
         assert!(Schedule::Interval { minutes: 0 }.validate().is_err());
         assert!(Schedule::Interval { minutes: 30 }.validate().is_ok());
         assert!(
-            Schedule::Once { iso: "2026-11-12 09:30".into() }
-                .validate()
-                .is_ok()
+            Schedule::Once {
+                iso: "2026-11-12 09:30".into()
+            }
+            .validate()
+            .is_ok()
         );
         assert!(
-            Schedule::Once { iso: "завтра утром".into() }
-                .validate()
-                .is_err()
+            Schedule::Once {
+                iso: "завтра утром".into()
+            }
+            .validate()
+            .is_err()
         );
     }
 
@@ -349,7 +377,9 @@ mod tests {
         tasks.push(Task {
             id: 1,
             prompt: "Сводка новостей".into(),
-            schedule: Schedule::Daily { hhmm: "08:00".into() },
+            schedule: Schedule::Daily {
+                hhmm: "08:00".into(),
+            },
             enabled: true,
             last_run: None,
         });
@@ -368,7 +398,9 @@ mod tests {
         let task_run_today = Task {
             id: 1,
             prompt: "тест".into(),
-            schedule: Schedule::Daily { hhmm: "00:00".into() },
+            schedule: Schedule::Daily {
+                hhmm: "00:00".into(),
+            },
             enabled: true,
             // last_run = сейчас → сегодня уже выполнялась, не пора.
             last_run: Some(now.timestamp() as u64),

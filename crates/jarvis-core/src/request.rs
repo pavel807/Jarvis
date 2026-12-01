@@ -96,7 +96,6 @@ impl Details {
         }
     }
 
-
     /// Пуст ли разбор.
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
@@ -194,8 +193,7 @@ impl Phrase {
             let mut start = from;
             while start + n.len() <= self.lower.len() {
                 if self.lower[start..start + n.len()] == n[..] {
-                    let before_ok =
-                        start == 0 || !self.lower[start - 1].is_alphanumeric();
+                    let before_ok = start == 0 || !self.lower[start - 1].is_alphanumeric();
                     let after = start + n.len();
                     let after_ok =
                         after >= self.lower.len() || !self.lower[after].is_alphanumeric();
@@ -244,7 +242,11 @@ pub fn extract(text: &str, spec: &Spec) -> Option<Details> {
     let mut object_matched = false;
     if let Some((word_at, word_end)) = phrase.word_at(verb_end) {
         let word = phrase.slice(word_at, word_end).to_lowercase();
-        if spec.objects.iter().any(|o| word.starts_with(&o.to_lowercase())) {
+        if spec
+            .objects
+            .iter()
+            .any(|o| word.starts_with(&o.to_lowercase()))
+        {
             start = word_end;
             object_matched = true;
         }
@@ -288,11 +290,7 @@ fn place_pieces(spec: &Spec, pieces: Vec<String>) -> Details {
     let mut details = Details::default();
     let mut taken: Vec<bool> = vec![false; spec.slots.len()];
     // Очередь значений: часть, сдвинутая расколом, ждёт своего слота.
-    let mut queue: Vec<(usize, String)> = pieces
-        .into_iter()
-        .enumerate()
-        .rev()
-        .collect();
+    let mut queue: Vec<(usize, String)> = pieces.into_iter().enumerate().rev().collect();
 
     while !queue.is_empty() {
         let (idx, value) = queue.remove(0);
@@ -439,7 +437,9 @@ pub fn clean_value(value: &str) -> String {
     let kept: Vec<&str> = text
         .split_whitespace()
         .filter(|word| {
-            let key = word.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+            let key = word
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase();
             !FILLERS.contains(&key.as_str())
         })
         .collect();
@@ -457,7 +457,9 @@ fn remove_phrase(text: &str, phrase: &str) -> String {
             words
                 .get(i + k)
                 .map(|word| {
-                    word.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase() == *part
+                    word.trim_matches(|c: char| !c.is_alphanumeric())
+                        .to_lowercase()
+                        == *part
                 })
                 .unwrap_or(false)
         });
@@ -716,7 +718,10 @@ mod tests {
 
     #[test]
     fn clean_value_drops_the_wrapper() {
-        assert_eq!(clean_value("в интернете python tutorial"), "python tutorial");
+        assert_eq!(
+            clean_value("в интернете python tutorial"),
+            "python tutorial"
+        );
         assert_eq!(clean_value("папку документы"), "документы");
         assert_eq!(clean_value("Гугл Хром"), "Гугл Хром");
     }

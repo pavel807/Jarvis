@@ -13,18 +13,42 @@ pub enum Expr {
     BinaryOp(Box<Expr>, String, Box<Expr>),
     UnaryOp(String, Box<Expr>),
     Compare(Box<Expr>, String, Box<Expr>),
-    Index { array: Box<Expr>, index: Box<Expr> },
-    MethodCall { receiver: Box<Expr>, method: String, args: Vec<Expr> },
-    Call { func: Box<Expr>, args: Vec<Expr> },
-    Lambda { args: Vec<String>, body: Box<Expr> },
-    Ternary { cond: Box<Expr>, then: Box<Expr>, else_: Box<Expr> },
+    Index {
+        array: Box<Expr>,
+        index: Box<Expr>,
+    },
+    MethodCall {
+        receiver: Box<Expr>,
+        method: String,
+        args: Vec<Expr>,
+    },
+    Call {
+        func: Box<Expr>,
+        args: Vec<Expr>,
+    },
+    Lambda {
+        args: Vec<String>,
+        body: Box<Expr>,
+    },
+    Ternary {
+        cond: Box<Expr>,
+        then: Box<Expr>,
+        else_: Box<Expr>,
+    },
     Input(Option<String>),
 }
 
 #[derive(Debug, Clone)]
 pub enum Stmt {
-    Assign { target: String, value: Expr },
-    AugAssign { target: String, op: String, value: Expr },
+    Assign {
+        target: String,
+        value: Expr,
+    },
+    AugAssign {
+        target: String,
+        op: String,
+        value: Expr,
+    },
     Expr(Expr),
     Print(Expr),
     If {
@@ -71,5 +95,9 @@ pub enum Stmt {
     Pass,
     Global(Vec<String>),
     Nonlocal(Vec<String>),
-    Import { module: String, items: Option<Vec<String>>, alias: Option<String> },
+    Import {
+        module: String,
+        items: Option<Vec<String>>,
+        alias: Option<String>,
+    },
 }

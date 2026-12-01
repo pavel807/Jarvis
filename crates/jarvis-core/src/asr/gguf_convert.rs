@@ -108,7 +108,10 @@ fn read_safetensors(path: &Path) -> Result<BTreeMap<String, Tensor>> {
     }
     let header_len = u64::from_le_bytes(raw[0..8].try_into().unwrap()) as usize;
     if 8 + header_len > raw.len() {
-        bail!("Заголовок safetensors не помещается в файл: {}", path.display());
+        bail!(
+            "Заголовок safetensors не помещается в файл: {}",
+            path.display()
+        );
     }
     let header: Value = serde_json::from_slice(&raw[8..8 + header_len])
         .context("разобрать заголовок safetensors")?;
@@ -121,21 +124,26 @@ fn read_safetensors(path: &Path) -> Result<BTreeMap<String, Tensor>> {
         if name == "__metadata__" {
             continue;
         }
-        let dtype = DType::parse(
-            entry
-                .get("dtype")
-                .and_then(|v| v.as_str())
-                .unwrap_or("F32"),
-        )?;
+        let dtype = DType::parse(entry.get("dtype").and_then(|v| v.as_str()).unwrap_or("F32"))?;
         let shape: Vec<usize> = entry
             .get("shape")
             .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|v| v.as_u64()).map(|v| v as usize).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_u64())
+                    .map(|v| v as usize)
+                    .collect()
+            })
             .unwrap_or_default();
         let offsets: Vec<usize> = entry
             .get("data_offsets")
             .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|v| v.as_u64()).map(|v| v as usize).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_u64())
+                    .map(|v| v as usize)
+                    .collect()
+            })
             .unwrap_or_default();
         if offsets.len() != 2 || offsets[1] > data.len() {
             bail!("Тензор {name}: битые смещения");
@@ -169,7 +177,8 @@ fn write_safetensors(path: &Path, tensors: &BTreeMap<String, Tensor>) -> Result<
             }),
         );
     }
-    let mut header_bytes = serde_json::to_vec(&Value::Object(header)).context("собрать заголовок")?;
+    let mut header_bytes =
+        serde_json::to_vec(&Value::Object(header)).context("собрать заголовок")?;
     // Данные начинаются с 8-байтной границы: заголовок дополняем пробелами.
     while (8 + header_bytes.len()) % 8 != 0 {
         header_bytes.push(b' ');
@@ -181,7 +190,6 @@ fn write_safetensors(path: &Path, tensors: &BTreeMap<String, Tensor>) -> Result<
     std::fs::write(path, out).with_context(|| format!("записать {}", path.display()))?;
     Ok(())
 }
-
 
 /// Половинная точность: f16 → f32 (стандартный разбор IEEE-754).
 fn f16_to_f32(bits: u16) -> f32 {
@@ -248,13 +256,20 @@ fn f32_to_f16(value: f32) -> u16 {
 /// Транспонировать матрицу (2D): так, как это делает numpy .T.
 fn transpose(tensor: &Tensor) -> Result<Tensor> {
     if tensor.shape.len() != 2 {
-        bail!("Транспонировать можно только 2D-тензор, а тут {:?}", tensor.shape);
+        bail!(
+            "Транспонировать можно только 2D-тензор, а тут {:?}",
+            tensor.shape
+        );
     }
     let rows = tensor.shape[0];
     let cols = tensor.shape[1];
     let values = tensor.to_f32()?;
     if values.len() != rows * cols {
-        bail!("Тензор: форма {:?} не сходится с числом значений {}", tensor.shape, values.len());
+        bail!(
+            "Тензор: форма {:?} не сходится с числом значений {}",
+            tensor.shape,
+            values.len()
+        );
     }
     let mut out = vec![0.0f32; values.len()];
     for r in 0..rows {
@@ -289,9 +304,7 @@ fn convert_tensors(src: &BTreeMap<String, Tensor>) -> Result<BTreeMap<String, Te
     // Обходные пути стека: OrthogonalLinear ждёт транспонированную копию.
     let extra: Vec<String> = out
         .keys()
-        .filter(|n| {
-            n.ends_with(".proj.weight") && n.starts_with("encoder.encoder.encoders.")
-        })
+        .filter(|n| n.ends_with(".proj.weight") && n.starts_with("encoder.encoder.encoders."))
         .cloned()
         .collect();
     for name in extra {
@@ -329,10 +342,7 @@ pub fn convert_v4_to_gguf(
         &std::fs::read_to_string(snapshot.join("config.json")).context("прочитать config.json")?,
     )
     .context("разобрать config.json")?;
-    let cfg = raw_config
-        .get("cfg")
-        .cloned()
-        .unwrap_or(raw_config.clone());
+    let cfg = raw_config.get("cfg").cloned().unwrap_or(raw_config.clone());
     let config_path = staging.join("config.json");
     std::fs::write(&config_path, serde_json::to_string_pretty(&cfg)?)
         .context("записать config.json")?;
@@ -355,12 +365,18 @@ pub fn convert_v4_to_gguf(
         std::fs::create_dir_all(parent).ok();
     }
     let mut cmd = std::process::Command::new(converter);
-    cmd.arg("--input").arg(&staged_weights)
-        .arg("--output").arg(out_gguf)
-        .arg("--type").arg("orig")
-        .arg("--family").arg("gigaam_asr")
-        .arg("--model-spec").arg(&spec_path)
-        .arg("--root").arg(&staging)
+    cmd.arg("--input")
+        .arg(&staged_weights)
+        .arg("--output")
+        .arg(out_gguf)
+        .arg("--type")
+        .arg("orig")
+        .arg("--family")
+        .arg("gigaam_asr")
+        .arg("--model-spec")
+        .arg(&spec_path)
+        .arg("--root")
+        .arg(&staging)
         .arg("--sidecar")
         .arg(format!("{}={}", config_path.display(), "config.json"));
     for name in &tokenizers {

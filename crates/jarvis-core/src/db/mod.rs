@@ -117,17 +117,16 @@ impl Store {
         }
         // Немедленный повтор запрещён, но если шутка в базе одна — честно
         // показываем её, а не молчим.
-        let candidates: Vec<&(u64, String)> =
-            all.iter().filter(|(id, _)| *id != avoid).collect();
+        let candidates: Vec<&(u64, String)> = all.iter().filter(|(id, _)| *id != avoid).collect();
         let pool = if candidates.is_empty() {
             all.iter().collect::<Vec<_>>()
         } else {
             candidates
         };
-    use rand::Rng;
-    let index = rand::thread_rng().gen_range(0..pool.len());
-    let (id, text) = pool[index];
-    Ok(Some((*id, text.clone())))
+        use rand::Rng;
+        let index = rand::thread_rng().gen_range(0..pool.len());
+        let (id, text) = pool[index];
+        Ok(Some((*id, text.clone())))
     }
 
     /// Последний показанный факт (0 — ещё ни одного).

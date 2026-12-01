@@ -72,7 +72,10 @@ fn mean_embedding(result: &speakrs::DiarizationResult) -> Option<Vec<f32>> {
 }
 
 fn normalize(v: &[f32]) -> Vec<f32> {
-    let clean: Vec<f32> = v.iter().map(|x| if x.is_finite() { *x } else { 0.0 }).collect();
+    let clean: Vec<f32> = v
+        .iter()
+        .map(|x| if x.is_finite() { *x } else { 0.0 })
+        .collect();
     let norm = clean.iter().map(|x| x * x).sum::<f32>().sqrt();
     if !norm.is_finite() || norm < 1e-9 {
         return clean;

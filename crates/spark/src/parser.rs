@@ -64,31 +64,50 @@ impl Parser {
                         self.advance();
                         let value = self.parse_expr();
                         self.consume_newline();
-                        Some(Stmt::Assign { target: name, value })
+                        Some(Stmt::Assign {
+                            target: name,
+                            value,
+                        })
                     }
                     Some(Token::PlusAssign) => {
                         self.advance();
                         let value = self.parse_expr();
                         self.consume_newline();
-                        Some(Stmt::AugAssign { target: name, op: "+".to_string(), value })
+                        Some(Stmt::AugAssign {
+                            target: name,
+                            op: "+".to_string(),
+                            value,
+                        })
                     }
                     Some(Token::MinusAssign) => {
                         self.advance();
                         let value = self.parse_expr();
                         self.consume_newline();
-                        Some(Stmt::AugAssign { target: name, op: "-".to_string(), value })
+                        Some(Stmt::AugAssign {
+                            target: name,
+                            op: "-".to_string(),
+                            value,
+                        })
                     }
                     Some(Token::MulAssign) => {
                         self.advance();
                         let value = self.parse_expr();
                         self.consume_newline();
-                        Some(Stmt::AugAssign { target: name, op: "*".to_string(), value })
+                        Some(Stmt::AugAssign {
+                            target: name,
+                            op: "*".to_string(),
+                            value,
+                        })
                     }
                     Some(Token::DivAssign) => {
                         self.advance();
                         let value = self.parse_expr();
                         self.consume_newline();
-                        Some(Stmt::AugAssign { target: name, op: "/".to_string(), value })
+                        Some(Stmt::AugAssign {
+                            target: name,
+                            op: "/".to_string(),
+                            value,
+                        })
                     }
                     Some(Token::LParen) => {
                         let args = self.parse_call_args();
@@ -173,7 +192,12 @@ impl Parser {
             else_body = Some(self.parse_block());
         }
 
-        Stmt::For { var, iter, body, else_body }
+        Stmt::For {
+            var,
+            iter,
+            body,
+            else_body,
+        }
     }
 
     fn parse_while(&mut self) -> Stmt {
@@ -194,7 +218,7 @@ impl Parser {
         };
         self.consume(Token::LParen);
         let mut args = Vec::new();
-        
+
         loop {
             match self.peek() {
                 Some(Token::Ident(n)) => {
@@ -233,7 +257,7 @@ impl Parser {
             Some(Token::Ident(n)) => n,
             _ => panic!("Ожидалось имя класса"),
         };
-        
+
         let mut bases = Vec::new();
         if self.peek() == Some(Token::LParen) {
             self.advance();
@@ -253,7 +277,7 @@ impl Parser {
             }
             self.consume(Token::RParen);
         }
-        
+
         self.consume(Token::Colon);
         self.consume_newline();
         let body = self.parse_block();
@@ -277,7 +301,7 @@ impl Parser {
                     self.advance();
                     let mut exc_type: Option<String> = None;
                     let mut alias: Option<String> = None;
-                    
+
                     if let Some(Token::Ident(id)) = self.peek() {
                         exc_type = Some(id.clone());
                         self.advance();
@@ -326,7 +350,7 @@ impl Parser {
     fn parse_with(&mut self) -> Stmt {
         self.advance();
         let mut items = Vec::new();
-        
+
         loop {
             let expr = self.parse_expr();
             let alias = if self.peek() == Some(Token::As) {
@@ -339,14 +363,14 @@ impl Parser {
                 None
             };
             items.push((expr, alias));
-            
+
             if self.peek() == Some(Token::Comma) {
                 self.advance();
             } else {
                 break;
             }
         }
-        
+
         self.consume(Token::Colon);
         self.consume_newline();
         let body = self.parse_block();
@@ -395,7 +419,7 @@ impl Parser {
             Some(Token::Ident(n)) => n,
             _ => panic!("Ожидалось имя модуля"),
         };
-        
+
         let items = None;
         let alias = if self.peek() == Some(Token::As) {
             self.advance();
@@ -406,9 +430,13 @@ impl Parser {
         } else {
             None
         };
-        
+
         self.consume_newline();
-        Stmt::Import { module, items, alias }
+        Stmt::Import {
+            module,
+            items,
+            alias,
+        }
     }
 
     fn parse_from_import(&mut self) -> Stmt {
@@ -417,9 +445,9 @@ impl Parser {
             Some(Token::Ident(n)) => n,
             _ => panic!("Ожидалось имя м��дуля"),
         };
-        
+
         self.consume(Token::Import);
-        
+
         let mut items = Vec::new();
         loop {
             match self.peek() {
@@ -435,7 +463,7 @@ impl Parser {
                 _ => break,
             }
         }
-        
+
         let alias = if self.peek() == Some(Token::As) {
             self.advance();
             match self.advance() {
@@ -445,9 +473,13 @@ impl Parser {
         } else {
             None
         };
-        
+
         self.consume_newline();
-        Stmt::Import { module, items: Some(items), alias }
+        Stmt::Import {
+            module,
+            items: Some(items),
+            alias,
+        }
     }
 
     fn parse_global(&mut self) -> Stmt {
@@ -626,7 +658,15 @@ impl Parser {
     fn parse_comparison(&mut self) -> Expr {
         let mut left = self.parse_addition();
         while let Some(op) = self.get_binary_op() {
-            if op == "==" || op == "!=" || op == ">" || op == "<" || op == ">=" || op == "<=" || op == "in" || op == "is" {
+            if op == "=="
+                || op == "!="
+                || op == ">"
+                || op == "<"
+                || op == ">="
+                || op == "<="
+                || op == "in"
+                || op == "is"
+            {
                 self.advance();
                 let right = self.parse_addition();
                 left = Expr::Compare(Box::new(left), op, Box::new(right));

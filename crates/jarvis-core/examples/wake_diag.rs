@@ -94,7 +94,11 @@ fn main() -> Result<()> {
                     d.score
                         .map(|s| format!("{s:+.3}"))
                         .unwrap_or_else(|| "  —  ".into()),
-                    if hit.is_some() { "СРАБОТАЛО" } else { "" }
+                    if hit.is_some() {
+                        "СРАБОТАЛО"
+                    } else {
+                        ""
+                    }
                 );
             }
         }

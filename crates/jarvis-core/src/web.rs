@@ -419,7 +419,9 @@ pub fn looks_like_factual_question(text: &str) -> bool {
     let t = text.to_lowercase().replace('ё', "е");
     // Вопрос про самого ассистента («почему ты молчишь», «что ты умеешь»,
     // «что тебе нужно») — не поиск.
-    if t.split_whitespace().any(|w| w == "ты" || w == "тебе" || w == "тебя") {
+    if t.split_whitespace()
+        .any(|w| w == "ты" || w == "тебе" || w == "тебя")
+    {
         return false;
     }
     [
@@ -511,7 +513,8 @@ pub fn read_article_target(text: &str) -> Option<String> {
         return None;
     }
     // «Не читай», «перестань читать» — не просьба.
-    if lower.contains("не читай") || lower.contains("перестань") || lower.contains("хватит") {
+    if lower.contains("не читай") || lower.contains("перестань") || lower.contains("хватит")
+    {
         return None;
     }
 
@@ -520,8 +523,7 @@ pub fn read_article_target(text: &str) -> Option<String> {
         let token = token.trim_matches(|c: char| {
             c == '"' || c == '\'' || c == ')' || c == '(' || c == ',' || c == '.' || c == '!'
         });
-        if token.starts_with("http://") || token.starts_with("https://") || token.contains("://")
-        {
+        if token.starts_with("http://") || token.starts_with("https://") || token.contains("://") {
             return Some(token.to_string());
         }
         if token.ends_with(".ru") || token.ends_with(".com") {
@@ -612,8 +614,7 @@ pub fn start_reading(title: &str, text: &str) -> String {
         text: text.to_string(),
         offset: 0,
     });
-    next_article_chunk()
-        .unwrap_or_else(|| "Статья слишком короткая.".to_string())
+    next_article_chunk().unwrap_or_else(|| "Статья слишком короткая.".to_string())
 }
 
 /// Следующий кусок статьи для «читай дальше». None — нечего читать: статья
@@ -784,7 +785,10 @@ mod tests {
             "что ты умеешь",
             "какая погода сегодня",
         ] {
-            assert!(!looks_like_factual_question(phrase), "не факт-вопрос: {phrase}");
+            assert!(
+                !looks_like_factual_question(phrase),
+                "не факт-вопрос: {phrase}"
+            );
         }
     }
 

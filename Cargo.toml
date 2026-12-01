@@ -74,6 +74,9 @@ application-folder-position = { x = 480, y = 190 }
 [dependencies]
 rayon = "1.10"
 gpui-kit = "0.11.0"
+# WGSL-фон: headless wgpu рисует hacker-сцену в RenderImage.
+wgpu = "30.0.1"
+pollster = "0.4"
 # Треугольники для RenderImage (кадр 3D-реактора) — уже в дереве gpui;
 # png/jpeg нужны, чтобы декодировать текстуры, встроенные в GLB.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

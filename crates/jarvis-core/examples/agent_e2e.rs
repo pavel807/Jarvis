@@ -9,7 +9,7 @@
 use anyhow::Result;
 use jarvis_core::platform;
 use jarvis_core::tools::{self, ToolCall, ToolOutcome};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{Sender, channel};
 
 struct Ctx {
     audio_tx: Sender<jarvis_core::tts::AudioMessage>,
@@ -20,7 +20,10 @@ impl Ctx {
     fn new() -> Self {
         let (audio_tx, _) = channel();
         let (events_tx, _) = channel();
-        Self { audio_tx, events_tx }
+        Self {
+            audio_tx,
+            events_tx,
+        }
     }
 
     fn exec(&self, call: ToolCall) -> ToolOutcome {
@@ -35,7 +38,10 @@ struct Report {
 
 impl Report {
     fn new() -> Self {
-        Self { passed: 0, failed: Vec::new() }
+        Self {
+            passed: 0,
+            failed: Vec::new(),
+        }
     }
 
     fn check(&mut self, name: &str, ok: bool, detail: &str) {
@@ -207,11 +213,7 @@ fn main() -> Result<()> {
     let out = ctx.exec(ToolCall::Shell {
         cmd: "false".into(),
     });
-    report.check(
-        "shell false → честный провал",
-        !out.ok,
-        &out.speech,
-    );
+    report.check("shell false → честный провал", !out.ok, &out.speech);
 
     let out = ctx.exec(ToolCall::Shell {
         cmd: "echo ошибка_поток >&2; exit 3".into(),

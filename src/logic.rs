@@ -950,7 +950,8 @@ impl Logic {
                     continue;
                 };
                 if name == "qwen3.5-0.8b"
-                    || name == "omnivoice" || name == "audiocpp"
+                    || name == "omnivoice"
+                    || name == "audiocpp"
                     || name == "gigaam"
                     || name == "uzu"
                 {
@@ -972,7 +973,11 @@ impl Logic {
 
     /// Параметры облачного провайдера: (пресет, адрес, ключ, модель).
     pub fn api_config(&self) -> (String, String, String, String) {
-        let s = self.shared.settings.read().unwrap_or_else(|e| e.into_inner());
+        let s = self
+            .shared
+            .settings
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         (
             s.api_preset.clone(),
             s.api_base_url.clone(),
@@ -1060,7 +1065,11 @@ impl Logic {
 
     /// Кто сейчас отвечает: бэкенд и имя модели (для интерфейса).
     pub fn llm_source(&self) -> (String, String) {
-        let s = self.shared.settings.read().unwrap_or_else(|e| e.into_inner());
+        let s = self
+            .shared
+            .settings
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         (s.llm_backend.clone(), s.llm_model.clone())
     }
 
@@ -1394,10 +1403,7 @@ impl Logic {
             )
             .map(|models| models.into_iter().map(|m| m.id).collect::<Vec<String>>())
             .map_err(|e| format!("{e:#}"));
-            let _ = results.send(LogicResult::ApiModels {
-                preset,
-                result,
-            });
+            let _ = results.send(LogicResult::ApiModels { preset, result });
         });
     }
 

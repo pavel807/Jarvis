@@ -90,10 +90,7 @@ fn parse_header(source: &str, file: &Path) -> (String, String, String) {
         let comment = comment.trim();
         let take = |key: &[&str]| -> Option<String> {
             for k in key {
-                if let Some(rest) = comment
-                    .strip_prefix(k)
-                    .and_then(|r| r.strip_prefix(':'))
-                {
+                if let Some(rest) = comment.strip_prefix(k).and_then(|r| r.strip_prefix(':')) {
                     let v = rest.trim();
                     if !v.is_empty() {
                         return Some(v.to_string());
@@ -121,7 +118,11 @@ fn parse_header(source: &str, file: &Path) -> (String, String, String) {
         } else {
             description
         },
-        if args_hint.is_empty() { "нет".to_string() } else { args_hint },
+        if args_hint.is_empty() {
+            "нет".to_string()
+        } else {
+            args_hint
+        },
     )
 }
 
@@ -163,8 +164,7 @@ fn compile(source: &str, _file: &Path) -> Result<PathBuf, String> {
     }
     let rust_code = spark::codegen::compile_to_string(ast);
     let rs_path = cache.join(format!("{:016x}.rs", source_hash(source)));
-    std::fs::write(&rs_path, &rust_code)
-        .map_err(|e| format!("не записать генерацию: {e}"))?;
+    std::fs::write(&rs_path, &rust_code).map_err(|e| format!("не записать генерацию: {e}"))?;
     let out = std::process::Command::new("rustc")
         .args(["--edition", "2024", "-C", "opt-level=2"])
         .arg(&rs_path)
@@ -400,7 +400,7 @@ pub fn run_binary(binary: &Path, argv: &[String], timeout: std::time::Duration) 
                 speech: None,
                 detail: format!("плагин не запустился: {e}"),
                 timed_out: false,
-            }
+            };
         }
     };
 
@@ -464,7 +464,7 @@ pub fn run_binary(binary: &Path, argv: &[String], timeout: std::time::Duration) 
                     speech: None,
                     detail: format!("ошибка ожидания плагина: {e}"),
                     timed_out: false,
-                }
+                };
             }
         }
     }
@@ -554,8 +554,7 @@ mod tests {
 
     #[test]
     fn argv_from_json_shapes() {
-        let v: serde_json::Value =
-            serde_json::from_str(r#"{"args": ["привет", "мир"]}"#).unwrap();
+        let v: serde_json::Value = serde_json::from_str(r#"{"args": ["привет", "мир"]}"#).unwrap();
         assert_eq!(argv_from(&v), vec!["привет", "мир"]);
         let v: serde_json::Value = serde_json::from_str(r#"{"args": "одно"}"#).unwrap();
         assert_eq!(argv_from(&v), vec!["одно"]);
@@ -572,11 +571,7 @@ mod tests {
             "т = arg(1)\nif т == \"\":\n    say(\"пусто\")\nelse:\n    say(\"привет \" + т)\n",
         )
         .unwrap();
-        let run = run_interpreted(
-            &sk,
-            &["мир".to_string()],
-            std::time::Duration::from_secs(5),
-        );
+        let run = run_interpreted(&sk, &["мир".to_string()], std::time::Duration::from_secs(5));
         assert!(run.ok, "{}", run.detail);
         assert_eq!(run.speech.as_deref(), Some("привет мир"));
         let empty = run_interpreted(&sk, &[], std::time::Duration::from_secs(5));
@@ -588,7 +583,11 @@ mod tests {
         // Настоящий сквозной прогон: исходник → Spark → rustc → запуск.
         let source = "# плагин: тест-плюс\n# описание: складывает два числа\n# аргументы: a, b\n\na = int(arg(1))\nb = int(arg(2))\nsay(str(a + b))\n";
         let binary = compile(source, Path::new("тест-плюс.sk")).expect("компиляция");
-        let run = run_binary(&binary, &["2".into(), "3".into()], std::time::Duration::from_secs(10));
+        let run = run_binary(
+            &binary,
+            &["2".into(), "3".into()],
+            std::time::Duration::from_secs(10),
+        );
         assert!(run.ok, "{}", run.detail);
         assert_eq!(run.speech.as_deref(), Some("5"));
 
@@ -608,7 +607,11 @@ mod tests {
         assert!(run.ok); // сам плагин корректен
 
         // Несуществующий бинарник — честная неудача.
-        let run = run_binary(Path::new("/nonexistent/plugin.bin"), &[], std::time::Duration::from_secs(1));
+        let run = run_binary(
+            Path::new("/nonexistent/plugin.bin"),
+            &[],
+            std::time::Duration::from_secs(1),
+        );
         assert!(!run.ok);
         assert!(run.detail.contains("не запустился"));
     }
@@ -618,5 +621,4 @@ mod tests {
         // До load_all() реестр пуст — spec честно None.
         assert!(spec("plugin_нет_такого").is_none());
     }
-
 }

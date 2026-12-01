@@ -529,11 +529,7 @@ const INS_PENALTY: f32 = 0.15;
 /// Цена совпадения символа — минус его лог-постер (≈ 0.01 при уверенности),
 /// замена — постер + [`SUB_PENALTY`], пропуск символа фразы —
 /// [`DEL_PENALTY`], мусор между символами — [`INS_PENALTY`].
-pub fn match_word_text(
-    decoded: &str,
-    scratch: &mut CtcScratch,
-    word: &str,
-) -> Option<WordMatch> {
+pub fn match_word_text(decoded: &str, scratch: &mut CtcScratch, word: &str) -> Option<WordMatch> {
     // Эталон: «джарвис» и «жарвис» — одна и та же фраза.
     let needle = collapse_zh(&normalize(word));
     if needle.is_empty() {
@@ -796,12 +792,7 @@ fn fuzzy_align(
                 // «jarvis» теперь расходится на ТРИ правки (zh→j, k→v,
                 // j→s) и в бюджет не влезает, то есть ложные срабатывания
                 // на обычных словах не появляются.
-                if e >= 1
-                    && j >= 2
-                    && pat[i - 1] == 'j'
-                    && hay[j - 2] == 'z'
-                    && hay[j - 1] == 'h'
-                {
+                if e >= 1 && j >= 2 && pat[i - 1] == 'j' && hay[j - 2] == 'z' && hay[j - 1] == 'h' {
                     let lp2 = chars.get(j - 2).map(|c| c.1).unwrap_or(0.0);
                     let c = prev_d[pbase1 + j - 2] - lp2 + SUB_PENALTY;
                     if c < best {
@@ -1209,46 +1200,42 @@ impl CtcWakeEngine {
         )
     }
 
-/// Длина окна проверки: сколько звука брать.
-///
-/// После срабатывания окно ограничено тем, что пришло ПОЗЖЕ него: фраза
-/// остаётся в буфере до трёх секунд, и без ограничения она матчилась снова
-/// — второе срабатывание выбрасывало уже начатую команду.
-///
-/// Чистая функция (без self) — её можно проверить без модели.
-fn fresh_window_len(
-    total_samples: usize,
-    fired_at: Option<usize>,
-    want: usize,
-    min_window: usize,
-    max_window: usize,
-    avail: usize,
-) -> Option<usize> {
-    if avail == 0 {
-        return None;
-    }
-    let cap = match fired_at {
-        Some(fired) => {
-            let fresh = total_samples.saturating_sub(fired);
-            // Сразу после срабатывания свежего звука ещё слишком мало:
-            // ждём, вместо того чтобы ловить эхо той же фразы.
-            if fresh < min_window / 2 {
-                return None;
-            }
-            fresh
+    /// Длина окна проверки: сколько звука брать.
+    ///
+    /// После срабатывания окно ограничено тем, что пришло ПОЗЖЕ него: фраза
+    /// остаётся в буфере до трёх секунд, и без ограничения она матчилась снова
+    /// — второе срабатывание выбрасывало уже начатую команду.
+    ///
+    /// Чистая функция (без self) — её можно проверить без модели.
+    fn fresh_window_len(
+        total_samples: usize,
+        fired_at: Option<usize>,
+        want: usize,
+        min_window: usize,
+        max_window: usize,
+        avail: usize,
+    ) -> Option<usize> {
+        if avail == 0 {
+            return None;
         }
-        None => max_window,
-    };
-    let len = want
-        .max(min_window)
-        .min(max_window)
-        .min(avail)
-        .min(cap);
-    if len < min_window / 2 {
-        return None;
+        let cap = match fired_at {
+            Some(fired) => {
+                let fresh = total_samples.saturating_sub(fired);
+                // Сразу после срабатывания свежего звука ещё слишком мало:
+                // ждём, вместо того чтобы ловить эхо той же фразы.
+                if fresh < min_window / 2 {
+                    return None;
+                }
+                fresh
+            }
+            None => max_window,
+        };
+        let len = want.max(min_window).min(max_window).min(avail).min(cap);
+        if len < min_window / 2 {
+            return None;
+        }
+        Some(len)
     }
-    Some(len)
-}
 
     /// Подать кусок потока 16 кГц mono. Возвращает срабатывание либо None.
     pub fn process(&mut self, chunk: &[f32]) -> Option<CtcDetection> {
@@ -1447,7 +1434,11 @@ fn fresh_window_len(
             .iter()
             .map(|(_, s)| *s)
             .fold(f32::NEG_INFINITY, f32::max);
-        let best = if best.is_finite() { best } else { score.unwrap_or_default() };
+        let best = if best.is_finite() {
+            best
+        } else {
+            score.unwrap_or_default()
+        };
         self.recent.clear();
         let decoded = if self.best_decoded.is_empty() {
             diag.decoded.clone()
@@ -1549,10 +1540,7 @@ mod tests {
         let mut scratch = CtcScratch::default();
         let m = match_word_text("сервис", &mut scratch, "jarvis");
         let score = m.as_ref().map(|m| m.score);
-        assert!(
-            score.is_none_or(|s| s < -0.13),
-            "сервис: {score:?}"
-        );
+        assert!(score.is_none_or(|s| s < -0.13), "сервис: {score:?}");
         // «жарвис» (без взрывного «д») — тот же скелет, тоже срабатывает.
         let mut scratch = CtcScratch::default();
         let m = match_word_text("жарвис", &mut scratch, "jarvis");
@@ -1666,8 +1654,7 @@ mod tests {
         assert_eq!(collapse_zh(&normalize("джарвис")), "jarvis");
         // Все три написания находят фразу.
         for hay in ["jarvis", "джарвис", "жарвис", "Джарвис"] {
-            let s = align(hay, "джарвис", -0.02)
-                .unwrap_or_else(|| panic!("декод {hay} не совпал"));
+            let s = align(hay, "джарвис", -0.02).unwrap_or_else(|| panic!("декод {hay} не совпал"));
             assert!(s > -0.5, "счёт {s} для {hay}");
         }
         // «жарви» — обрезанный декод: модель потеряла финальный «с».
@@ -1677,7 +1664,8 @@ mod tests {
     #[test]
     fn ж_не_создаёт_ложных_срабатываний() {
         // Мост «zh» ≡ «j» не должен подставлять обычные слова с «ж».
-        for hay in ["жарко", "жара", "жаркий", "джар", "жаджа", "журнал"] {
+        for hay in ["жарко", "жара", "жаркий", "джар", "жаджа", "журнал"]
+        {
             assert_eq!(
                 align(hay, "джарвис", -0.02),
                 None,

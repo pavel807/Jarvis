@@ -182,13 +182,10 @@ pub fn api_folder_id() -> String {
 /// Scope GigaChat (только пресет gigachat): тип доступа. Физлицу — PERS,
 /// юрлицу — B2B/CORP, поэтому scope живёт в настройках, а не в коде.
 pub fn api_scope() -> String {
-    api_lock(
-        &API_SCOPE,
-        crate::llm::endpoints::GIGACHAT_DEFAULT_SCOPE,
-    )
-    .read()
-    .unwrap_or_else(|e| e.into_inner())
-    .clone()
+    api_lock(&API_SCOPE, crate::llm::endpoints::GIGACHAT_DEFAULT_SCOPE)
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// Задать параметры облачного провайдера (вызывается из `Settings::apply`).
@@ -203,17 +200,24 @@ pub fn set_api_config(
     scope: &str,
 ) -> Result<()> {
     let preset = normalize_preset(preset)?;
-    *api_lock(&API_PRESET, "").write().unwrap_or_else(|e| e.into_inner()) = preset;
-    *api_lock(&API_BASE_URL, "").write().unwrap_or_else(|e| e.into_inner()) = base_url.to_string();
-    *api_lock(&API_KEY, "").write().unwrap_or_else(|e| e.into_inner()) = key.to_string();
-    *api_lock(&API_MODEL, "").write().unwrap_or_else(|e| e.into_inner()) = model.to_string();
-    *api_lock(&API_FOLDER_ID, "").write().unwrap_or_else(|e| e.into_inner()) = folder_id.to_string();
-    *api_lock(
-        &API_SCOPE,
-        crate::llm::endpoints::GIGACHAT_DEFAULT_SCOPE,
-    )
-    .write()
-    .unwrap_or_else(|e| e.into_inner()) = scope.trim().to_string();
+    *api_lock(&API_PRESET, "")
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = preset;
+    *api_lock(&API_BASE_URL, "")
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = base_url.to_string();
+    *api_lock(&API_KEY, "")
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = key.to_string();
+    *api_lock(&API_MODEL, "")
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = model.to_string();
+    *api_lock(&API_FOLDER_ID, "")
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = folder_id.to_string();
+    *api_lock(&API_SCOPE, crate::llm::endpoints::GIGACHAT_DEFAULT_SCOPE)
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = scope.trim().to_string();
     Ok(())
 }
 

@@ -102,16 +102,13 @@ fn main() -> Result<()> {
         println!("   корреляция: {:.4}", num / (da * db).sqrt());
     }
 
-    let stt = Arc::new(Mutex::new(Stt::load_cpu(
-        &jarvis_core::paths::models_dir(),
-    )?));
+    let stt = Arc::new(Mutex::new(
+        Stt::load_cpu(&jarvis_core::paths::models_dir())?,
+    ));
 
     for (name, audio) in [("прямой", &direct), ("через 48k", &mic)] {
         let (fired, decodes, scores) = run(&stt, &word, audio);
-        println!(
-            "\n🧪 {name}: сработало = {fired}, окон = {}",
-            decodes.len()
-        );
+        println!("\n🧪 {name}: сработало = {fired}, окон = {}", decodes.len());
         for (i, (d, s)) in decodes.iter().zip(scores.iter()).enumerate() {
             if s.is_some() || !d.is_empty() {
                 println!(

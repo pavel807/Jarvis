@@ -72,7 +72,10 @@ impl WakeEngine {
     /// Признано ли совпадение допустимым (звуковое совпадение или одна
     /// правка с совпавшей первой согласной).
     pub fn admissible(&self) -> bool {
-        self.inner.last_diag().map(|d| d.admissible).unwrap_or(false)
+        self.inner
+            .last_diag()
+            .map(|d| d.admissible)
+            .unwrap_or(false)
     }
 
     /// Фраза-активация (как в настройках, по-русски).
@@ -89,7 +92,11 @@ impl WakeEngine {
                 diag.decoded,
                 diag.score,
                 diag.edits,
-                if diag.admissible { "допустимо" } else { "не допустимо" },
+                if diag.admissible {
+                    "допустимо"
+                } else {
+                    "не допустимо"
+                },
                 diag.hits,
                 diag.min_hits
             ),

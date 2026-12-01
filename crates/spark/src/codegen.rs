@@ -19,7 +19,6 @@ pub struct Ctx {
 }
 
 pub fn compile_to_string(ast: Vec<Stmt>) -> String {
-
     // Прелюдия самодостаточна (свои use) — отдельный заголовок не нужен.
     let mut rust_code = String::new();
 
@@ -98,7 +97,10 @@ pub fn compile_to_binary(ast: Vec<Stmt>, output: &str, opt_level: i32) -> Result
 
     match out {
         Ok(o) if o.status.success() => {
-            println!("✅ Spark скомпилировался в: {} (opt-level={})", output, opt_level);
+            println!(
+                "✅ Spark скомпилировался в: {} (opt-level={})",
+                output, opt_level
+            );
             Ok(())
         }
         Ok(o) => Err(String::from_utf8_lossy(&o.stderr).into_owned()),
@@ -129,7 +131,12 @@ fn gen_stmt(stmt: Stmt, ctx: &Ctx) -> String {
         Stmt::Print(expr) => {
             format!("    println!(\"{{}}\", {});\n", gen_expr(expr, ctx))
         }
-        Stmt::If { condition, then_branch, elif_branches, else_branch } => {
+        Stmt::If {
+            condition,
+            then_branch,
+            elif_branches,
+            else_branch,
+        } => {
             let mut code = format!("    if {} {{\n", gen_expr(condition, ctx));
             for s in then_branch {
                 code.push_str(&indent_stmt(&gen_stmt(s, ctx)));
@@ -160,7 +167,12 @@ fn gen_stmt(stmt: Stmt, ctx: &Ctx) -> String {
             code.push_str("    }\n");
             code
         }
-        Stmt::For { var, iter, body, else_body } => {
+        Stmt::For {
+            var,
+            iter,
+            body,
+            else_body,
+        } => {
             let iter_str = gen_expr(iter.clone(), ctx);
             // Коллекция для for: литерал массива/кортежа, переменная,
             // помеченная как коллекция (`items = [...]`), или выражение,
@@ -198,17 +210,28 @@ fn gen_stmt(stmt: Stmt, ctx: &Ctx) -> String {
             code.push_str("}\n");
             code
         }
-        Stmt::Class { name, bases: _, body } => {
+        Stmt::Class {
+            name,
+            bases: _,
+            body,
+        } => {
             let mut struct_code = format!("struct {} {{\n", name);
             let mut impl_code = format!("impl {} {{\n", name);
             let mut has_new = false;
-            
+
             for stmt in body {
                 match stmt {
-                    Stmt::Def { name: func_name, args, body: func_body } => {
+                    Stmt::Def {
+                        name: func_name,
+                        args,
+                        body: func_body,
+                    } => {
                         if func_name == name {
                             let params: Vec<String> = args.iter().map(|(s, _)| s.clone()).collect();
-                            impl_code.push_str(&format!("    pub fn new({}) -> Self {{\n", params.join(", ")));
+                            impl_code.push_str(&format!(
+                                "    pub fn new({}) -> Self {{\n",
+                                params.join(", ")
+                            ));
                             for s in func_body {
                                 impl_code.push_str(&gen_stmt(s, ctx));
                             }
@@ -216,7 +239,11 @@ fn gen_stmt(stmt: Stmt, ctx: &Ctx) -> String {
                             has_new = true;
                         } else {
                             let params: Vec<String> = args.iter().map(|(s, _)| s.clone()).collect();
-                            impl_code.push_str(&format!("    pub fn {}({}) {{\n", func_name, params.join(", ")));
+                            impl_code.push_str(&format!(
+                                "    pub fn {}({}) {{\n",
+                                func_name,
+                                params.join(", ")
+                            ));
                             for s in func_body {
                                 impl_code.push_str(&gen_stmt(s, ctx));
                             }
@@ -229,29 +256,35 @@ fn gen_stmt(stmt: Stmt, ctx: &Ctx) -> String {
                     _ => {}
                 }
             }
-            
+
             if !has_new {
                 impl_code.push_str(&format!("    pub fn new() -> Self {{\n",));
                 impl_code.push_str(&format!("        {} {{ }}\n", name));
                 impl_code.push_str("    }\n");
             }
-            
+
             struct_code.push_str("}\n\n");
             impl_code.push_str("}\n");
-            
+
             struct_code + &impl_code
         }
-        Stmt::Try { body, except_branches, else_branch, finally_body } => {
+        Stmt::Try {
+            body,
+            except_branches,
+            else_branch,
+            finally_body,
+        } => {
             let mut code = String::new();
             code.push_str("    {\n");
-            
+
             for s in body {
                 code.push_str(&gen_stmt(s, ctx));
             }
-            
+
             if !except_branches.is_empty() {
                 for (exc_type, alias, exc_body) in except_branches {
-                    let _type_str = exc_type.unwrap_or_else(|| "Box<dyn std::error::Error>".to_string());
+                    let _type_str =
+                        exc_type.unwrap_or_else(|| "Box<dyn std::error::Error>".to_string());
                     let alias_str = alias.unwrap_or_else(|| "e".to_string());
                     code.push_str(&format!("    }}\n    Err({}) => {{\n", alias_str));
                     for s in exc_body {
@@ -260,7 +293,7 @@ fn gen_stmt(stmt: Stmt, ctx: &Ctx) -> String {
                     code.push_str("    }\n");
                 }
             }
-            
+
             if let Some(else_stmts) = else_branch {
                 code.push_str("    Ok(_) => {\n");
                 for s in else_stmts {
@@ -268,13 +301,13 @@ fn gen_stmt(stmt: Stmt, ctx: &Ctx) -> String {
                 }
                 code.push_str("    }\n");
             }
-            
+
             if let Some(finally_stmts) = finally_body {
                 for s in finally_stmts {
                     code.push_str(&gen_stmt(s, ctx));
                 }
             }
-            
+
             code.push_str("    }\n");
             code
         }
@@ -287,7 +320,11 @@ fn gen_stmt(stmt: Stmt, ctx: &Ctx) -> String {
         }
         Stmt::Assert(cond, msg) => {
             if let Some(m) = msg {
-                format!("    assert!({}, \"{{}}\", {});\n", gen_expr(cond, ctx), gen_expr(m, ctx))
+                format!(
+                    "    assert!({}, \"{{}}\", {});\n",
+                    gen_expr(cond, ctx),
+                    gen_expr(m, ctx)
+                )
             } else {
                 format!("    assert!({});\n", gen_expr(cond, ctx))
             }
@@ -297,8 +334,10 @@ fn gen_stmt(stmt: Stmt, ctx: &Ctx) -> String {
                 let expr_str = gen_expr(e, ctx);
                 if !expr_str.contains('=') {
                     // Def'ы Spark возвращают String: &str/число приводим.
-                    if expr_str.starts_with('"') || expr_str.ends_with(".to_string()")
-                        || expr_str.starts_with("format!") || expr_str.starts_with("String::")
+                    if expr_str.starts_with('"')
+                        || expr_str.ends_with(".to_string()")
+                        || expr_str.starts_with("format!")
+                        || expr_str.starts_with("String::")
                     {
                         format!("    {}\n", expr_str)
                     } else {
@@ -320,7 +359,11 @@ fn gen_stmt(stmt: Stmt, ctx: &Ctx) -> String {
         Stmt::Nonlocal(vars) => {
             format!("    // nonlocal {}\n", vars.join(", "))
         }
-        Stmt::Import { module, items, alias } => {
+        Stmt::Import {
+            module,
+            items,
+            alias,
+        } => {
             if let Some(a) = alias {
                 format!("    // import {} as {}\n", module, a)
             } else if let Some(items) = items {
@@ -343,7 +386,6 @@ fn gen_stmt(stmt: Stmt, ctx: &Ctx) -> String {
     }
 }
 
-
 /// Системные built-ins плагинов: имена в Spark → функции прелюдии.
 fn builtin(fname: &str, args: &[String]) -> Option<String> {
     let call = |n: &str| {
@@ -364,7 +406,9 @@ fn builtin(fname: &str, args: &[String]) -> Option<String> {
         "say" | "сказать" => Some(call("spark_say")),
         // ── Автоматизация ОС, аналог AutoHotkey (v0.3) ──
         "send_hotkey" | "сочетание" | "хоткей" => Some(call("spark_send_hotkey")),
-        "type_text" | "напечатать" | "напечатать_текст" => Some(call("spark_type_text")),
+        "type_text" | "напечатать" | "напечатать_текст" => {
+            Some(call("spark_type_text"))
+        }
         "mouse_click" | "клик" => Some(call("spark_mouse_click")),
         "mouse_right_click" | "правый_клик" => Some(call("spark_mouse_right_click")),
         "mouse_move" | "движение_мыши" => Some(call("spark_mouse_move")),
@@ -374,7 +418,9 @@ fn builtin(fname: &str, args: &[String]) -> Option<String> {
         "window_close" | "закрыть_окно" => Some(call("spark_window_close")),
         "window_minimize" | "свернуть_окно" => Some(call("spark_window_minimize")),
         "window_maximize" | "развернуть_окно" => Some(call("spark_window_maximize")),
-        "window_move_desktop" | "перенести_окно" => Some(call("spark_window_move_desktop")),
+        "window_move_desktop" | "перенести_окно" => {
+            Some(call("spark_window_move_desktop"))
+        }
         "desktop_switch" | "стол" => Some(call("spark_desktop_switch")),
         "desktop_next" | "следующий_стол" => Some(call("spark_desktop_next")),
         "desktop_prev" | "предыдущий_стол" => Some(call("spark_desktop_prev")),
@@ -395,9 +441,10 @@ fn builtin(fname: &str, args: &[String]) -> Option<String> {
         "str" if !args.is_empty() => Some(format!("format!(\"{{}}\", {})", args[0])),
         // int(x) — аргументы плагина приходят строками, арифметика
         // требует числа. Нечисло → 0 (плагин сам решает, что с этим делать).
-        "int" if !args.is_empty() => {
-            Some(format!("({}.to_string().parse::<i64>().unwrap_or(0))", args[0]))
-        }
+        "int" if !args.is_empty() => Some(format!(
+            "({}.to_string().parse::<i64>().unwrap_or(0))",
+            args[0]
+        )),
         _ => None,
     }
 }
@@ -412,7 +459,12 @@ fn collect_vecs(stmts: &[Stmt], out: &mut HashSet<String>) {
                     out.insert(target.clone());
                 }
             }
-            Stmt::If { then_branch, elif_branches, else_branch, .. } => {
+            Stmt::If {
+                then_branch,
+                elif_branches,
+                else_branch,
+                ..
+            } => {
                 collect_vecs(then_branch, out);
                 for (_, body) in elif_branches {
                     collect_vecs(body, out);
@@ -452,8 +504,15 @@ fn gen_expr(expr: Expr, ctx: &Ctx) -> String {
             format!("({})", parts.join(", "))
         }
         Expr::Dict(pairs) => {
-            let parts: Vec<String> = pairs.iter()
-                .map(|(k, v)| format!("{} => {}", gen_expr(k.clone(), ctx), gen_expr(v.clone(), ctx)))
+            let parts: Vec<String> = pairs
+                .iter()
+                .map(|(k, v)| {
+                    format!(
+                        "{} => {}",
+                        gen_expr(k.clone(), ctx),
+                        gen_expr(v.clone(), ctx)
+                    )
+                })
                 .collect();
             format!("std::collections::HashMap::from([{}])", parts.join(", "))
         }
@@ -467,10 +526,10 @@ fn gen_expr(expr: Expr, ctx: &Ctx) -> String {
                 let r = gen_expr(*right, ctx);
                 // Строковый контекст: литерал или то, что уже String
                 // (вызовы Spark-функций кодоген оборачивает в .to_string()).
-                let l_str = l.starts_with('"') || l.ends_with(".to_string()")
-                    || l.starts_with("format!(");
-                let r_str = r.starts_with('"') || r.ends_with(".to_string()")
-                    || r.starts_with("format!(");
+                let l_str =
+                    l.starts_with('"') || l.ends_with(".to_string()") || l.starts_with("format!(");
+                let r_str =
+                    r.starts_with('"') || r.ends_with(".to_string()") || r.starts_with("format!(");
                 if l_str || r_str {
                     format!("format!(\"{{}}{{}}\", {}, {})", l, r)
                 } else {
@@ -486,7 +545,12 @@ fn gen_expr(expr: Expr, ctx: &Ctx) -> String {
                         gen_expr(*right, ctx),
                         gen_expr(*left, ctx)
                     ),
-                    _ => format!("({} {} {})", gen_expr(*left, ctx), op, gen_expr(*right, ctx)),
+                    _ => format!(
+                        "({} {} {})",
+                        gen_expr(*left, ctx),
+                        op,
+                        gen_expr(*right, ctx)
+                    ),
                 }
             }
         }
@@ -498,12 +562,21 @@ fn gen_expr(expr: Expr, ctx: &Ctx) -> String {
             }
         }
         Expr::Compare(left, op, right) => {
-            format!("({} {} {})", gen_expr(*left, ctx), op, gen_expr(*right, ctx))
+            format!(
+                "({} {} {})",
+                gen_expr(*left, ctx),
+                op,
+                gen_expr(*right, ctx)
+            )
         }
         Expr::Index { array, index } => {
             format!("{}[{}]", gen_expr(*array, ctx), gen_expr(*index, ctx))
         }
-        Expr::MethodCall { receiver, method, args } => {
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+        } => {
             let recv = gen_expr(*receiver, ctx);
             let a: Vec<String> = args.iter().map(|x| gen_expr(x.clone(), ctx)).collect();
             // Питоновские строковые методы → Rust; неизвестные — как есть
@@ -519,18 +592,21 @@ fn gen_expr(expr: Expr, ctx: &Ctx) -> String {
                 "startswith" if a.len() == 1 => format!("{recv}.starts_with({})", a[0]),
                 "endswith" if a.len() == 1 => format!("{recv}.ends_with({})", a[0]),
                 "split" if a.len() == 1 => format!(
-                    "{recv}.split({}).map(|s| s.to_string()).collect::<Vec<String>>()", a[0]),
+                    "{recv}.split({}).map(|s| s.to_string()).collect::<Vec<String>>()",
+                    a[0]
+                ),
                 "join" if a.len() == 1 => format!("{}.join(&{})", a[0], recv),
                 "len" => format!("{recv}.chars().count()"),
-                "find" | "index" if a.len() == 1 => format!(
-                    "{recv}.find({}).map(|i| i as i64).unwrap_or(-1)", a[0]),
+                "find" | "index" if a.len() == 1 => {
+                    format!("{recv}.find({}).map(|i| i as i64).unwrap_or(-1)", a[0])
+                }
                 _ => format!("{}.{}({})", recv, method, a.join(", ")),
             }
         }
         Expr::Call { func, args } => {
             let fname = gen_expr(*func, ctx);
             let args_str: Vec<String> = args.iter().map(|a| gen_expr(a.clone(), ctx)).collect();
-            
+
             if fname == "print" {
                 if args_str.is_empty() {
                     "()".to_string()

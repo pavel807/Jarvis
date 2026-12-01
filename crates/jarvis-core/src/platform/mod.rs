@@ -61,11 +61,11 @@ pub enum WindowControlOutcome {
     Ambiguous(Vec<WindowTarget>),
 }
 
-pub mod shell;
 pub mod desktop;
 /// OCR чтения экрана (Windows Media.Ocr через PowerShell). Логика разбора
 /// вывода чистая и тестируется на любой ОС; сам запуск — только Windows.
 pub mod ocr;
+pub mod shell;
 
 // =========================================================================
 // Словарь русских названий приложений
@@ -171,9 +171,16 @@ pub(crate) fn tab_action_via_hotkey(verb: &str, title: &dyn Fn() -> Option<Strin
 /// `terminal_app_name`).
 pub fn is_terminal_request(name: &str) -> bool {
     let c = crate::text::compact_name(name);
-    ["терминал", "терминалл", "консоль", "команднаястрока", "shell", "шэл"]
-        .iter()
-        .any(|k| c.contains(k))
+    [
+        "терминал",
+        "терминалл",
+        "консоль",
+        "команднаястрока",
+        "shell",
+        "шэл",
+    ]
+    .iter()
+    .any(|k| c.contains(k))
 }
 
 /// Первый установленный эмулятор терминала из известного списка. Порядок —
@@ -202,9 +209,24 @@ pub fn terminal_app_name(installed: &[String], category_terminals: &[String]) ->
     // известные имена эмуляторов. Нормализация: «GNOME Terminal» и
     // «gnome-terminal» — одно и то же, дефисы и пробелы не различаем.
     const CANDIDATES: &[&str] = &[
-        "foot", "ghostty", "kitty", "alacritty", "wezterm", "terminal", "iterm",
-        "konsole", "gnome-terminal", "xfce4-terminal", "tilix", "terminator",
-        "qterminal", "lxterminal", "xterm", "warp", "st", "urxvt",
+        "foot",
+        "ghostty",
+        "kitty",
+        "alacritty",
+        "wezterm",
+        "terminal",
+        "iterm",
+        "konsole",
+        "gnome-terminal",
+        "xfce4-terminal",
+        "tilix",
+        "terminator",
+        "qterminal",
+        "lxterminal",
+        "xterm",
+        "warp",
+        "st",
+        "urxvt",
     ];
     let norm = |n: &str| n.to_lowercase().replace(['-', '_'], " ");
     for cand in CANDIDATES {
@@ -214,7 +236,10 @@ pub fn terminal_app_name(installed: &[String], category_terminals: &[String]) ->
     }
     for cand in CANDIDATES {
         let cand = cand.replace('-', " ");
-        if let Some(hit) = installed.iter().find(|n| !is_aux(n) && norm(n).contains(&cand)) {
+        if let Some(hit) = installed
+            .iter()
+            .find(|n| !is_aux(n) && norm(n).contains(&cand))
+        {
             return Some(hit.clone());
         }
     }
@@ -443,9 +468,9 @@ pub fn fuzzy_app_match(want: &str, candidates: &[String]) -> Option<String> {
             let sim = token_sim(wt, &app_tokens);
             if sim >= 0.6
                 || (wt.len() >= 4
-                    && app_tokens.iter().any(|at| {
-                        at.starts_with(wt.as_str()) || wt.starts_with(at.as_str())
-                    }))
+                    && app_tokens
+                        .iter()
+                        .any(|at| at.starts_with(wt.as_str()) || wt.starts_with(at.as_str())))
             {
                 hits += 1;
             }
@@ -636,7 +661,13 @@ mod alias_tests {
     fn firefox_stt_garbles_resolve() {
         // STT искажает «Firefox» по-разному: все частые варианты должны
         // находить приложение, а не уезжать в выдуманный инструмент.
-        for said in ["файрфокс", "фаер фокс", "файт фокс", "файерфокс", "файрофокс"] {
+        for said in [
+            "файрфокс",
+            "фаер фокс",
+            "файт фокс",
+            "файерфокс",
+            "файрофокс",
+        ] {
             assert_eq!(alias(said), Some("Firefox"), "алиас для «{said}» потерян");
         }
     }
@@ -735,7 +766,11 @@ mod terminal_tests {
         assert_eq!(
             terminal_app_name(
                 &[],
-                &["Foot Server".to_string(), "Foot client".to_string(), "Foot".to_string()],
+                &[
+                    "Foot Server".to_string(),
+                    "Foot client".to_string(),
+                    "Foot".to_string()
+                ],
             ),
             Some("Foot".to_string()),
             "демон и клиент выкинуты, основной — самый короткий"

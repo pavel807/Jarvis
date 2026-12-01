@@ -42,7 +42,14 @@ fn target_os_arch() -> (&'static str, &'static str) {
     let (os, arch) = if target.contains("windows") {
         ("windows", "x86_64")
     } else if target.contains("darwin") {
-        ("macos", if target.contains("aarch64") { "aarch64" } else { "x86_64" })
+        (
+            "macos",
+            if target.contains("aarch64") {
+                "aarch64"
+            } else {
+                "x86_64"
+            },
+        )
     } else if target.contains("aarch64") {
         ("linux", "aarch64")
     } else {
@@ -248,7 +255,10 @@ fn main() {
             let _ = std::fs::copy(variant, &dst);
             let examples = profile_dir.join("examples");
             if examples.is_dir() {
-                let _ = std::fs::copy(variant, examples.join(variant.file_name().unwrap_or_default()));
+                let _ = std::fs::copy(
+                    variant,
+                    examples.join(variant.file_name().unwrap_or_default()),
+                );
             }
             println!("cargo:rerun-if-changed={}", variant.display());
         }

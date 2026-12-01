@@ -16,10 +16,10 @@
 //! Так модель не обязана угадывать точное имя: она говорит «кликни 12» или
 //! «кликни кнопку “Настройки”», а нечёткое совпадение делает остальное.
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 
 use super::elements::{Element, ScreenSnapshot};
-use super::{normalize_role, ELEMENT_ROLES};
+use super::{ELEMENT_ROLES, normalize_role};
 
 /// Снимок экрана: активное приложение и элементы управления.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -278,10 +278,7 @@ pub fn window_clause(window: Option<&str>) -> String {
 /// `menu item "Сохранить" of menu 1 of menu bar item "Файл" of menu bar 1`.
 pub fn menu_chain(path: &[&str]) -> Result<String> {
     if path.is_empty() || path.len() > 3 {
-        return Err(anyhow!(
-            "путь меню: 1–3 пункта, получено {}",
-            path.len()
-        ));
+        return Err(anyhow!("путь меню: 1–3 пункта, получено {}", path.len()));
     }
     let mut chain = format!("menu bar item \"{}\" of menu bar 1", esc(path[0]));
     for part in path.iter().skip(1) {
@@ -305,9 +302,9 @@ pub fn ax_role(raw: &str) -> &'static str {
         "AXStaticText" | "AXText" => "static text",
         "AXCell" | "AXRow" | "AXOutlineRow" => "list item",
         "AXTabButton" => "tab",
-        "AXGroup" | "AXScrollArea" | "AXTable" | "AXOutline" | "AXToolbar" | "AXWindow" | "AXSheet"
-        | "AXScrollBar" | "AXSplitGroup" | "AXBrowser" | "AXCollectionView" | "AXLayoutArea"
-        | "AXApplication" => "",
+        "AXGroup" | "AXScrollArea" | "AXTable" | "AXOutline" | "AXToolbar" | "AXWindow"
+        | "AXSheet" | "AXScrollBar" | "AXSplitGroup" | "AXBrowser" | "AXCollectionView"
+        | "AXLayoutArea" | "AXApplication" => "",
         _ => "",
     }
 }
@@ -389,7 +386,10 @@ pub fn parse_snapshot(raw: &str, app: &str) -> ScreenSnapshot {
         let mut parts = line.split('\t');
         match parts.next() {
             Some("W") => {
-                let idx = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(1);
+                let idx = parts
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(1);
                 let title = parts.next().unwrap_or("").trim().to_string();
                 if idx == 1 {
                     window = title;
@@ -404,7 +404,10 @@ pub fn parse_snapshot(raw: &str, app: &str) -> ScreenSnapshot {
                 let name = parts.next().unwrap_or("").trim().to_string();
                 let description = parts.next().unwrap_or("").trim().to_string();
                 let value = parts.next().unwrap_or("").trim().to_string();
-                let win = parts.next().and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(1);
+                let win = parts
+                    .next()
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .unwrap_or(1);
                 let role = ax_role(&raw_role);
                 if role.is_empty() {
                     continue;
@@ -502,11 +505,7 @@ pub fn click_element(
     let snapshot = collect(app)?;
     let target = pick(&snapshot, &role, name, window)?;
     act_on(&snapshot.elements, &target, "press", "")?;
-    Ok(format!(
-        "нажато: {} «{}»",
-        target.role,
-        target.label()
-    ))
+    Ok(format!("нажато: {} «{}»", target.role, target.label()))
 }
 
 /// Выбрать элемент из снимка: сначала точное имя, потом нечёткое.
@@ -537,7 +536,11 @@ fn pick(
             .collect();
     }
     let want = super::elements::strip_role_words(name);
-    let want = if want.trim().is_empty() { name } else { want.as_str() };
+    let want = if want.trim().is_empty() {
+        name
+    } else {
+        want.as_str()
+    };
     let mut scored: Vec<(u32, &Element)> = candidates
         .iter()
         .map(|el| (super::elements::score_element(el, want), *el))

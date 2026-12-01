@@ -58,7 +58,11 @@ pub fn markdown_to_speech(input: &str) -> String {
         }
 
         // Горизонтальная линия — пропуск.
-        if trimmed.len() >= 3 && trimmed.chars().all(|c| matches!(c, '-' | '=' | '*' | '_' | ' ')) {
+        if trimmed.len() >= 3
+            && trimmed
+                .chars()
+                .all(|c| matches!(c, '-' | '=' | '*' | '_' | ' '))
+        {
             continue;
         }
 
@@ -222,7 +226,11 @@ fn inline_markdown(s: &str) -> String {
         i += 1;
     }
     // Остаточные одиночные '`' и '*': подчистить, чтобы не читались.
-    out.trim().replace('`', "").replace('*', "").trim().to_string()
+    out.trim()
+        .replace('`', "")
+        .replace('*', "")
+        .trim()
+        .to_string()
 }
 
 /// Текст ссылки/картинки: возвращает (текст, индекс после закрывающей скобки).

@@ -37,7 +37,8 @@ impl Channel {
     /// сообщение уходила бы в «Сообщения» мимо Telegram.
     pub fn from_words(text: &str) -> Option<Channel> {
         let lower = text.to_lowercase();
-        if lower.contains("телеграм") || lower.contains("telegram") || lower.contains("тг ") {
+        if lower.contains("телеграм") || lower.contains("telegram") || lower.contains("тг ")
+        {
             Some(Channel::Telegram)
         } else if lower.contains("мессендж")
             || lower.contains("imessage")
@@ -129,8 +130,16 @@ pub struct SendRequest {
 
 /// Глаголы отправки.
 const SEND_VERBS: &[&str] = &[
-    "напиши", "напишите", "напиши-ка", "отправь", "отправьте", "отправ", "сообщи", "сообщите",
-    "перешли", "перешлите",
+    "напиши",
+    "напишите",
+    "напиши-ка",
+    "отправь",
+    "отправьте",
+    "отправ",
+    "сообщи",
+    "сообщите",
+    "перешли",
+    "перешлите",
 ];
 
 /// Слова-объекты: за ними идут детали («напиши сообщение Вове»).
@@ -156,8 +165,19 @@ const TEXT_MARKERS: &[&str] = &["что", "чтобы", "про", "текст", 
 
 /// Общие слова вместо имени: «другу», «коллеге» — имя ещё не названо.
 const GENERIC_RECIPIENTS: &[&str] = &[
-    "друг", "другу", "друзьям", "коллега", "коллеге", "кому", "всем", "все", "ему", "ей", "им",
-    "человек", "человеку",
+    "друг",
+    "другу",
+    "друзьям",
+    "коллега",
+    "коллеге",
+    "кому",
+    "всем",
+    "все",
+    "ему",
+    "ей",
+    "им",
+    "человек",
+    "человеку",
 ];
 
 /// Родственники в косвенных падежах: «маме» → «мама».
@@ -248,9 +268,17 @@ fn looks_like_message(text: &str, contact: Option<&str>) -> bool {
         return true;
     }
     let lower = text.to_lowercase();
-    ["сообщени", "письм", "поздрав", "смс", "sms", "imessage", "аймес"]
-        .iter()
-        .any(|w| lower.contains(w))
+    [
+        "сообщени",
+        "письм",
+        "поздрав",
+        "смс",
+        "sms",
+        "imessage",
+        "аймес",
+    ]
+    .iter()
+    .any(|w| lower.contains(w))
 }
 
 /// Похоже ли значение на имя получателя.
@@ -426,8 +454,7 @@ fn cut_words(text: &str, words: &[(usize, &str)], index: usize) -> String {
 pub fn strip_case(word: &str) -> String {
     // Только падежные окончания: именительный не трогаем («Маша» → «Маша»).
     const ENDINGS: &[&str] = &[
-        "ому", "ему", "ами", "ями", "ой", "ей", "ий", "ый", "ом", "ем", "ах", "ях", "у", "ю",
-        "е",
+        "ому", "ему", "ами", "ями", "ой", "ей", "ий", "ый", "ом", "ем", "ах", "ях", "у", "ю", "е",
     ];
     for ending in ENDINGS {
         // Слово должно быть заметно длиннее окончания: иначе срезается
@@ -456,11 +483,7 @@ fn same_lemma(a: &str, b: &str) -> bool {
     }
     let ac: Vec<char> = a.chars().collect();
     let bc: Vec<char> = b.chars().collect();
-    let common = ac
-        .iter()
-        .zip(bc.iter())
-        .take_while(|(x, y)| x == y)
-        .count();
+    let common = ac.iter().zip(bc.iter()).take_while(|(x, y)| x == y).count();
     // Слишком короткое общее начало — это разные слова, а не падеж.
     if common < 3 {
         return false;
@@ -689,7 +712,10 @@ fn known_names(channel: Option<Channel>) -> Vec<String> {
         .as_ref()
         .is_some_and(|(at, _)| at.elapsed() < CONTACTS_TTL);
     if !fresh {
-        let telegram: Vec<String> = crate::telegram::contacts().into_iter().map(|(n, _)| n).collect();
+        let telegram: Vec<String> = crate::telegram::contacts()
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
         let messages = crate::platform::known_contacts();
         let mut lists: [Vec<String>; 3] = std::array::from_fn(|_| Vec::new());
         lists[0] = telegram.clone();
@@ -726,8 +752,23 @@ fn looks_like_address(name: &str) -> bool {
 fn looks_like_question(text: &str) -> bool {
     const FILLERS: &[&str] = &["а", "ну", "и", "так", "то", "вот"];
     const QUESTION_WORDS: &[&str] = &[
-        "что", "как", "почему", "зачем", "где", "кто", "когда", "сколько", "какой",
-        "какая", "какие", "какое", "чей", "чья", "чьё", "выключи", "включи",
+        "что",
+        "как",
+        "почему",
+        "зачем",
+        "где",
+        "кто",
+        "когда",
+        "сколько",
+        "какой",
+        "какая",
+        "какие",
+        "какое",
+        "чей",
+        "чья",
+        "чьё",
+        "выключи",
+        "включи",
     ];
     let lower = text.trim().to_lowercase();
     let mut words = lower.split_whitespace();
@@ -822,9 +863,19 @@ pub fn clear() {
 /// Отмена отправки по словам.
 fn is_cancel(text: &str) -> bool {
     let lower = text.trim().to_lowercase();
-    ["отмена", "отмени", "отменяй", "не надо", "не отправляй", "не отправь", "забудь", "забей", "стоп"]
-        .iter()
-        .any(|w| lower.contains(w))
+    [
+        "отмена",
+        "отмени",
+        "отменяй",
+        "не надо",
+        "не отправляй",
+        "не отправь",
+        "забудь",
+        "забей",
+        "стоп",
+    ]
+    .iter()
+    .any(|w| lower.contains(w))
 }
 
 /// Принять реплику пользователя в ответ на уточнение.
@@ -834,9 +885,7 @@ pub fn accept(text: &str) -> Reply {
         return Reply::NotPending;
     }
     let mut guard = lock_slot();
-    let expired = guard
-        .as_ref()
-        .is_some_and(|p| p.created.elapsed() >= TTL);
+    let expired = guard.as_ref().is_some_and(|p| p.created.elapsed() >= TTL);
     if expired {
         guard.take();
         return Reply::NotPending;
@@ -896,9 +945,7 @@ pub fn accept(text: &str) -> Reply {
 /// вариантов. Возвращает false, если отправка уже не ждёт (окно истекло).
 pub fn set_contact(name: &str) -> bool {
     let mut guard = lock_slot();
-    let expired = guard
-        .as_ref()
-        .is_some_and(|p| p.created.elapsed() >= TTL);
+    let expired = guard.as_ref().is_some_and(|p| p.created.elapsed() >= TTL);
     if expired {
         guard.take();
         return false;
@@ -942,9 +989,8 @@ pub fn send(channel: Option<Channel>, contact: &str, text: &str) -> Result<Strin
             {
                 match crate::platform::send_message(contact, text) {
                     Ok(msg) => Ok(msg),
-                    Err(mac_err) => crate::telegram::send_to_contact(contact, text).map_err(|tg| {
-                        format!("{mac_err}. Telegram тоже не получилось: {tg}")
-                    }),
+                    Err(mac_err) => crate::telegram::send_to_contact(contact, text)
+                        .map_err(|tg| format!("{mac_err}. Telegram тоже не получилось: {tg}")),
                 }
             }
             #[cfg(not(target_os = "macos"))]
@@ -1019,7 +1065,10 @@ mod tests {
     fn contact_is_found_in_a_declined_case() {
         let names = vec!["Мама".to_string(), "Вова Афанасьев".to_string()];
         // «маме» — это «Мама»: имя то же, отличается только окончание.
-        assert_eq!(match_contacts("маме", names.clone()), vec!["Мама".to_string()]);
+        assert_eq!(
+            match_contacts("маме", names.clone()),
+            vec!["Мама".to_string()]
+        );
         // «Вове» — это «Вова Афанасьев».
         assert_eq!(
             match_contacts("Вове", names),
@@ -1076,9 +1125,15 @@ mod tests {
             Some("Пётр Сидоров")
         );
         // «Иван» — это «Иван Петров», но не «Иванова Мария».
-        assert_eq!(match_contact("Иван", names.iter().copied()), Some("Иван Петров"));
+        assert_eq!(
+            match_contact("Иван", names.iter().copied()),
+            Some("Иван Петров")
+        );
         // Падеж убран: «Ивану» → «Иван».
-        assert_eq!(match_contact("Ивану", names.iter().copied()), Some("Иван Петров"));
+        assert_eq!(
+            match_contact("Ивану", names.iter().copied()),
+            Some("Иван Петров")
+        );
         // Нет похожего — не отправляем никому.
         assert_eq!(match_contact("Мария", names.iter().copied()), None);
         assert_eq!(match_contact("", names.iter().copied()), None);

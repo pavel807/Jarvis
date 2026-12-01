@@ -21,7 +21,10 @@ fn main() {
 
     println!("\n— запрос поиска —");
     for (p, trig) in [
-        ("найди в интернете python tutorial", vec!["найди".to_string()]),
+        (
+            "найди в интернете python tutorial",
+            vec!["найди".to_string()],
+        ),
         ("погугли лучшие места в москве", vec!["погугли".to_string()]),
         ("открой поиск котики", vec!["поиск".to_string()]),
     ] {

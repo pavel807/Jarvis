@@ -179,8 +179,21 @@ fn is_multi_intent(phrase: &str) -> bool {
 
 /// Вежливость и заполняющие слова: они не отличают команды.
 const TOKEN_STOP: &[&str] = &[
-    "пожалуйста", "давай", "давайте", "мне", "сэр", "джарвис", "ну", "вот",
-    "быстро", "сейчас", "ещё", "еще", "снова", "опять", "только",
+    "пожалуйста",
+    "давай",
+    "давайте",
+    "мне",
+    "сэр",
+    "джарвис",
+    "ну",
+    "вот",
+    "быстро",
+    "сейчас",
+    "ещё",
+    "еще",
+    "снова",
+    "опять",
+    "только",
 ];
 
 /// Отличительные слова фразы: существительные, названия сайтов и
@@ -300,10 +313,7 @@ mod tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "jarvis-learned-{tag}-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("jarvis-learned-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir

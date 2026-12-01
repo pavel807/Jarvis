@@ -109,11 +109,12 @@ pub fn snapshot() -> Snapshot {
         }
     }
     let active = platform::active_window().map(|(_, title)| title.trim().to_string());
-    let player = platform::music_status().filter(|s| {
-        !s.is_empty() && s != "неизвестно"
-    });
+    let player = platform::music_status().filter(|s| !s.is_empty() && s != "неизвестно");
     let clipboard = platform::clipboard_read().map(|s| {
-        let flat: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+        let flat: String = s
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
         let flat = flat.trim().to_string();
         flat.chars().take(100).collect()
     });

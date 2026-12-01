@@ -599,6 +599,19 @@ const ALIASES: &[(&str, &str)] = &[
     ("glob", "file_glob"),
     ("find_files", "file_glob"),
     ("найти_файлы", "file_glob"),
+    // вычисления и чтение веб-страниц: раньше эти два инструмента
+    // исполнялись, но не были в реестре и не имели алиасов.
+    ("calc", "calc"),
+    ("calculate", "calc"),
+    ("calculator", "calc"),
+    ("math", "calc"),
+    ("eval", "calc"),
+    ("вычисли", "calc"),
+    ("read_page", "read_page"),
+    ("fetch_page", "read_page"),
+    ("read_url", "read_page"),
+    ("open_page", "read_page"),
+    ("прочитать_страницу", "read_page"),
     // окна
     ("window", "window"),
     ("window_control", "window"),
@@ -1005,9 +1018,10 @@ fn app_name_for_tool(name: &str) -> Option<String> {
         ("хром", "Google Chrome"),
     ];
     let lower = want.to_lowercase();
-    HINTS.iter().find(|(k, _)| *k == lower).map(|(_, app)| {
-        crate::platform::app_lookup(app).unwrap_or_else(|| (*app).to_string())
-    })
+    HINTS
+        .iter()
+        .find(|(k, _)| *k == lower)
+        .map(|(_, app)| crate::platform::app_lookup(app).unwrap_or_else(|| (*app).to_string()))
 }
 
 /// Действие по имени, которого в списке нет: по ключевым словам.
@@ -1466,20 +1480,56 @@ fn build(name: &str, args: &Value) -> Result<ToolCall, String> {
             }
             ToolCall::Shell { cmd }
         }
-        "open_app" => ToolCall::OpenApp {
-            name: get_str(&[
-                "name",
-                "app",
-                "app_name",
-                "application",
-                "программа",
-                "приложение",
-            ])
-            .map_err(|_| {
-                "не указано имя приложения: передай name (например {\"name\":\"Telegram\"})"
-                    .to_string()
-            })?,
-        },
+        "open_app" => {
+            // Модель часто зовёт open_app, кладя путь в path («открой
+            // ~/Desktop»). Это open_path, а не имя приложения: выполняем
+            // намерение, а не отвечаем «нет поля name».
+            if let Some(name) = arg_str(
+                args,
+                &[
+                    "name",
+                    "app",
+                    "app_name",
+                    "application",
+                    "программа",
+                    "приложение",
+                ],
+            ) {
+                ToolCall::OpenApp {
+                    name: name.to_string(),
+                }
+            } else if let Some(url) = arg_str(
+                args,
+                &["url", "link", "website", "site", "href", "адрес", "ссылка"],
+            ) {
+                ToolCall::OpenUrl {
+                    url: url.to_string(),
+                    browser: arg_str(args, &["browser", "браузер"])
+                        .and_then(crate::tool_guard::canonical_browser),
+                }
+            } else if let Some(path) = arg_str(
+                args,
+                &[
+                    "path",
+                    "folder",
+                    "dir",
+                    "directory",
+                    "file",
+                    "папка",
+                    "файл",
+                ],
+            ) {
+                ToolCall::OpenPath {
+                    path: path.to_string(),
+                }
+            } else {
+                return Err(
+                    "не указано имя приложения: передай name (например {\"name\":\"Telegram\"}) \
+                     или path (например {\"path\":\"~/Desktop\"})"
+                        .to_string(),
+                );
+            }
+        }
         "quit_app" => ToolCall::QuitApp {
             name: get_str(&[
                 "name",
@@ -1524,9 +1574,35 @@ fn build(name: &str, args: &Value) -> Result<ToolCall, String> {
                 .map(|u| u.to_string())
                 .unwrap_or_default(),
         },
-        "open_path" => ToolCall::OpenPath {
-            path: get_str(&["path", "folder", "dir", "directory", "папка"])?,
-        },
+        "open_path" => {
+            if let Some(path) = arg_str(
+                args,
+                &["path", "folder", "dir", "directory", "папка", "файл"],
+            ) {
+                ToolCall::OpenPath {
+                    path: path.to_string(),
+                }
+            } else if let Some(name) = arg_str(
+                args,
+                &[
+                    "name",
+                    "app",
+                    "app_name",
+                    "application",
+                    "программа",
+                    "приложение",
+                ],
+            ) {
+                // «open_path {"name":"Safari"}» — на самом деле приложение.
+                ToolCall::OpenApp {
+                    name: name.to_string(),
+                }
+            } else {
+                return Err(
+                    "не указан путь: передай path (например {\"path\":\"~/Desktop\"})".into(),
+                );
+            }
+        }
         "set_timer" => ToolCall::SetTimer {
             seconds: get_seconds()?,
             label: get_label(),
@@ -1880,8 +1956,7 @@ fn build(name: &str, args: &Value) -> Result<ToolCall, String> {
         },
         "read_telegram_channel" => ToolCall::ReadTelegramChannel {
             channel: get_str(&["channel", "name", "канал", "имя", "источник"])?,
-            query: arg_str(args, &["query", "question", "вопрос", "что"])
-                .map(|s| s.to_string()),
+            query: arg_str(args, &["query", "question", "вопрос", "что"]).map(|s| s.to_string()),
         },
         "add_note" => ToolCall::AddNote {
             title: get_str(&["title", "name", "заголовок", "название"])?,
@@ -5152,6 +5227,41 @@ mod tests {
             Some(ToolCall::OpenApp { name }) => assert_eq!(name, "Zed"),
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    /// Живой случай: «открой ~/Desktop» модель отдала как
+    /// `open_app {"path": ...}` с мусорным закрытием тегов. Это путь,
+    /// а не имя приложения: намерение должно исполниться.
+    #[test]
+    fn open_app_with_path_opens_path() {
+        let text = r#"<tool>{"name":"open_app","args":{"path":"~/Desktop"}}</tool></toolinvoke></tool_calls>"#;
+        match call(text) {
+            Some(ToolCall::OpenPath { path }) => assert_eq!(path, "~/Desktop"),
+            other => panic!("ожидали open_path, получено: {other:?}"),
+        }
+    }
+
+    /// Обратный промах: open_path с именем приложения — это open_app.
+    #[test]
+    fn open_path_with_app_name_opens_app() {
+        match call(r#"<tool>{"name":"open_path","args":{"name":"Safari"}}</tool>"#) {
+            Some(ToolCall::OpenApp { name }) => assert_eq!(name, "Safari"),
+            other => panic!("ожидали open_app, получено: {other:?}"),
+        }
+    }
+
+    /// calc и read_page исполнялись, но не были в реестре: вызов
+    /// блокировался как «неизвестный инструмент».
+    #[test]
+    fn calc_and_read_page_are_registered() {
+        assert!(matches!(
+            call(r#"<tool>{"name":"calc","args":{"expr":"2+2"}}</tool>"#),
+            Some(ToolCall::Calc { expr }) if expr == "2+2"
+        ));
+        assert!(matches!(
+            call(r#"<tool>{"name":"read_page","args":{"url":"https://example.com"}}</tool>"#),
+            Some(ToolCall::ReadPage { url }) if url == "https://example.com"
+        ));
     }
 
     #[test]

@@ -16,11 +16,11 @@
 //! при подключении ошибка пишется в stderr, сервер помечается мёртвым,
 //! вызов к нему возвращает честную ошибку.
 
-use anyhow::{anyhow, Context, Result};
-use serde_json::{json, Value};
+use anyhow::{Context, Result, anyhow};
+use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -161,14 +161,16 @@ impl McpServer {
             .insert(id, tx);
         {
             let mut stdin = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
-            writeln!(stdin, "{frame}").with_context(|| {
-                format!("MCP «{}»: сервер отвалился ({method})", self.name)
-            })?;
+            writeln!(stdin, "{frame}")
+                .with_context(|| format!("MCP «{}»: сервер отвалился ({method})", self.name))?;
             stdin.flush().ok();
         }
-        let response = rx
-            .recv_timeout(REQUEST_TIMEOUT)
-            .map_err(|_| anyhow!("MCP «{}»: нет ответа на {method} за {REQUEST_TIMEOUT:?}", self.name))?;
+        let response = rx.recv_timeout(REQUEST_TIMEOUT).map_err(|_| {
+            anyhow!(
+                "MCP «{}»: нет ответа на {method} за {REQUEST_TIMEOUT:?}",
+                self.name
+            )
+        })?;
         if let Some(err) = response.get("error") {
             return Err(anyhow!(
                 "MCP «{}»: {method} вернул ошибку: {err}",
@@ -254,7 +256,10 @@ pub fn prompt_block() -> String {
         .iter()
         .map(|t| {
             let desc = t.description.chars().take(120).collect::<String>();
-            format!("  mcp_call {{\"server\":\"{}\",\"tool\":\"{}\",\"args\":{{…}}}} — {desc}", t.server, t.name)
+            format!(
+                "  mcp_call {{\"server\":\"{}\",\"tool\":\"{}\",\"args\":{{…}}}} — {desc}",
+                t.server, t.name
+            )
         })
         .collect();
     format!(
@@ -328,7 +333,11 @@ mod tests {
                 Some(McpTool {
                     server: "fs".into(),
                     name,
-                    description: t.get("description").and_then(Value::as_str).unwrap_or("").into(),
+                    description: t
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .into(),
                 })
             })
             .collect();

@@ -632,21 +632,27 @@ pub fn spawn_stream(tx: SyncSender<Vec<f32>>) -> Result<(cpal::Stream, usize)> {
                         .filter(|r| (1000..=256000).contains(r));
                     let sr = match forced {
                         Some(r) => {
-                            println!("🎙️ Частота микрофона фиксирована вручную: {r} Гц (заявлена {declared_sr})");
+                            println!(
+                                "🎙️ Частота микрофона фиксирована вручную: {r} Гц (заявлена {declared_sr})"
+                            );
                             r
                         }
-                        None => match measure_stream_rate(&frame_counter, &error_counter, declared_sr) {
-                            r if r == declared_sr => {
-                                println!("🎙️ Частота микрофона: {r} Гц (совпадает с заявленной)");
-                                r
+                        None => {
+                            match measure_stream_rate(&frame_counter, &error_counter, declared_sr) {
+                                r if r == declared_sr => {
+                                    println!(
+                                        "🎙️ Частота микрофона: {r} Гц (совпадает с заявленной)"
+                                    );
+                                    r
+                                }
+                                r => {
+                                    println!(
+                                        "⚠️ Устройство отдаёт {r} Гц вместо заявленных {declared_sr} — ресемплинг по факту"
+                                    );
+                                    r
+                                }
                             }
-                            r => {
-                                println!(
-                                    "⚠️ Устройство отдаёт {r} Гц вместо заявленных {declared_sr} — ресемплинг по факту"
-                                );
-                                r
-                            }
-                        },
+                        }
                     };
                     println!("✅ Аудиопоток микрофона создан и запущен");
                     return Ok((stream, sr));
@@ -872,7 +878,10 @@ mod tests {
     #[test]
     fn rate_verdict_matches_declared() {
         let mut rates = vec![47_900.0, 48_100.0, 48_050.0, 47_950.0, 48_000.0, 48_020.0];
-        assert_eq!(rate_verdict(&mut rates, 48_000, false), RateVerdict::Declared);
+        assert_eq!(
+            rate_verdict(&mut rates, 48_000, false),
+            RateVerdict::Declared
+        );
     }
 
     /// Реальное отклонение (встроенный микрофон Apple Silicon: заявлено 48k,
@@ -903,7 +912,10 @@ mod tests {
     #[test]
     fn rate_verdict_half_starved_still_declared() {
         let mut rates = vec![48_000.0, 48_000.0, 9_000.0, 9_500.0, 48_000.0, 9_100.0];
-        assert_eq!(rate_verdict(&mut rates, 48_000, false), RateVerdict::Declared);
+        assert_eq!(
+            rate_verdict(&mut rates, 48_000, false),
+            RateVerdict::Declared
+        );
     }
 
     /// Ошибки потока в окне замера: отклонение не признаётся, даже если

@@ -18,8 +18,8 @@ use std::sync::{Arc, Mutex};
 
 /// Прочитать WAV и привести к 16 кГц mono.
 fn read_mono(path: &std::path::Path) -> Result<Vec<f32>> {
-    let mut reader = hound::WavReader::open(path)
-        .with_context(|| format!("открыть {}", path.display()))?;
+    let mut reader =
+        hound::WavReader::open(path).with_context(|| format!("открыть {}", path.display()))?;
     let spec = reader.spec();
     let raw: Vec<f32> = reader
         .samples::<i32>()
@@ -147,7 +147,10 @@ fn stress_cases(samples: &[f32]) -> Vec<(String, Vec<f32>)> {
     let mut out = Vec::new();
     // Тихая речь: модель обучена на RMS ~0.09, поэтому поднимаем уровень
     // нормализацией окна — проверяем, что это работает.
-    out.push(("тихо (×0.08)".to_string(), resample(samples, 1.0).iter().map(|s| s * 0.08).collect()));
+    out.push((
+        "тихо (×0.08)".to_string(),
+        resample(samples, 1.0).iter().map(|s| s * 0.08).collect(),
+    ));
     // Речь на фоне шума.
     let rms = (samples.iter().map(|x| x * x).sum::<f32>() / samples.len() as f32).sqrt();
     let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
@@ -161,8 +164,14 @@ fn stress_cases(samples: &[f32]) -> Vec<(String, Vec<f32>)> {
     }
     out.push(("шум −20 дБ".to_string(), noisy));
     // Другие тембр и темп.
-    out.push(("тон ниже, темп ниже (×1.15)".to_string(), resample(samples, 1.15)));
-    out.push(("тон выше, темп выше (×0.87)".to_string(), resample(samples, 0.87)));
+    out.push((
+        "тон ниже, темп ниже (×1.15)".to_string(),
+        resample(samples, 1.15),
+    ));
+    out.push((
+        "тон выше, темп выше (×0.87)".to_string(),
+        resample(samples, 0.87),
+    ));
     out
 }
 
@@ -178,10 +187,7 @@ fn noise_cases() -> Vec<(String, Vec<f32>)> {
     };
     vec![
         ("тишина".to_string(), vec![0.0f32; n]),
-        (
-            "белый шум".to_string(),
-            (0..n).map(|_| rnd()).collect(),
-        ),
+        ("белый шум".to_string(), (0..n).map(|_| rnd()).collect()),
         (
             "бытовой гул".to_string(),
             (0..n)
@@ -216,10 +222,7 @@ fn main() -> Result<()> {
     println!("🎯 фраза «{word}»");
     println!(
         "   пороги: уверенное {}/обычное {}, окно ≤ {} мс, шаг {} мс",
-        config.strong_threshold,
-        config.threshold,
-        config.window_ms,
-        config.hop_ms
+        config.strong_threshold, config.threshold, config.window_ms, config.hop_ms
     );
 
     let report = |name: &str, samples: &[f32], stt: &Arc<Mutex<jarvis_core::stt::Stt>>| {

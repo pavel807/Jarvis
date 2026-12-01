@@ -90,7 +90,11 @@ pub fn migrate_models() {
     if !old.is_dir() || old == new {
         return;
     }
-    if new.exists() && std::fs::read_dir(&new).map(|mut d| d.next().is_some()).unwrap_or(false) {
+    if new.exists()
+        && std::fs::read_dir(&new)
+            .map(|mut d| d.next().is_some())
+            .unwrap_or(false)
+    {
         // Новая папка уже занята: ничего не переносим, старую не трогаем.
         return;
     }

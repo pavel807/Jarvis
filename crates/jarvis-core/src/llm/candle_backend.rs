@@ -5,7 +5,7 @@
 use super::config::{self, ModelConfig};
 use super::streaming::{MAX_SENTENCE_CHARS, find_chunk_end, speakable, strip_think};
 use super::template;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use candle_core::{DType, Device, IndexOp};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;

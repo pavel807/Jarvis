@@ -14,6 +14,7 @@
 use jarvis::core3d;
 use jarvis::logic;
 use jarvis::logic::Logic;
+use jarvis::shader3d;
 use jarvis::theme;
 use jarvis::ui;
 
@@ -227,6 +228,9 @@ fn main() {
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             crate::theme::apply(cx);
+            // WGSL-фон поднимаем сразу: поток сам создаст GPU-контекст, а
+            // интерфейс подхватит кадры, как только они появятся.
+            shader3d::start();
             register_actions(cx);
 
             // Движок: полный голосовой конвейер (микрофон, wake-слово,

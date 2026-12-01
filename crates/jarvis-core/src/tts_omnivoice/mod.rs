@@ -57,8 +57,7 @@ mod engine {
             crate::audiocpp_log::install();
             // Движок поднимается в фоновом потоке загрузчика: недостающие
             // веса докачиваем прямо здесь (GGUF из релиза или пакет k2-fsa).
-            model_fetch::ensure_omnivoice()
-                .context("Не удалось скачать модель OmniVoice")?;
+            model_fetch::ensure_omnivoice().context("Не удалось скачать модель OmniVoice")?;
             let model_path = model_fetch::omnivoice_model_path()
                 .context("Модель OmniVoice не найдена даже после загрузки")?;
             let voices_dir = model_fetch::omnivoice_voices_dir();
@@ -138,10 +137,11 @@ mod engine {
             if let Some(p) = &wav
                 && p.exists()
             {
-                let transcript = std::fs::read_to_string(self.voices_dir.join(format!("{voice}.txt")))
-                    .ok()
-                    .map(|t| t.trim().to_string())
-                    .filter(|t| !t.is_empty());
+                let transcript =
+                    std::fs::read_to_string(self.voices_dir.join(format!("{voice}.txt")))
+                        .ok()
+                        .map(|t| t.trim().to_string())
+                        .filter(|t| !t.is_empty());
                 if transcript.is_some() {
                     return (p.clone(), transcript);
                 }
@@ -339,7 +339,11 @@ fn steps_opt() -> Option<u32> {
 /// Скорость речи для audio.cpp: при 1.0 опцию не передаём (модель сама
 /// оценивает длительность по тексту), иначе — множитель.
 fn speed_opt(speed: f32) -> Option<f32> {
-    if (speed - 1.0).abs() < 0.01 { None } else { Some(speed) }
+    if (speed - 1.0).abs() < 0.01 {
+        None
+    } else {
+        Some(speed)
+    }
 }
 
 /// Имя бэкенда для audio.cpp: имя сборки библиотеки совпадает с платформой
@@ -421,8 +425,12 @@ mod tests {
 
     #[test]
     fn имя_голоса_валидация() {
-        let ok = "jarvis_2".chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-        let bad = "../etc/passwd".chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        let ok = "jarvis_2"
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        let bad = "../etc/passwd"
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
         assert!(ok);
         assert!(!bad);
     }

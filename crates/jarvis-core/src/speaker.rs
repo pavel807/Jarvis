@@ -26,9 +26,9 @@ use crate::wake;
 use anyhow::{Context as _, Result};
 use speakrs::{ExecutionMode, OwnedDiarizationPipeline};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
-use std::sync::Arc;
 
 /// Минимальная длительность сегмента для верификации, секунд.
 pub const MIN_SEGMENT_SECS: f32 = 0.8;
@@ -155,9 +155,8 @@ impl SpeakerGate {
             tts::list_wav_samples(&crate::wake_train::voice_samples_dir())
                 .into_iter()
                 .filter(|(path, _)| {
-                    tts::label_of_sample(
-                        &path.file_name().unwrap_or_default().to_string_lossy(),
-                    ) == "voice"
+                    tts::label_of_sample(&path.file_name().unwrap_or_default().to_string_lossy())
+                        == "voice"
                 }),
         );
 
@@ -292,7 +291,11 @@ impl SpeakerGate {
             cosine,
             threshold,
             usable_windows,
-            if cosine >= threshold { "владелец" } else { "чужой" }
+            if cosine >= threshold {
+                "владелец"
+            } else {
+                "чужой"
+            }
         );
         if cosine >= threshold {
             Verdict::Owner
@@ -336,7 +339,10 @@ impl SpeakerGate {
         if bad_frames > 4 {
             // 1–2 битых фрейма на окно — норма (паддинг/граница окна); шум
             // в лог не пишем, аномалии видны.
-            eprintln!("🎙️ speakrs: {} нечисловых фреймов эмбеддинга отброшено", bad_frames);
+            eprintln!(
+                "🎙️ speakrs: {} нечисловых фреймов эмбеддинга отброшено",
+                bad_frames
+            );
         }
         if pool.is_empty() || dim == 0 {
             return None;
@@ -403,7 +409,14 @@ pub fn spawn_speaker_worker(
                         verdict: Verdict::Owner,
                     }
                 }
-                (Some(g), SpeakerQuery::Verify { id, samples, threshold }) => {
+                (
+                    Some(g),
+                    SpeakerQuery::Verify {
+                        id,
+                        samples,
+                        threshold,
+                    },
+                ) => {
                     if invalidate.swap(false, Ordering::SeqCst) {
                         let events = dummy_events();
                         g.rebuild_profile(&events);
@@ -440,8 +453,8 @@ fn dummy_events() -> crate::events::EventTx {
 
 /// Читает WAV как моно f32 на 16 кГц (ресемплирование при необходимости).
 pub fn read_wav_16k(path: &Path) -> Result<Vec<f32>> {
-    let mut reader = hound::WavReader::open(path)
-        .with_context(|| format!("Не удалось открыть {:?}", path))?;
+    let mut reader =
+        hound::WavReader::open(path).with_context(|| format!("Не удалось открыть {:?}", path))?;
     let spec = reader.spec();
     let channels = spec.channels as usize;
     let mut samples: Vec<f32> = Vec::new();
@@ -483,7 +496,10 @@ fn mean_of(vectors: &[Vec<f32>]) -> Vec<f32> {
 fn normalize(v: &[f32]) -> Vec<f32> {
     // Нечисловые компоненты зануляются: NaN-норма проходила сравнение
     // `norm < 1e-9` как false и делила вектор на NaN.
-    let clean: Vec<f32> = v.iter().map(|x| if x.is_finite() { *x } else { 0.0 }).collect();
+    let clean: Vec<f32> = v
+        .iter()
+        .map(|x| if x.is_finite() { *x } else { 0.0 })
+        .collect();
     let norm = clean.iter().map(|x| x * x).sum::<f32>().sqrt();
     if !norm.is_finite() || norm < 1e-9 {
         return clean;
@@ -517,11 +533,17 @@ fn sources_fingerprint(records: &[(std::path::PathBuf, f64)]) -> Vec<(String, u6
         .iter()
         .map(|(path, _)| {
             let meta = std::fs::metadata(path)
-                .map(|m| m.len().wrapping_mul(1_000_003).wrapping_add(m.modified().map(|t| {
-                    t.duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0)
-                }).unwrap_or(0)))
+                .map(|m| {
+                    m.len().wrapping_mul(1_000_003).wrapping_add(
+                        m.modified()
+                            .map(|t| {
+                                t.duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_secs())
+                                    .unwrap_or(0)
+                            })
+                            .unwrap_or(0),
+                    )
+                })
                 .unwrap_or(0);
             (
                 path.file_name()
@@ -670,7 +692,13 @@ pub fn profile_sources() -> Vec<(String, f64)> {
             tts::label_of_sample(&path.file_name().unwrap_or_default().to_string_lossy()) != "none"
         })
         .map(|(path, duration)| {
-            (path.file_name().unwrap_or_default().to_string_lossy().into_owned(), duration)
+            (
+                path.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                duration,
+            )
         })
         .collect::<Vec<_>>();
     sources.extend(
@@ -681,7 +709,13 @@ pub fn profile_sources() -> Vec<(String, f64)> {
                     == "voice"
             })
             .map(|(path, duration)| {
-                (path.file_name().unwrap_or_default().to_string_lossy().into_owned(), duration)
+                (
+                    path.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                    duration,
+                )
             }),
     );
     sources

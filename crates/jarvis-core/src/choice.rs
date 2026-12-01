@@ -388,7 +388,9 @@ fn is_cancel(text: &str) -> bool {
         "не сейчас",
         "забудь",
     ];
-    CANCEL.iter().any(|word| text == *word || text.starts_with(&format!("{word} ")))
+    CANCEL
+        .iter()
+        .any(|word| text == *word || text.starts_with(&format!("{word} ")))
 }
 
 /// Индекс варианта из фразы: цифра, порядковое слово или название.
@@ -627,7 +629,10 @@ mod tests {
                 ChoiceActionResult::ok("готово")
             }),
         );
-        assert_eq!(resolve_text("расскажи шутку"), ChoiceResolution::Unrecognized);
+        assert_eq!(
+            resolve_text("расскажи шутку"),
+            ChoiceResolution::Unrecognized
+        );
         assert!(pending().is_none());
         assert_eq!(*calls.lock().unwrap(), 0);
     }
@@ -658,7 +663,9 @@ mod tests {
 
     #[test]
     fn ordinal_beyond_nine_is_understood() {
-        let opts: Vec<ChoiceOption> = (1..=20).map(|n| ChoiceOption::new(format!("Вариант {n}"))).collect();
+        let opts: Vec<ChoiceOption> = (1..=20)
+            .map(|n| ChoiceOption::new(format!("Вариант {n}")))
+            .collect();
         assert_eq!(parse_pick("пятнадцатый", &opts), Some(14));
         assert_eq!(parse_pick("девятнадцать", &opts), Some(18));
         assert_eq!(parse_pick("десятый", &opts), Some(9));

@@ -5,7 +5,6 @@
 //! мгновенно, работает без сети и не повторяет предыдущий факт. База
 //! пополняется через `jarvis.redb` без правки кода.
 
-
 /// Похоже ли сказанное на просьбу рассказать факт.
 pub fn is_fact_request(text: &str) -> bool {
     let t = normalize(text);
@@ -14,7 +13,8 @@ pub fn is_fact_request(text: &str) -> bool {
     }
     // «Не рассказывай факты» — не просьба: осторожная проверка, лучше
     // пропустить фразу в LLM, чем лезть с фактом против воли.
-    if t.contains("не рассказыв") || t.contains("не надо факт") || t.contains("без факт") {
+    if t.contains("не рассказыв") || t.contains("не надо факт") || t.contains("без факт")
+    {
         return false;
     }
     const TRIGGERS: &[&str] = &[

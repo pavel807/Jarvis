@@ -78,7 +78,8 @@ pub(crate) fn spark_write(path: impl AsRef<str>, text: impl AsRef<str>) -> Strin
 #[allow(dead_code)]
 pub(crate) fn spark_notify(title: impl AsRef<str>, text: impl AsRef<str>) -> String {
     let _ = std::process::Command::new("notify-send")
-        .arg("-a").arg("Jarvis")
+        .arg("-a")
+        .arg("Jarvis")
         .arg(title.as_ref())
         .arg(text.as_ref())
         .spawn();
@@ -268,7 +269,10 @@ pub(crate) fn spark_type_text(text: impl AsRef<str>) -> String {
         let t = text.as_ref().replace('"', "\\\"");
         spark_out(
             "osascript",
-            &["-e", &format!("tell application \"System Events\" to keystroke \"{t}\"")],
+            &[
+                "-e",
+                &format!("tell application \"System Events\" to keystroke \"{t}\""),
+            ],
         );
         return "ok".to_string();
     }
@@ -307,7 +311,11 @@ pub(crate) fn spark_mouse_scroll(direction: impl AsRef<str>, amount: i64) -> Str
         // а объявление снаружи давало unused-предупреждения в CI.
         let dir = direction.as_ref().to_lowercase();
         let n = amount.clamp(1, 20);
-        let button = if dir.starts_with("вверх") || dir == "up" { "4" } else { "5" };
+        let button = if dir.starts_with("вверх") || dir == "up" {
+            "4"
+        } else {
+            "5"
+        };
         for _ in 0..n {
             spark_out("ydotool", &["click", button]);
         }
@@ -333,7 +341,10 @@ pub(crate) fn spark_mouse_action(kind: &str, x: i64, y: i64) -> String {
         if probe.is_empty() {
             return "нужен ydotool: установи пакет и запусти ydotoold".to_string();
         }
-        spark_out("ydotool", &["mousemove", "-a", &x.to_string(), &y.to_string()]);
+        spark_out(
+            "ydotool",
+            &["mousemove", "-a", &x.to_string(), &y.to_string()],
+        );
         if kind == "move" {
             return "ok".to_string();
         }
@@ -382,15 +393,21 @@ pub(crate) fn spark_window_list() -> String {
     {
         spark_out(
             "osascript",
-            &["-e", "tell application \"System Events\" to get name of every process whose background only is false"],
+            &[
+                "-e",
+                "tell application \"System Events\" to get name of every process whose background only is false",
+            ],
         )
     }
     #[cfg(target_os = "windows")]
     {
         spark_out(
             "powershell",
-            &["-NoProfile", "-Command",
-              "Get-Process | Where-Object {$_.MainWindowTitle} | ForEach-Object { $_.ProcessName + ' — ' + $_.MainWindowTitle }"],
+            &[
+                "-NoProfile",
+                "-Command",
+                "Get-Process | Where-Object {$_.MainWindowTitle} | ForEach-Object { $_.ProcessName + ' — ' + $_.MainWindowTitle }",
+            ],
         )
     }
 }
@@ -410,7 +427,9 @@ pub(crate) fn spark_json_value(raw: &str, key: &str, from: usize) -> Option<(Str
         let end = v.find('"')?;
         Some((v[..end].to_string(), colon + 1 + first + end + 2))
     } else {
-        let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
         if end == 0 {
             return None;
         }
@@ -452,8 +471,12 @@ pub(crate) fn spark_find_window_addr(name: &str) -> String {
             None => raw.len(),
         };
         let window = &raw[after..next];
-        let class = spark_json_value(window, "class", 0).map(|(v, _)| v).unwrap_or_default();
-        let title = spark_json_value(window, "title", 0).map(|(v, _)| v).unwrap_or_default();
+        let class = spark_json_value(window, "class", 0)
+            .map(|(v, _)| v)
+            .unwrap_or_default();
+        let title = spark_json_value(window, "title", 0)
+            .map(|(v, _)| v)
+            .unwrap_or_default();
         if class.to_lowercase().contains(&want) || title.to_lowercase().contains(&want) {
             return addr;
         }
@@ -472,7 +495,13 @@ pub(crate) fn spark_window_focus(name: impl AsRef<str>) -> String {
         if addr.is_empty() {
             return format!("окно {name} не найдено");
         }
-        spark_out("hyprctl", &["dispatch", &format!("hl.dsp.focus({{ window = \"address:{addr}\" }})")]);
+        spark_out(
+            "hyprctl",
+            &[
+                "dispatch",
+                &format!("hl.dsp.focus({{ window = \"address:{addr}\" }})"),
+            ],
+        );
         return "ok".to_string();
     }
     #[cfg(not(target_os = "linux"))]
@@ -491,7 +520,13 @@ pub(crate) fn spark_window_close(name: impl AsRef<str>) -> String {
         if addr.is_empty() {
             return format!("окно {name} не найдено");
         }
-        spark_out("hyprctl", &["dispatch", &format!("hl.dsp.window.close({{ window = \"address:{addr}\" }})")]);
+        spark_out(
+            "hyprctl",
+            &[
+                "dispatch",
+                &format!("hl.dsp.window.close({{ window = \"address:{addr}\" }})"),
+            ],
+        );
         return "ok".to_string();
     }
     #[cfg(not(target_os = "linux"))]
@@ -510,7 +545,15 @@ pub(crate) fn spark_window_minimize(name: impl AsRef<str>) -> String {
         if addr.is_empty() {
             return format!("окно {name} не найдено");
         }
-        spark_out("hyprctl", &["dispatch", &format!("hl.dsp.window.move({{ workspace = \"special:hidden\", window = \"address:{addr}\" }})")]);
+        spark_out(
+            "hyprctl",
+            &[
+                "dispatch",
+                &format!(
+                    "hl.dsp.window.move({{ workspace = \"special:hidden\", window = \"address:{addr}\" }})"
+                ),
+            ],
+        );
         return "ok".to_string();
     }
     #[cfg(not(target_os = "linux"))]
@@ -529,7 +572,15 @@ pub(crate) fn spark_window_maximize(name: impl AsRef<str>) -> String {
         if addr.is_empty() {
             return format!("окно {name} не найдено");
         }
-        spark_out("hyprctl", &["dispatch", &format!("hl.dsp.window.fullscreen({{ window = \"address:{addr}\", mode = \"maximized\", action = \"toggle\" }})")]);
+        spark_out(
+            "hyprctl",
+            &[
+                "dispatch",
+                &format!(
+                    "hl.dsp.window.fullscreen({{ window = \"address:{addr}\", mode = \"maximized\", action = \"toggle\" }})"
+                ),
+            ],
+        );
         return "ok".to_string();
     }
     #[cfg(not(target_os = "linux"))]
@@ -548,7 +599,15 @@ pub(crate) fn spark_window_move_desktop(name: impl AsRef<str>, desktop: i64) -> 
         if addr.is_empty() {
             return format!("окно {name} не найдено");
         }
-        spark_out("hyprctl", &["dispatch", &format!("hl.dsp.window.move({{ workspace = \"{desktop}\", window = \"address:{addr}\" }})")]);
+        spark_out(
+            "hyprctl",
+            &[
+                "dispatch",
+                &format!(
+                    "hl.dsp.window.move({{ workspace = \"{desktop}\", window = \"address:{addr}\" }})"
+                ),
+            ],
+        );
         return "ok".to_string();
     }
     #[cfg(not(target_os = "linux"))]
@@ -562,7 +621,10 @@ pub(crate) fn spark_window_move_desktop(name: impl AsRef<str>, desktop: i64) -> 
 pub(crate) fn spark_desktop_switch(n: i64) -> String {
     #[cfg(target_os = "linux")]
     {
-        spark_out("hyprctl", &["dispatch", &format!("hl.dsp.focus({{ workspace = {n} }})")]);
+        spark_out(
+            "hyprctl",
+            &["dispatch", &format!("hl.dsp.focus({{ workspace = {n} }})")],
+        );
         return "ok".to_string();
     }
     #[cfg(not(target_os = "linux"))]
@@ -576,7 +638,10 @@ pub(crate) fn spark_desktop_switch(n: i64) -> String {
 pub(crate) fn spark_desktop_next() -> String {
     #[cfg(target_os = "linux")]
     {
-        spark_out("hyprctl", &["dispatch", "hl.dsp.focus({ workspace = \"r+1\" })"]);
+        spark_out(
+            "hyprctl",
+            &["dispatch", "hl.dsp.focus({ workspace = \"r+1\" })"],
+        );
         return "ok".to_string();
     }
     #[cfg(not(target_os = "linux"))]
@@ -597,7 +662,13 @@ pub(crate) fn spark_desktop_prev() -> String {
         if n <= 1 {
             return "ты уже на первом столе".to_string();
         }
-        spark_out("hyprctl", &["dispatch", &format!("hl.dsp.focus({{ workspace = {} }})", n - 1)]);
+        spark_out(
+            "hyprctl",
+            &[
+                "dispatch",
+                &format!("hl.dsp.focus({{ workspace = {} }})", n - 1),
+            ],
+        );
         return "ok".to_string();
     }
     #[cfg(not(target_os = "linux"))]
@@ -614,12 +685,18 @@ pub(crate) fn spark_volume_set(percent: i64) -> String {
     let p = percent.clamp(0, 100);
     #[cfg(target_os = "linux")]
     {
-        spark_out("pactl", &["set-sink-volume", "@DEFAULT_SINK@", &format!("{p}%")]);
+        spark_out(
+            "pactl",
+            &["set-sink-volume", "@DEFAULT_SINK@", &format!("{p}%")],
+        );
         return "ok".to_string();
     }
     #[cfg(target_os = "macos")]
     {
-        spark_out("osascript", &["-e", &format!("set volume output volume {p}")]);
+        spark_out(
+            "osascript",
+            &["-e", &format!("set volume output volume {p}")],
+        );
         return "ok".to_string();
     }
     #[cfg(target_os = "windows")]
@@ -633,12 +710,19 @@ pub(crate) fn spark_volume_get() -> String {
     #[cfg(target_os = "linux")]
     {
         let raw = spark_out("pactl", &["get-sink-volume", "@DEFAULT_SINK@"]);
-        let digits: String = raw.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
+        let digits: String = raw
+            .chars()
+            .skip_while(|c| !c.is_ascii_digit())
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
         return digits;
     }
     #[cfg(target_os = "macos")]
     {
-        spark_out("osascript", &["-e", "output volume of (get volume settings)"])
+        spark_out(
+            "osascript",
+            &["-e", "output volume of (get volume settings)"],
+        )
     }
     #[cfg(target_os = "windows")]
     {
@@ -655,7 +739,13 @@ pub(crate) fn spark_volume_mute() -> String {
     }
     #[cfg(target_os = "macos")]
     {
-        spark_out("osascript", &["-e", "set volume output muted (not (output muted of (get volume settings)))"]);
+        spark_out(
+            "osascript",
+            &[
+                "-e",
+                "set volume output muted (not (output muted of (get volume settings)))",
+            ],
+        );
         return "ok".to_string();
     }
     #[cfg(target_os = "windows")]
@@ -690,7 +780,9 @@ pub(crate) fn spark_screenshot(path: impl AsRef<str>) -> String {
     #[cfg(target_os = "linux")]
     {
         spark_out("grim", &[path.as_ref()]);
-        return fs::metadata(path.as_ref()).map(|_| "ok".to_string()).unwrap_or_else(|_| "grim не смог сделать снимок".to_string());
+        return fs::metadata(path.as_ref())
+            .map(|_| "ok".to_string())
+            .unwrap_or_else(|_| "grim не смог сделать снимок".to_string());
     }
     #[cfg(target_os = "macos")]
     {
@@ -717,7 +809,17 @@ pub(crate) fn spark_clip_set(text: impl AsRef<str>) -> String {
     }
     #[cfg(target_os = "windows")]
     {
-        spark_out("powershell", &["-NoProfile", "-Command", &format!("Set-Clipboard -Value '{}'", text.as_ref().replace('\'', "''"))]);
+        spark_out(
+            "powershell",
+            &[
+                "-NoProfile",
+                "-Command",
+                &format!(
+                    "Set-Clipboard -Value '{}'",
+                    text.as_ref().replace('\'', "''")
+                ),
+            ],
+        );
         return "ok".to_string();
     }
 }
@@ -771,7 +873,13 @@ pub(crate) fn spark_app_quit(name: impl AsRef<str>) -> String {
     }
     #[cfg(target_os = "macos")]
     {
-        spark_out("osascript", &["-e", &format!("tell application \"{n}\" to quit", n = name.as_ref())]);
+        spark_out(
+            "osascript",
+            &[
+                "-e",
+                &format!("tell application \"{n}\" to quit", n = name.as_ref()),
+            ],
+        );
         return "ok".to_string();
     }
     #[cfg(target_os = "windows")]
@@ -807,13 +915,23 @@ pub(crate) fn spark_battery() -> String {
     #[cfg(target_os = "macos")]
     {
         let raw = spark_out("pmset", &["-g", "batt"]);
-        let digits: String = raw.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
+        let digits: String = raw
+            .chars()
+            .skip_while(|c| !c.is_ascii_digit())
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
         digits
     }
     #[cfg(target_os = "windows")]
     {
-        spark_out("powershell", &["-NoProfile", "-Command",
-            "(Get-WmiObject Win32_Battery).EstimatedChargeRemaining"])
+        spark_out(
+            "powershell",
+            &[
+                "-NoProfile",
+                "-Command",
+                "(Get-WmiObject Win32_Battery).EstimatedChargeRemaining",
+            ],
+        )
     }
 }
 /// Размер экрана: spark_screen_size() → «1920x1080».
@@ -822,8 +940,12 @@ pub(crate) fn spark_screen_size() -> String {
     #[cfg(target_os = "linux")]
     {
         let raw = spark_out("hyprctl", &["-j", "monitors"]);
-        let w = spark_json_value(&raw, "width", 0).map(|(v, _)| v).unwrap_or_else(|| "0".to_string());
-        let h = spark_json_value(&raw, "height", 0).map(|(v, _)| v).unwrap_or_else(|| "0".to_string());
+        let w = spark_json_value(&raw, "width", 0)
+            .map(|(v, _)| v)
+            .unwrap_or_else(|| "0".to_string());
+        let h = spark_json_value(&raw, "height", 0)
+            .map(|(v, _)| v)
+            .unwrap_or_else(|| "0".to_string());
         format!("{w}x{h}")
     }
     #[cfg(target_os = "macos")]
@@ -837,8 +959,14 @@ pub(crate) fn spark_screen_size() -> String {
     }
     #[cfg(target_os = "windows")]
     {
-        spark_out("powershell", &["-NoProfile", "-Command",
-            "Add-Type -AssemblyName System.Windows.Forms; $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; \"$(($b.Width))x$(($b.Height))\""])
+        spark_out(
+            "powershell",
+            &[
+                "-NoProfile",
+                "-Command",
+                "Add-Type -AssemblyName System.Windows.Forms; $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; \"$(($b.Width))x$(($b.Height))\"",
+            ],
+        )
     }
 }
 /// Пауза в миллисекундах: spark_sleep_ms(500).

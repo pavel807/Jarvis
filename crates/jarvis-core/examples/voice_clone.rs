@@ -10,7 +10,9 @@ use anyhow::{Context, Result, bail};
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let wav = args.next().context("Укажи путь к опорной записи (WAV/MP3)")?;
+    let wav = args
+        .next()
+        .context("Укажи путь к опорной записи (WAV/MP3)")?;
     let name = args.next().unwrap_or_else(|| "jarvis".to_string());
     if name.contains('/') || name.contains('\\') || name.contains("..") {
         bail!("Имя голоса — простое слово без разделителей пути");
@@ -23,7 +25,12 @@ fn main() -> Result<()> {
         .with_context(|| format!("Не клонировать голос из {wav:?}"))?;
 
     let dir = jarvis_core::model_fetch::omnivoice_voices_dir();
-    println!("✅ Голос «{name}» → {}", dir.join(format!("{name}.wav")).display());
-    println!("   Голос появится в настройках после перезагрузки TTS (переключи движок или перезапусти).");
+    println!(
+        "✅ Голос «{name}» → {}",
+        dir.join(format!("{name}.wav")).display()
+    );
+    println!(
+        "   Голос появится в настройках после перезагрузки TTS (переключи движок или перезапусти)."
+    );
     Ok(())
 }

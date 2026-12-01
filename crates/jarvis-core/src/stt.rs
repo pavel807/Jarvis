@@ -27,8 +27,8 @@ impl Stt {
         if !gguf.exists() {
             bail!("Нет пакета GigaAM-v4: {}", gguf.display());
         }
-        let model = GigaAmAsr::load(&gguf, &backend_name(), worker_threads())
-            .with_context(|| {
+        let model =
+            GigaAmAsr::load(&gguf, &backend_name(), worker_threads()).with_context(|| {
                 format!(
                     "Не поднять GigaAM-v4 (audio.cpp) из {}. Нужна библиотека audio.cpp \
                      с поддержкой GigaAM-v4: prebuilt v0.9.6 её не умеет — \
@@ -57,13 +57,21 @@ impl Stt {
     /// командный разбор и wake-матчинг сами нормализуют текст (регистр,
     /// знаки, транслитерация), поэтому текст с пунктуацией им не мешает.
     pub fn transcribe(&mut self, samples: &[f32]) -> Result<String> {
-        Ok(self.model.transcribe(samples, Head::E2e)?.trim().to_string())
+        Ok(self
+            .model
+            .transcribe(samples, Head::E2e)?
+            .trim()
+            .to_string())
     }
 
     /// Raw-голова — дословный текст без пунктуации. Только для диагностики
     /// и сравнения голов (пример stt_smoke), в работе не используется.
     pub fn transcribe_raw(&mut self, samples: &[f32]) -> Result<String> {
-        Ok(self.model.transcribe(samples, Head::Raw)?.trim().to_string())
+        Ok(self
+            .model
+            .transcribe(samples, Head::Raw)?
+            .trim()
+            .to_string())
     }
 }
 

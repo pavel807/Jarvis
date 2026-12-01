@@ -146,7 +146,8 @@ pub fn listen_start(h: &MobileHandles) -> String {
     match audio::mic_status() {
         "denied" => {
             let _ = h.events.send(JarvisEvent::MicPermission { granted: false });
-            return "denied:Нет доступа к микрофону — открой Настройки → Jarvis и включи его".into();
+            return "denied:Нет доступа к микрофону — открой Настройки → Jarvis и включи его"
+                .into();
         }
         "pending" => {
             audio::mic_request_access();
@@ -177,10 +178,7 @@ pub fn listen_start(h: &MobileHandles) -> String {
         std::thread::spawn(move || {
             loop {
                 match mic_rx.recv_timeout(std::time::Duration::from_millis(200)) {
-                    Ok(chunk) => buf
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .extend(chunk),
+                    Ok(chunk) => buf.lock().unwrap_or_else(|e| e.into_inner()).extend(chunk),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
@@ -210,11 +208,7 @@ pub fn listen_start(h: &MobileHandles) -> String {
 /// в фоне: UI получает Transcript → LlmChunk/LlmDone, озвучка — через
 /// настоящий плеер ZONOS3.
 pub fn listen_stop(h: &MobileHandles) {
-    let session = h
-        .listen
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
+    let session = h.listen.lock().unwrap_or_else(|e| e.into_inner()).take();
     let Some(session) = session else {
         return;
     };
@@ -302,14 +296,7 @@ pub fn speak_stop(h: &MobileHandles) {
 /// Общий конвейер вопрос→ответ (текст с клавиатуры): ask() с настоящим
 /// аудио-каналом TTS. Гейты не здесь — сначала [`handle_text`].
 pub fn answer(h: &MobileHandles, text: &str) {
-    answer_with(
-        &h.llm,
-        &h.history,
-        &h.events,
-        &h.audio_tx,
-        &h.cancel,
-        text,
-    );
+    answer_with(&h.llm, &h.history, &h.events, &h.audio_tx, &h.cancel, text);
 }
 
 /// Детерминированные гейты для текстовой реплики с клавиатуры.
@@ -345,11 +332,7 @@ fn answer_with(
 
 /// Детерминированные гейты (мгновенные ответы без модели и сети).
 /// false — реплика уходит в общий ask() (см. [`answer_with`]).
-fn gates_with(
-    events: &crate::events::EventTx,
-    cancel: &Arc<AtomicBool>,
-    text: &str,
-) -> bool {
+fn gates_with(events: &crate::events::EventTx, cancel: &Arc<AtomicBool>, text: &str) -> bool {
     let prompt = text.trim();
     if prompt.is_empty() {
         return false;
@@ -359,7 +342,9 @@ fn gates_with(
     let wants_more = (t.contains("читай дальше")
         || t.contains("продолжай читат")
         || t.contains("читай еще")
-        || t.split_whitespace().all(|w| w == "дальше" || w == "пожалуйста") && !t.is_empty())
+        || t.split_whitespace()
+            .all(|w| w == "дальше" || w == "пожалуйста")
+            && !t.is_empty())
         && crate::web::last_article_title().is_some();
     if wants_more {
         match crate::web::next_article_chunk() {
@@ -372,7 +357,9 @@ fn gates_with(
     if crate::jokes::is_joke_request(prompt) {
         match crate::jokes::tell() {
             Ok(joke) => llm::speak_events(events, &joke),
-            Err(reason) => llm::speak_events(events, &format!("Не могу рассказать шутку: {reason}")),
+            Err(reason) => {
+                llm::speak_events(events, &format!("Не могу рассказать шутку: {reason}"))
+            }
         }
         return true;
     }

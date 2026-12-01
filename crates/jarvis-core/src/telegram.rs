@@ -9,8 +9,8 @@
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Формат ответа getUpdates (нужные поля).
@@ -94,11 +94,7 @@ fn api(token: &str, method: &str, query: &str) -> Result<String> {
 /// Отправить текст в чат. Пишем в stderr, ошибки не поднимаем: канал не
 /// должен ронять движок из-за сетевой секунды.
 fn send_message(token: &str, chat_id: i64, text: &str) {
-    let query = format!(
-        "chat_id={}&text={}",
-        chat_id,
-        urlencoding::encode(text)
-    );
+    let query = format!("chat_id={}&text={}", chat_id, urlencoding::encode(text));
     if let Err(e) = api(token, "sendMessage", &query) {
         eprintln!("⚠️ Telegram sendMessage: {e:#}");
     }
@@ -145,12 +141,14 @@ fn poll_once(
             .chat
             .title
             .clone()
-            .or_else(|| match (&message.chat.first_name, &message.chat.last_name) {
-                (Some(first), Some(last)) => Some(format!("{first} {last}")),
-                (Some(first), None) => Some(first.clone()),
-                (None, Some(last)) => Some(last.clone()),
-                (None, None) => None,
-            })
+            .or_else(
+                || match (&message.chat.first_name, &message.chat.last_name) {
+                    (Some(first), Some(last)) => Some(format!("{first} {last}")),
+                    (Some(first), None) => Some(first.clone()),
+                    (None, Some(last)) => Some(last.clone()),
+                    (None, None) => None,
+                },
+            )
             .or_else(|| message.chat.username.clone());
         if let Some(name) = chat_name {
             remember_contact(&name, chat_id);
@@ -257,12 +255,13 @@ pub fn spawn(
     }
     let allowed = allowed_chats();
     if allowed.is_empty() {
-        eprintln!(
-            "⚠️ Telegram: токен есть, но telegram_chat_ids пуст — бот никому не отвечает"
-        );
+        eprintln!("⚠️ Telegram: токен есть, но telegram_chat_ids пуст — бот никому не отвечает");
         return;
     }
-    println!("📨 Telegram-канал запущен (чатов в whitelist: {})", allowed.len());
+    println!(
+        "📨 Telegram-канал запущен (чатов в whitelist: {})",
+        allowed.len()
+    );
     std::thread::Builder::new()
         .name("telegram-channel".into())
         .spawn(move || {
@@ -345,10 +344,7 @@ pub fn contact_chat_id(name: &str) -> Option<i64> {
     let contacts = load_contacts();
     // Строгий подбор: «Иван» — это «Иван Петров», но не «Иванова».
     let hit = crate::messaging::match_contact(&want, contacts.iter().map(|(n, _)| n.as_str()))?;
-    contacts
-        .iter()
-        .find(|(n, _)| n == hit)
-        .map(|(_, id)| *id)
+    contacts.iter().find(|(n, _)| n == hit).map(|(_, id)| *id)
 }
 
 /// Отправить сообщение контакту по имени.
@@ -456,7 +452,9 @@ pub fn parse_channel_html(html: &str, limit: usize) -> Vec<String> {
         let after = &rest[pos..];
         let Some(gt) = after.find('>') else { break };
         let body = &after[gt + 1..];
-        let Some((raw, tail)) = take_div(body) else { break };
+        let Some((raw, tail)) = take_div(body) else {
+            break;
+        };
         let text = crate::web::strip_tags(&raw);
         let text = text.trim();
         if !text.is_empty() && !out.iter().any(|t| t == text) {

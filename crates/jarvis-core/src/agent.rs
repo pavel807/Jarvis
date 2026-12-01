@@ -107,6 +107,8 @@ pub const KNOWN_NAMES: &[&str] = &[
     "task_run",
     "task_open",
     "web_search",
+    "read_page",
+    "calc",
     "wait",
     "run_command",
     "send_message",
@@ -282,6 +284,18 @@ pub fn builtin_spec(name: &str) -> Option<ToolSpec> {
         "web_search" => (
             RiskLevel::Low,
             Duration::from_secs(20),
+            Postcondition::None,
+            platforms::ALL,
+        ),
+        "read_page" => (
+            RiskLevel::Low,
+            Duration::from_secs(20),
+            Postcondition::None,
+            platforms::ALL,
+        ),
+        "calc" => (
+            RiskLevel::Low,
+            FIVE_SECONDS,
             Postcondition::None,
             platforms::ALL,
         ),

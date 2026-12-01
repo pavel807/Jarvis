@@ -93,7 +93,13 @@ impl AudioCppModel {
             )?;
             let mut model: *mut Model = std::ptr::null_mut();
             if let Err(e) = check(
-                audiocpp_model_load(registry, path.as_ptr(), &config, std::ptr::null(), &mut model),
+                audiocpp_model_load(
+                    registry,
+                    path.as_ptr(),
+                    &config,
+                    std::ptr::null(),
+                    &mut model,
+                ),
                 "audiocpp_model_load",
             ) {
                 audiocpp_registry_free(registry);
@@ -101,7 +107,14 @@ impl AudioCppModel {
             }
             let mut session: *mut Session = std::ptr::null_mut();
             if let Err(e) = check(
-                audiocpp_session_create(model, task.as_ptr(), mode.as_ptr(), &backend_cfg, std::ptr::null(), &mut session),
+                audiocpp_session_create(
+                    model,
+                    task.as_ptr(),
+                    mode.as_ptr(),
+                    &backend_cfg,
+                    std::ptr::null(),
+                    &mut session,
+                ),
                 "audiocpp_session_create",
             ) {
                 audiocpp_model_free(model);
@@ -135,13 +148,23 @@ impl AudioCppModel {
             )?;
             if let Some((samples, rate)) = req.voice {
                 check(
-                    audiocpp_request_set_voice_audio(guard.0, samples.as_ptr(), samples.len(), rate, 1),
+                    audiocpp_request_set_voice_audio(
+                        guard.0,
+                        samples.as_ptr(),
+                        samples.len(),
+                        rate,
+                        1,
+                    ),
                     "audiocpp_request_set_voice_audio",
                 )?;
                 if let Some(rt) = req.reference_text {
                     let rt_c = CStrPtr::new(rt);
                     check(
-                        audiocpp_request_set_option(guard.0, CStrPtr::new("reference_text").as_ptr(), rt_c.as_ptr()),
+                        audiocpp_request_set_option(
+                            guard.0,
+                            CStrPtr::new("reference_text").as_ptr(),
+                            rt_c.as_ptr(),
+                        ),
                         "audiocpp_request_set_option(reference_text)",
                     )?;
                 }
@@ -149,28 +172,44 @@ impl AudioCppModel {
             if let Some(instruct) = req.instruct {
                 let i_c = CStrPtr::new(instruct);
                 check(
-                    audiocpp_request_set_option(guard.0, CStrPtr::new("instruct").as_ptr(), i_c.as_ptr()),
+                    audiocpp_request_set_option(
+                        guard.0,
+                        CStrPtr::new("instruct").as_ptr(),
+                        i_c.as_ptr(),
+                    ),
                     "audiocpp_request_set_option(instruct)",
                 )?;
             }
             if let Some(seed) = req.seed {
                 let s_c = CStrPtr::new(&seed.to_string());
                 check(
-                    audiocpp_request_set_option(guard.0, CStrPtr::new("seed").as_ptr(), s_c.as_ptr()),
+                    audiocpp_request_set_option(
+                        guard.0,
+                        CStrPtr::new("seed").as_ptr(),
+                        s_c.as_ptr(),
+                    ),
                     "audiocpp_request_set_option(seed)",
                 )?;
             }
             if let Some(steps) = req.steps {
                 let s_c = CStrPtr::new(&steps.to_string());
                 check(
-                    audiocpp_request_set_option(guard.0, CStrPtr::new("num_inference_steps").as_ptr(), s_c.as_ptr()),
+                    audiocpp_request_set_option(
+                        guard.0,
+                        CStrPtr::new("num_inference_steps").as_ptr(),
+                        s_c.as_ptr(),
+                    ),
                     "audiocpp_request_set_option(num_inference_steps)",
                 )?;
             }
             if let Some(speed) = req.speed {
                 let s_c = CStrPtr::new(&speed.to_string());
                 check(
-                    audiocpp_request_set_option(guard.0, CStrPtr::new("speed").as_ptr(), s_c.as_ptr()),
+                    audiocpp_request_set_option(
+                        guard.0,
+                        CStrPtr::new("speed").as_ptr(),
+                        s_c.as_ptr(),
+                    ),
                     "audiocpp_request_set_option(speed)",
                 )?;
             }
@@ -187,7 +226,13 @@ impl AudioCppModel {
             let mut rate: c_int = 0;
             let mut channels: c_int = 0;
             check(
-                audiocpp_result_audio(result_guard.0, &mut samples, &mut frames, &mut rate, &mut channels),
+                audiocpp_result_audio(
+                    result_guard.0,
+                    &mut samples,
+                    &mut frames,
+                    &mut rate,
+                    &mut channels,
+                ),
                 "audiocpp_result_audio",
             )?;
             if samples.is_null() || frames == 0 {
@@ -199,7 +244,8 @@ impl AudioCppModel {
                     .map(|f| {
                         let start = f * chunk;
                         let end = start + chunk;
-                        let slice = std::slice::from_raw_parts(samples.add(start), chunk.min(end - start));
+                        let slice =
+                            std::slice::from_raw_parts(samples.add(start), chunk.min(end - start));
                         slice.iter().sum::<f32>() / chunk as f32
                     })
                     .collect::<Vec<f32>>()

@@ -111,8 +111,8 @@ fn first_number(text: &str) -> Option<u32> {
 /// Разбор ответа `/models`: принимаем и OpenAI-формат
 /// (`{"data":[{"id":...}]}`), и `{"models":[...]}` Яндекса.
 pub fn parse_models(payload: &str) -> Result<Vec<ModelEntry>> {
-    let parsed: Value =
-        serde_json::from_str(payload).map_err(|e| anyhow::anyhow!("странный ответ /models: {e}"))?;
+    let parsed: Value = serde_json::from_str(payload)
+        .map_err(|e| anyhow::anyhow!("странный ответ /models: {e}"))?;
     let list = parsed
         .get("data")
         .or_else(|| parsed.get("models"))
@@ -202,7 +202,13 @@ mod tests {
 
     #[test]
     fn non_chat_kinds_are_dropped() {
-        for kind in ["embedder", "embeddings", "reranker", "image-generation", "tts"] {
+        for kind in [
+            "embedder",
+            "embeddings",
+            "reranker",
+            "image-generation",
+            "tts",
+        ] {
             let entry = ModelEntry {
                 id: "x".into(),
                 kind: kind.into(),
@@ -230,10 +236,7 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            vec![
-                "GigaChat/GigaChat-4-708B-A41",
-                "openai/gpt-6.1-sol"
-            ]
+            vec!["GigaChat/GigaChat-4-708B-A41", "openai/gpt-6.1-sol"]
         );
     }
 

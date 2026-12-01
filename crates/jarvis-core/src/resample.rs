@@ -24,7 +24,7 @@
 
 use anyhow::{Context, Result};
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
-use rubato::{FixedSync, Fft, Resampler as _};
+use rubato::{Fft, FixedSync, Resampler as _};
 
 /// Размер блока ресемплера. Внутри FFT-ресемплер сам подбирает размеры под
 /// отношение частот; это только подсказка.
@@ -53,7 +53,7 @@ impl Resampler {
             // процессорное время незачем; отдаём пустой «пасс».
             return Ok(Self {
                 inner: Fft::<f32>::new(src_rate, dst_rate, CHUNK_HINT, 1, FixedSync::Both)
-                .context("реземплер 1:1")?,
+                    .context("реземплер 1:1")?,
                 in_buf: Vec::new(),
                 out_buf: Vec::new(),
                 pending: Vec::new(),
@@ -62,7 +62,7 @@ impl Resampler {
             });
         }
         let inner = Fft::<f32>::new(src_rate, dst_rate, CHUNK_HINT, 1, FixedSync::Both)
-        .map_err(|e| anyhow::anyhow!("реземплер {src_rate}→{dst_rate}: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("реземплер {src_rate}→{dst_rate}: {e}"))?;
         let out_cap = inner.output_frames_max();
         Ok(Self {
             inner,
@@ -153,8 +153,8 @@ impl Resampler {
         if self.out_buf.len() < want_out {
             self.out_buf.resize(want_out, 0.0);
         }
-        let mut out_adapter =
-            InterleavedSlice::new_mut(&mut self.out_buf[..want_out], 1, want_out).expect("моно-выход");
+        let mut out_adapter = InterleavedSlice::new_mut(&mut self.out_buf[..want_out], 1, want_out)
+            .expect("моно-выход");
         if let Ok((_read, written)) =
             self.inner
                 .process_into_buffer(&in_adapter, &mut out_adapter, None)
@@ -187,8 +187,7 @@ pub fn resample_buffer(samples: &[f32], src_rate: usize, dst_rate: usize) -> Vec
     let needed = inner.process_all_needed_output_len(samples.len());
     let mut out = vec![0.0f32; needed];
     let in_adapter = InterleavedSlice::new(samples, 1, samples.len()).expect("моно-вход");
-    let mut out_adapter =
-        InterleavedSlice::new_mut(&mut out, 1, needed).expect("моно-выход");
+    let mut out_adapter = InterleavedSlice::new_mut(&mut out, 1, needed).expect("моно-выход");
     match inner.process_all_into_buffer(&in_adapter, &mut out_adapter, samples.len(), None) {
         Ok((_consumed, produced)) => {
             out.truncate(produced);
@@ -236,7 +235,10 @@ mod tests {
         // Алиасинг 1 кГц из 17 кГц (17 - 16 = 1) — на частоте 1 кГц,
         // поэтому проверяем полосу 4..8 кГц: там должна быть тишина.
         let hi = energy(6_000.0);
-        assert!(hi < base * 0.01, "алиасинг в полосе 6 кГц: {hi} против {base}");
+        assert!(
+            hi < base * 0.01,
+            "алиасинг в полосе 6 кГц: {hi} против {base}"
+        );
     }
 
     /// Потоковый ресемплинг по чанкам должен давать тот же сигнал, что и
@@ -263,7 +265,10 @@ mod tests {
 
         // Выравниваем по задержке фильтра.
         let start = 2_000;
-        let n = whole.len().min(streamed.len().saturating_sub(delay)).saturating_sub(start);
+        let n = whole
+            .len()
+            .min(streamed.len().saturating_sub(delay))
+            .saturating_sub(start);
         assert!(n > 1_000, "нечего сравнивать: {n}");
         let a = &whole[start..start + n];
         let b = &streamed[start + delay..start + delay + n];
@@ -318,10 +323,7 @@ mod tests {
         let out = resample_buffer(&src, 16_000, 48_000);
         assert_eq!(out.len(), 48_000);
         let mid = &out[20_000..28_000];
-        let worst = mid
-            .iter()
-            .map(|s| (s - 0.5).abs())
-            .fold(0.0f32, f32::max);
+        let worst = mid.iter().map(|s| (s - 0.5).abs()).fold(0.0f32, f32::max);
         assert!(worst < 1e-3, "постоянный сигнал гуляет: {worst}");
     }
 }

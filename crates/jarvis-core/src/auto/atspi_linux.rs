@@ -13,18 +13,15 @@
 //! повторяют `ax.rs`, чтобы промпты и поведение инструмента не зависели
 //! от ОС.
 
-use anyhow::{anyhow, Result};
-use atspi::{
-    proxy::{
-        accessible::AccessibleProxy,
-        action::ActionProxy,
-        component::ComponentProxy,
-        editable_text::EditableTextProxy,
-        text::TextProxy,
-    },
-    AccessibilityConnection, CoordType, State,
-};
+use anyhow::{Result, anyhow};
 use atspi::zbus;
+use atspi::{
+    AccessibilityConnection, CoordType, State,
+    proxy::{
+        accessible::AccessibleProxy, action::ActionProxy, component::ComponentProxy,
+        editable_text::EditableTextProxy, text::TextProxy,
+    },
+};
 use std::sync::OnceLock;
 
 // Границы обхода: дерево GTK-приложения может быть огромным (веб-контент
@@ -62,7 +59,12 @@ impl Node {
         let role = proxy.get_role_name().await?;
         let name = proxy.name().await?;
         drop(proxy);
-        Ok(Node { dest, path, role, name })
+        Ok(Node {
+            dest,
+            path,
+            role,
+            name,
+        })
     }
 }
 
@@ -606,7 +608,10 @@ pub fn click_element(
             .find(|(n, _)| roles.contains(&n.role.as_str()) && name_matches(&n.name, "", name))
             .map(|(n, _)| n.clone())
             .ok_or_else(|| {
-                anyhow!("{normalized} «{name}» не найден в приложении {}", target.name)
+                anyhow!(
+                    "{normalized} «{name}» не найден в приложении {}",
+                    target.name
+                )
             })?;
 
         let detail = perform_click(&zconn, &node, name).await?;
@@ -688,11 +693,9 @@ fn submit_entry(node: &Node, conn: &zbus::Connection) {
     }
     // Запасной путь — синтетическая клавиша. Ошибку не поднимаем: значение
     // уже в поле, вызывающий увидит это по readback.
-    let _ = crate::platform::desktop::execute(
-        &crate::platform::desktop::DesktopAction::PressKey {
-            key: "enter".into(),
-        },
-    );
+    let _ = crate::platform::desktop::execute(&crate::platform::desktop::DesktopAction::PressKey {
+        key: "enter".into(),
+    });
 }
 
 /// Клик по элементу: сначала его собственное действие click/press (GTK3,
@@ -702,10 +705,9 @@ fn submit_entry(node: &Node, conn: &zbus::Connection) {
 async fn perform_click(conn: &zbus::Connection, node: &Node, name: &str) -> Result<String> {
     if let Ok(ap) = action(conn, &node.dest, &node.path).await {
         if let Ok(actions) = ap.get_actions().await {
-            if let Some(idx) = actions
-                .iter()
-                .position(|a| a.name.eq_ignore_ascii_case("click") || a.name.eq_ignore_ascii_case("press"))
-                && ap.do_action(idx as i32).await.unwrap_or(false)
+            if let Some(idx) = actions.iter().position(|a| {
+                a.name.eq_ignore_ascii_case("click") || a.name.eq_ignore_ascii_case("press")
+            }) && ap.do_action(idx as i32).await.unwrap_or(false)
             {
                 return Ok("собственное действие элемента".into());
             }

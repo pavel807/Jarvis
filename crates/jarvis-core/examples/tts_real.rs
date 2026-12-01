@@ -7,8 +7,8 @@
 //! Текст по умолчанию — реалистичный ответ Джарвиса с цифрами и именем.
 
 use anyhow::Result;
-use jarvis_core::tts::open_omnivoice_voice;
 use jarvis_core::tts::SpeechEngine;
+use jarvis_core::tts::open_omnivoice_voice;
 use std::sync::Arc;
 
 fn main() -> Result<()> {

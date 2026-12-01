@@ -299,7 +299,7 @@ fn ghost_button(id: impl Into<gpui_kit::ElementId>, s: &Skin, cx: &gpui_kit::App
         .border_1()
         .border_color(s.hairline_strong)
         .rounded(px(0.))
-        .shadow(Tokens::pixel_shadow(0.55))
+        .shadow(Tokens::key_3d(Tokens::accent_dark().opacity(0.6), 0.0))
 }
 
 /// Главное действие: фосфорная клавиша — яркая заливка, чёрный текст.
@@ -309,12 +309,14 @@ fn accent_button(id: impl Into<gpui_kit::ElementId>, s: &Skin, cx: &gpui_kit::Ap
         .foreground(s.bg)
         .hover(s.accent_light)
         .active(Tokens::accent_dark());
+    // Живой неон: кромка клавиши медленно дышит в такт WGSL-фону.
+    let pulse = (crate::shader3d::time() * 1.6).sin() * 0.5 + 0.5;
     Button::new(id)
         .custom(variant)
         .border_2()
         .border_color(s.accent_light.opacity(0.9))
         .rounded(px(0.))
-        .shadow(Tokens::key_shadow(Tokens::accent_dark()))
+        .shadow(Tokens::key_3d(Tokens::accent_dark(), 0.10 + 0.16 * pulse))
 }
 
 /// Разрушающее действие: красная рамка и красный текст, без заливки.
@@ -331,7 +333,7 @@ fn danger_button(id: impl Into<gpui_kit::ElementId>, s: &Skin, cx: &gpui_kit::Ap
         .border_2()
         .border_color(s.danger.opacity(0.65))
         .rounded(px(0.))
-        .shadow(Tokens::key_shadow(s.danger.opacity(0.45)))
+        .shadow(Tokens::key_3d(s.danger.opacity(0.55), 0.06))
 }
 
 /// Снимок голосового состояния.
@@ -412,6 +414,8 @@ pub struct JarvisView {
     _boot: Task<()>,
     _pump: Task<()>,
     _micro: Task<()>,
+    /// Тик WGSL-фона: будит отрисовку только когда пришёл новый кадр.
+    _shader: Task<()>,
 }
 
 impl JarvisView {
@@ -500,6 +504,26 @@ impl JarvisView {
                     }
                 }
                 cx.background_executor().timer(PUMP).await;
+            }
+        });
+
+        // WGSL-фон обновляется в своём потоке; здесь только следим за
+        // номером кадра и просим перерисовку, когда картинка действительна
+        // новая. Без этого окно не узнает, что пора показать свежий кадр.
+        let shader = cx.spawn(async move |this, cx| {
+            let mut last = 0u64;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                let generation = crate::shader3d::generation();
+                if generation == last {
+                    continue;
+                }
+                last = generation;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
             }
         });
 
@@ -622,6 +646,7 @@ impl JarvisView {
             _boot: boot,
             _pump: pump,
             _micro: Task::ready(()),
+            _shader: shader,
         }
     }
 
@@ -724,6 +749,9 @@ impl JarvisView {
                         } else {
                             state.breath = breath_target;
                         }
+                        // Голос заставляет WGSL-сцену дышать: сетка и ядро
+                        // пульсируют в такт речи, а не живут сами по себе.
+                        crate::shader3d::set_energy(state.breath.max(0.0));
 
                         if active {
                             cx.notify();
@@ -1115,6 +1143,18 @@ impl JarvisView {
                         .opacity(sheet_t * 0.9),
                 )
             })
+            .child(
+                // Живой WGSL-фон: неоновый пол, голограмма и дождь. Лежит
+                // поверх неба, но под полом сцены и вуалями, чтобы не
+                // перебивать реактор и текст.
+                img(crate::shader3d::source())
+                    .absolute()
+                    .inset_0()
+                    .w(px(w))
+                    .h(px(h))
+                    .object_fit(ObjectFit::Fill)
+                    .opacity(0.52),
+            )
             .when_some(deck, |el, image| {
                 el.child(
                     img(image.source())
@@ -1408,17 +1448,41 @@ impl JarvisView {
         let label_color = if engaged { tone } else { s.muted };
         let hover_bg = s.accent.opacity(0.10);
 
+        // Гранёная клавиша: сверху светлее, снизу темнее, под ней — цветной
+        // торец. Пульс тот же, что у WGSL-фона, поэтому док «дышит» вместе
+        // с интерфейсом.
+        let pulse = (crate::shader3d::time() * 1.6).sin() * 0.5 + 0.5;
+        let face = linear_gradient(
+            180.,
+            linear_color_stop(
+                if engaged {
+                    tone.opacity(0.30)
+                } else {
+                    s.fg.opacity(0.10)
+                },
+                0.,
+            ),
+            linear_color_stop(key_bg, 1.),
+        );
+        let edge = if engaged {
+            tone
+        } else {
+            Tokens::accent_dark().opacity(0.62)
+        };
         let key = div()
             .w(px(size))
             .h(px(size))
             .rounded(px(0.))
-            .bg(key_bg)
+            .bg(face)
             .border_2()
             .border_color(key_border)
             .flex()
             .items_center()
             .justify_center()
-            .when(engaged, |el| el.shadow(Tokens::key_shadow(tone)))
+            .shadow(Tokens::key_3d(
+                edge,
+                if engaged { 0.16 + 0.14 * pulse } else { 0.0 },
+            ))
             .child(icon.view(icon_size, icon_color));
 
         let caption = div()
@@ -1438,6 +1502,7 @@ impl JarvisView {
             .rounded(px(0.))
             .cursor_pointer()
             .hover(move |style| style.bg(hover_bg))
+            .active(|style| style.mt(px(1.)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.on_chip(chip, cx);
                 cx.notify();
@@ -1502,15 +1567,31 @@ impl JarvisView {
             _ => s.accent,
         };
 
+        let pulse = (crate::shader3d::time() * 1.6).sin() * 0.5 + 0.5;
+        let badge_face = linear_gradient(
+            180.,
+            linear_color_stop(
+                if engaged {
+                    engaged_tone.opacity(0.30)
+                } else {
+                    s.fg.opacity(0.08)
+                },
+                0.,
+            ),
+            linear_color_stop(
+                if engaged {
+                    engaged_tone.opacity(0.16)
+                } else {
+                    s.elevated
+                },
+                1.,
+            ),
+        );
         let badge = div()
             .w(px(46.))
             .h(px(28.))
             .rounded(px(0.))
-            .bg(if engaged {
-                engaged_tone.opacity(0.16)
-            } else {
-                s.elevated
-            })
+            .bg(badge_face)
             .border_1()
             .border_color(if engaged {
                 engaged_tone.opacity(0.80)
@@ -1520,9 +1601,15 @@ impl JarvisView {
             .flex()
             .items_center()
             .justify_center()
-            .when(engaged, |el| {
-                el.border_2().shadow(Tokens::key_shadow(engaged_tone))
-            })
+            .when(engaged, |el| el.border_2())
+            .shadow(Tokens::key_3d(
+                if engaged {
+                    engaged_tone
+                } else {
+                    Tokens::accent_dark().opacity(0.55)
+                },
+                if engaged { 0.14 + 0.12 * pulse } else { 0.0 },
+            ))
             .child(
                 AppIcon::Lucide(chip_icon(chip, snap))
                     .view(18., if engaged { engaged_tone } else { s.fg }),

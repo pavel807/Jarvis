@@ -68,8 +68,7 @@ pub struct BackendConfig {
 pub type LogLevel = c_int;
 
 /// Колбэк логов audio.cpp: движок и GGML отдают сюда свои сообщения.
-pub type LogCallback =
-    extern "C" fn(level: LogLevel, text: *const c_char, user_data: *mut c_void);
+pub type LogCallback = extern "C" fn(level: LogLevel, text: *const c_char, user_data: *mut c_void);
 
 unsafe extern "C" {
     pub fn audiocpp_abi_version() -> u32;
@@ -150,7 +149,11 @@ unsafe extern "C" {
     ) -> Status;
 
     pub fn audiocpp_options_create() -> *mut Options;
-    pub fn audiocpp_options_set(options: *mut Options, key: *const c_char, value: *const c_char) -> Status;
+    pub fn audiocpp_options_set(
+        options: *mut Options,
+        key: *const c_char,
+        value: *const c_char,
+    ) -> Status;
     pub fn audiocpp_options_free(options: *mut Options);
 
     pub fn audiocpp_last_error() -> *const c_char;

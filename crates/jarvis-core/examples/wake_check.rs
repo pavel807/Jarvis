@@ -65,7 +65,10 @@ fn main() -> Result<()> {
         let hit = det.process_16k(&audio);
         let score = det.last_score().unwrap_or(f32::NEG_INFINITY);
         match hit {
-            Some(h) => println!("   [{label}] {name}: СРАБОТАЛ (счёт {score:.3}, «{}»)", h.name),
+            Some(h) => println!(
+                "   [{label}] {name}: СРАБОТАЛ (счёт {score:.3}, «{}»)",
+                h.name
+            ),
             None => println!("   [{label}] {name}: мимо (счёт {score:.3})"),
         }
         det.reset();

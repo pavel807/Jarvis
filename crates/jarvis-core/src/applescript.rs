@@ -215,8 +215,10 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn in_process_delay_is_available() {
-        match super::run(r#"delay 0.05
-return "ok""#) {
+        match super::run(
+            r#"delay 0.05
+return "ok""#,
+        ) {
             Some(Ok(value)) => assert_eq!(value.trim(), "ok"),
             Some(Err(e)) => eprintln!("⚠️ AppleScript недоступен в этом окружении: {e}"),
             None => eprintln!("⚠️ in-process путь выключен переменной окружения"),

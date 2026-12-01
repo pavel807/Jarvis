@@ -219,7 +219,9 @@ mod imp {
             let k = CStrPtr::new(key);
             let v = CStrPtr::new(value);
             check(
-                unsafe { crate::audiocpp_ffi::audiocpp_options_set(self.0, k.as_ptr(), v.as_ptr()) },
+                unsafe {
+                    crate::audiocpp_ffi::audiocpp_options_set(self.0, k.as_ptr(), v.as_ptr())
+                },
                 "audiocpp_options_set",
             )
         }

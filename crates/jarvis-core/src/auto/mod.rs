@@ -47,7 +47,9 @@ pub fn normalize_role(role: &str) -> String {
         "кнопка" | "кнопку" | "" => "button".into(),
         "флажок" | "чекбокс" | "галочка" => "checkbox".into(),
         "переключатель" => "radio button".into(),
-        "список" | "выпадающий список" | "выпадашка" => "pop up button".into(),
+        "список" | "выпадающий список" | "выпадашка" => {
+            "pop up button".into()
+        }
         "поле" | "поле ввода" | "текстовое поле" => "text field".into(),
         "пароль" | "поле пароля" => "secure text field".into(),
         "надпись" | "текст" => "static text".into(),
@@ -65,7 +67,7 @@ pub mod ax;
 pub mod ax_native;
 
 #[cfg(target_os = "macos")]
-pub use ax::{click_element, menu_path, read_screen, set_field_value, ScreenDump};
+pub use ax::{ScreenDump, click_element, menu_path, read_screen, set_field_value};
 
 /// Единая модель элементов экрана и нечёткий матч — общая для всех ОС.
 pub mod elements;
@@ -76,7 +78,7 @@ pub mod atspi_linux;
 
 #[cfg(target_os = "linux")]
 pub use atspi_linux::{
-    click_element, describe_app, menu_path, read_screen, set_field_value, ScreenDump,
+    ScreenDump, click_element, describe_app, menu_path, read_screen, set_field_value,
 };
 
 // Windows: полная реализация через UI Automation (xa11y-windows).
@@ -84,7 +86,7 @@ pub use atspi_linux::{
 pub mod windows;
 
 #[cfg(target_os = "windows")]
-pub use windows::{click_element, menu_path, read_screen, set_field_value, ScreenDump};
+pub use windows::{ScreenDump, click_element, menu_path, read_screen, set_field_value};
 
 // Остальные ОС: честная причина невозможности — реализация не написана.
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]

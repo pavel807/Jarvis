@@ -141,19 +141,14 @@ pub fn clone_voice_from_file(path: &Path, name: &str) -> Result<()> {
 fn transcribe_reference(samples: &[f32]) -> Result<String> {
     let mut stt = crate::stt::Stt::load(&crate::paths::models_dir())
         .context("Модель распознавания не скачана")?;
-    let mono16 = crate::audio::resample_audio(
-        samples,
-        crate::tts_omnivoice::SAMPLE_RATE as usize,
-        16_000,
-    );
+    let mono16 =
+        crate::audio::resample_audio(samples, crate::tts_omnivoice::SAMPLE_RATE as usize, 16_000);
     stt.transcribe(&mono16)
         .context("Распознавание референса не удалось")
 }
 
 /// Открыть WAV на чтение (нужно и движку omnivoice).
-pub fn read_wav_file(
-    path: &Path,
-) -> Result<WavReader<std::io::BufReader<fs::File>>> {
+pub fn read_wav_file(path: &Path) -> Result<WavReader<std::io::BufReader<fs::File>>> {
     WavReader::open(path).with_context(|| format!("Не открыть {:?}", path))
 }
 
@@ -339,9 +334,9 @@ pub fn spawn_tts_loader(shared: &SharedTts, tts_failed: &Arc<AtomicBool>, _voice
 
 /// Поднять голос OmniVoice: скачать модель и бинарник, собрать движок.
 fn load_omnivoice_voice(voice: &str) -> Result<Arc<dyn SpeechEngine>> {
-    Ok(Arc::new(
-        crate::tts_omnivoice::OmnivoiceEngine::load(voice)?,
-    ))
+    Ok(Arc::new(crate::tts_omnivoice::OmnivoiceEngine::load(
+        voice,
+    )?))
 }
 
 /// Разовый синтез для утилит (wake-эталоны, негативы, диагностика):
@@ -888,8 +883,7 @@ fn synthesize_chunk(
         // ресемплился с нуля, и на стыках фразы слышны щелчки, а темп
         // «уплывал» (фильтр начинался заново с нулевой фазой).
         let stream_resampler = std::cell::RefCell::new(
-            crate::resample::Resampler::new(engine.sample_rate() as usize, device_rate)
-                .ok(),
+            crate::resample::Resampler::new(engine.sample_rate() as usize, device_rate).ok(),
         );
         let result = engine.speak_streaming(text, speed, stop_audio_flag, &mut |block, last| {
             if can_cache {
@@ -1290,7 +1284,11 @@ mod split_tests {
         let joined: Vec<&str> = pieces.iter().flat_map(|p| p.split_whitespace()).collect();
         let original: Vec<&str> = text.split_whitespace().collect();
         assert_eq!(joined, original, "куски: {pieces:?}");
-        assert!(pieces[0].starts_with("Привет."), "первый кусок: {:?}", pieces[0]);
+        assert!(
+            pieces[0].starts_with("Привет."),
+            "первый кусок: {:?}",
+            pieces[0]
+        );
     }
 
     #[test]

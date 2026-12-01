@@ -214,9 +214,8 @@ mod linux {
     use super::Permission;
 
     fn have(bin: &str) -> bool {
-        std::env::var_os("PATH").is_some_and(|paths| {
-            std::env::split_paths(&paths).any(|p| p.join(bin).is_file())
-        })
+        std::env::var_os("PATH")
+            .is_some_and(|paths| std::env::split_paths(&paths).any(|p| p.join(bin).is_file()))
     }
 
     /// Есть ли шина доступности AT-SPI2 (`at-spi2-core`).

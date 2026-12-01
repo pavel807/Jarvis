@@ -379,7 +379,12 @@ pub fn best_match<'a>(
 
 /// Список кандидатов для ответа пользователю, когда элемент не найден
 /// однозначно: «похоже, ты имел в виду вот это».
-pub fn candidate_names(elements: &[Element], want: &str, role: Option<&str>, limit: usize) -> Vec<String> {
+pub fn candidate_names(
+    elements: &[Element],
+    want: &str,
+    role: Option<&str>,
+    limit: usize,
+) -> Vec<String> {
     match_elements(elements, want, role)
         .into_iter()
         .take(limit)

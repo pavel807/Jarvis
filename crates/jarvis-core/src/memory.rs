@@ -207,9 +207,15 @@ mod tests {
         assert!(block.contains("Тестовый факт для блока"));
         // Кап на число фактов в промпте.
         let many: Vec<Fact> = (0..50)
-            .map(|i| Fact { text: format!("факт номер {i}"), added: String::new() })
+            .map(|i| Fact {
+                text: format!("факт номер {i}"),
+                added: String::new(),
+            })
             .collect();
-        assert_eq!(prompt_block_from(&many).lines().count(), 2 + PROMPT_FACTS + 1);
+        assert_eq!(
+            prompt_block_from(&many).lines().count(),
+            2 + PROMPT_FACTS + 1
+        );
     }
 
     #[test]
@@ -219,6 +225,9 @@ mod tests {
         // Удаление через публичный API работает с реальным стором — здесь
         // проверяем только нормализацию поиска на уровне списка.
         let all = load(&path);
-        assert!(all.iter().any(|f| normalize(&f.text) == normalize("Любит короткие ответы")));
+        assert!(
+            all.iter()
+                .any(|f| normalize(&f.text) == normalize("Любит короткие ответы"))
+        );
     }
 }

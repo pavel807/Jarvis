@@ -18,38 +18,45 @@ impl ImportResolver {
         }
     }
 
-    fn resolve_import(&mut self, module: &str, items: Option<Vec<String>>, base_path: &Path) -> Result<Vec<ast::Stmt>, String> {
+    fn resolve_import(
+        &mut self,
+        module: &str,
+        items: Option<Vec<String>>,
+        base_path: &Path,
+    ) -> Result<Vec<ast::Stmt>, String> {
         let key = if let Some(ref i) = items {
             format!("{}:{}", module, i.join(","))
         } else {
             module.to_string()
         };
-        
+
         if let Some(cached) = self.loaded_modules.get(&key) {
             return Ok(cached.clone());
         }
-        
-        let module_path = base_path.parent()
+
+        let module_path = base_path
+            .parent()
             .unwrap_or(base_path)
             .join(format!("{}.sk", module));
-        
+
         if !module_path.exists() {
             return Err(format!("Модуль '{}' не найден", module));
         }
-        
+
         let source = fs::read_to_string(&module_path)
             .map_err(|e| format!("Не удалось прочитать {}: {}", module_path.display(), e))?;
-        
+
         let tokens: Vec<lexer::Token> = lexer::Token::lexer(&source)
             .map(|res| res.map_err(|e| format!("Ошибка лексера: {:?}", e)))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e)?;
-        
+
         let mut module_parser = parser::Parser::new(tokens);
         let module_ast = module_parser.parse();
-        
+
         let result = if let Some(needed) = items {
-            module_ast.into_iter()
+            module_ast
+                .into_iter()
                 .filter(|stmt| {
                     if let ast::Stmt::Def { name, .. } = stmt {
                         needed.contains(name)
@@ -61,7 +68,7 @@ impl ImportResolver {
         } else {
             module_ast
         };
-        
+
         self.loaded_modules.insert(key, result.clone());
         Ok(result)
     }
@@ -72,15 +79,24 @@ fn resolve_imports(ast: Vec<ast::Stmt>, main_file: &str) -> Result<Vec<ast::Stmt
     let mut import_resolver = ImportResolver::new();
     let mut result = Vec::new();
     let mut imports = Vec::new();
-    
+
     for stmt in ast {
         match stmt {
-            ast::Stmt::Import { module, items, alias } => {
+            ast::Stmt::Import {
+                module,
+                items,
+                alias,
+            } => {
                 let imported = import_resolver.resolve_import(&module, items, base_path)?;
-                
+
                 if let Some(aliased) = alias {
                     for imp in imported {
-                        if let ast::Stmt::Def { name: _, args, body } = imp {
+                        if let ast::Stmt::Def {
+                            name: _,
+                            args,
+                            body,
+                        } = imp
+                        {
                             let new_stmt = ast::Stmt::Def {
                                 name: aliased.clone(),
                                 args,
@@ -96,7 +112,7 @@ fn resolve_imports(ast: Vec<ast::Stmt>, main_file: &str) -> Result<Vec<ast::Stmt
             _ => result.push(stmt),
         }
     }
-    
+
     result.extend(imports);
     Ok(result)
 }
@@ -105,7 +121,9 @@ fn main() {
     let args: Vec<String> = env::args().collect();
 
     if args.len() < 2 {
-        println!("Использование: spark <файл.sk> [-o выходной_файл] [--run] [--interpret] [--release[=1|2|3] | --dev[=1|2|3]]");
+        println!(
+            "Использование: spark <файл.sk> [-o выходной_файл] [--run] [--interpret] [--release[=1|2|3] | --dev[=1|2|3]]"
+        );
         return;
     }
 

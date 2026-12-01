@@ -536,7 +536,6 @@ impl UzuEngine {
         }
         result
     }
-
 }
 
 /// Лимит генерации для uzu: `0` — без лимита (None у uzu означает

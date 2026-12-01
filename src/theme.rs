@@ -201,13 +201,76 @@ impl Theme {
     /// Так кнопка выглядит как выступающая клавиша, а не как подсвеченный
     /// текст: под ней виден тёмный слой того же тона.
     pub fn key_shadow(edge: Hsla) -> Vec<BoxShadow> {
-        vec![BoxShadow {
-            color: edge.opacity(0.9),
-            offset: point(px(3.), px(3.)),
-            blur_radius: px(0.),
-            spread_radius: px(0.),
-            inset: false,
-        }]
+        Theme::key_3d(edge, 0.0)
+    }
+
+    /// Объёмная клавиша: скошенные грани сверху и снизу, жёсткая подставка
+    /// и, если `glow > 0`, неоновая кромка вокруг.
+    ///
+    /// GPUI рисует тени без размытия, поэтому объём строится честными
+    /// смещёнными прямоугольниками: верхняя грань ловит свет, нижняя уходит
+    /// в тень, а под клавишей виден её цветной торец.
+    pub fn key_3d(edge: Hsla, glow: f32) -> Vec<BoxShadow> {
+        let mut layers = vec![
+            // Глубокая тень под всей клавишей.
+            BoxShadow {
+                color: gpui_kit::black().opacity(0.85),
+                offset: point(px(0.), px(7.)),
+                blur_radius: px(0.),
+                spread_radius: px(0.),
+                inset: false,
+            },
+            // Цветной торец клавиши: виден на 4 px ниже лицевой панели.
+            BoxShadow {
+                color: edge.opacity(0.92),
+                offset: point(px(0.), px(4.)),
+                blur_radius: px(0.),
+                spread_radius: px(0.),
+                inset: false,
+            },
+            // Верхняя грань: свет сверху.
+            BoxShadow {
+                color: Theme::on_scene().opacity(0.20),
+                offset: point(px(0.), px(2.)),
+                blur_radius: px(0.),
+                spread_radius: px(0.),
+                inset: true,
+            },
+            // Нижняя грань: тень под лицевой панелью.
+            BoxShadow {
+                color: gpui_kit::black().opacity(0.62),
+                offset: point(px(0.), px(-3.)),
+                blur_radius: px(0.),
+                spread_radius: px(0.),
+                inset: true,
+            },
+            // Левая грань ловит свет, правая уходит в тень.
+            BoxShadow {
+                color: Theme::on_scene().opacity(0.07),
+                offset: point(px(2.), px(0.)),
+                blur_radius: px(0.),
+                spread_radius: px(0.),
+                inset: true,
+            },
+            BoxShadow {
+                color: gpui_kit::black().opacity(0.40),
+                offset: point(px(-2.), px(0.)),
+                blur_radius: px(0.),
+                spread_radius: px(0.),
+                inset: true,
+            },
+        ];
+        if glow > 0.001 {
+            // Неоновая кромка: жёсткое свечение на 2 px вокруг клавиши.
+            layers.push(BoxShadow {
+                color: edge.opacity(glow),
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(0.),
+                spread_radius: px(2.),
+                inset: false,
+            });
+        }
+        layers
     }
 
     /// Внутренняя подсветка стекла.

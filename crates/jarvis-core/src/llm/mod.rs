@@ -27,9 +27,9 @@ pub mod uzu_backend;
 
 use crate::events::{EventTx, JarvisEvent};
 use crate::router;
-use crate::web::SITE_OPEN_PREFILL;
 use crate::tools;
-use anyhow::{bail, Context, Result};
+use crate::web::SITE_OPEN_PREFILL;
+use anyhow::{Context, Result, bail};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -718,9 +718,7 @@ pub fn model_dir_remove(name: &str) -> Result<()> {
             }
             bail!("Модель «{other}» не скачана — удалять нечего");
         }
-        other => bail!(
-            "Модель «{other}» не удаляется из приложения: каталог пользовательский"
-        ),
+        other => bail!("Модель «{other}» не удаляется из приложения: каталог пользовательский"),
     };
     if dir.exists() {
         std::fs::remove_dir_all(&dir)
@@ -1287,20 +1285,29 @@ pub fn ask(
         };
 
         // Модель 2B иногда отвечает на обычный вопрос кривым tool-блоком
-        // (без поля name и т.п.). Разговорная ветка — это вопросы: один раз
-        // просим ответить текстом, и только при повторной неудаче звучит
-        // «не смог разобрать команду».
-        if matches!(tools::parse(&text), tools::ToolParse::Failed(_))
-            && text.trim_start().starts_with("<tool>")
+        // (без поля name и т.п.). Но такой же блок — единственный способ
+        // выполнить действие: сначала просим ИСПРАВИТЬ вызов (с причиной
+        // разбора), и только если модель решила, что это вопрос, — текст.
+        let canon_text = crate::tool_guard::canon_tags(&text);
+        if let tools::ToolParse::Failed(reason) = tools::parse(&canon_text)
+            && canon_text.trim_start().starts_with("<tool>")
         {
-            println!("↩️ Вопрос отвечен tool-блоком — переспрашиваю текстом");
+            println!("↩️ Tool-блок не разобран — прошу исправить: {reason}");
             println!("🧩 Не разобранный tool-блок: {text}");
             let mut nudge_history = history_snapshot.clone();
             nudge_history.push((prompt.clone(), text.clone()));
+            let fix_prompt = format!(
+                "Твой tool-блок не разобран: {reason}. Если пользователь просил действие — \
+                 ответь ОДНИМ корректным tool-блоком вида \
+                 <tool>{{\"name\":\"ИМЯ\",\"args\":{{...}}}}</tool>, выбрав реальный инструмент \
+                 из списка системного промпта и правильные поля (для папки или файла — \
+                 open_path с полем path, для списка содержимого — file_list с path). \
+                 Если это был вопрос — ответь обычным текстом по-русски, без tool-блоков."
+            );
             if let Ok(second) = engine.generate_streaming_with_params(
                 &effective_system,
                 &nudge_history,
-                "Это вопрос, а не действие. Ответь обычным текстом по-русски, без tool-блоков.",
+                &fix_prompt,
                 web_params,
                 &cancel,
                 |sentence| {
@@ -1536,7 +1543,6 @@ pub const FORCE_TOOL_CONFIDENCE: f32 = 0.7;
 
 /// Начало ответа, которое мы подставляем вместо модели на первом шаге.
 pub const TOOL_PREFILL: &str = "<tool>{\"name\":\"";
-
 
 fn action_params() -> config::GenerationParams {
     config::GenerationParams {
@@ -2439,7 +2445,8 @@ fn run_action(
                     // Подсказка зависит от причины: «нет такого инструмента» и
                     // «не хватает поля» — разные ошибки, и модель должна
                     // исправлять их по-разному.
-                    let advice = if reason.starts_with("неизвестный инструмент") {
+                    let advice = if reason.starts_with("неизвестный инструмент")
+                    {
                         "Такого инструмента нет."
                     } else {
                         "Инструмент есть, но аргументы разобраны неверно — повтори с недостающими полями."

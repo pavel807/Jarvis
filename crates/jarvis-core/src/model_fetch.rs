@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 /// Флаг проверяется потоковым загрузчиком по мере роста файла — отмена
 /// срабатывает внутри одного файла (архивы/веса по 460+ МБ), а не только
 /// между файлами. Сбрасывается при старте новой загрузки.
-pub static DOWNLOAD_CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static DOWNLOAD_CANCEL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Отменить текущую загрузку моделей: частичные файлы удаляются.
 pub fn cancel_downloads() {
@@ -91,7 +92,6 @@ const GIGAAM_FILES: [&str; 4] = [
     "e2e_tokenizer.model",
 ];
 
-
 /// Готовый пакет GigaAM-v4 для audio.cpp: GGUF с двумя RNN-T-головыми.
 ///
 /// Спека модели gigaam_asr (из сборки audio.cpp) — нужна конвертеру,
@@ -155,8 +155,14 @@ pub fn ensure_gigaam_with_progress(progress: &mut dyn FnMut(u8)) -> Result<()> {
             progress((base + (pct.min(99) as usize) * share / 100) as u8);
         };
         if !dest.exists() {
-            hf_file(GIGAAM_OWNER, GIGAAM_REPO, filename, &dest, &mut file_progress)
-                .with_context(|| format!("не удалось скачать {filename} с HuggingFace"))?;
+            hf_file(
+                GIGAAM_OWNER,
+                GIGAAM_REPO,
+                filename,
+                &dest,
+                &mut file_progress,
+            )
+            .with_context(|| format!("не удалось скачать {filename} с HuggingFace"))?;
         }
         progress(((i + 1) * 70 / total) as u8);
     }
@@ -201,15 +207,16 @@ fn find_gguf_converter() -> Result<PathBuf> {
         candidates.push(dir.join("../audiocpp/audiocpp_gguf"));
     }
     // Каталог репозитория (dev-сборка): models/audiocpp/audiocpp_gguf.
-    candidates.push(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/audiocpp/audiocpp_gguf"),
-    );
+    candidates
+        .push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/audiocpp/audiocpp_gguf"));
     for cand in candidates {
         if cand.exists() {
             return Ok(cand);
         }
     }
-    bail!("Найти audiocpp_gguf не удалось: положите бинарник в models/audiocpp/ (он входит в сборку audio.cpp)")
+    bail!(
+        "Найти audiocpp_gguf не удалось: положите бинарник в models/audiocpp/ (он входит в сборку audio.cpp)"
+    )
 }
 
 /// Размер файлов Qwen3.5 в `dir`, если модель на месте; иначе `None`.
@@ -435,7 +442,13 @@ pub fn omnivoice_ready() -> bool {
 /// Прямые resolve-URL через собственный потоковый загрузчик: он даёт
 /// отмену по флагу [`DOWNLOAD_CANCEL`] и плавный прогресс внутри одного
 /// файла (веса ZONOS3 — до 663 МБ), чего у блокирующего hf-hub нет.
-pub(crate) fn hf_file(owner: &str, name: &str, filename: &str, dest: &Path, progress: &mut dyn FnMut(u8)) -> Result<()> {
+pub(crate) fn hf_file(
+    owner: &str,
+    name: &str,
+    filename: &str,
+    dest: &Path,
+    progress: &mut dyn FnMut(u8),
+) -> Result<()> {
     if dest.exists() {
         return Ok(());
     }
@@ -461,10 +474,7 @@ fn download(url: &str, dest: &Path, _expected: u64, progress: &mut dyn FnMut(u8)
     }
     let expected = content_length(&response).unwrap_or(0);
 
-    let tmp = dest.with_extension(format!(
-        "part{}",
-        std::process::id()
-    ));
+    let tmp = dest.with_extension(format!("part{}", std::process::id()));
     let mut reader = response.into_body().into_reader();
     let mut file = std::fs::File::create(&tmp)
         .with_context(|| format!("не создать файл {}", tmp.display()))?;
@@ -475,16 +485,14 @@ fn download(url: &str, dest: &Path, _expected: u64, progress: &mut dyn FnMut(u8)
     let mut last = 0u8;
     loop {
         ensure_not_cancelled()?;
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                if downloads_cancelled() {
-                    anyhow::Error::msg(cancel_msg)
-                } else {
-                    anyhow::Error::new(e).context("обрыв при скачивании")
-                }
-            })?;
+        let n = reader.read(&mut buf).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            if downloads_cancelled() {
+                anyhow::Error::msg(cancel_msg)
+            } else {
+                anyhow::Error::new(e).context("обрыв при скачивании")
+            }
+        })?;
         if n == 0 {
             break;
         }
@@ -509,8 +517,7 @@ fn download(url: &str, dest: &Path, _expected: u64, progress: &mut dyn FnMut(u8)
         let _ = std::fs::remove_file(&tmp);
         bail!("скачано {total} из {expected} байт — файл оборвался");
     }
-    std::fs::rename(&tmp, dest)
-        .with_context(|| format!("не переименовать {}", tmp.display()))?;
+    std::fs::rename(&tmp, dest).with_context(|| format!("не переименовать {}", tmp.display()))?;
     progress(100);
     Ok(())
 }

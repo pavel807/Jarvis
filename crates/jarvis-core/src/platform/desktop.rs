@@ -14,17 +14,29 @@ use std::process::{Command, Output};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DesktopAction {
-    TypeText { text: String },
-    PressKey { key: String },
-    Hotkey { keys: Vec<String> },
+    TypeText {
+        text: String,
+    },
+    PressKey {
+        key: String,
+    },
+    Hotkey {
+        keys: Vec<String>,
+    },
     Click {
         x: i32,
         y: i32,
         button: MouseButton,
         count: u8,
     },
-    Move { x: i32, y: i32 },
-    Scroll { direction: ScrollDirection, amount: u8 },
+    Move {
+        x: i32,
+        y: i32,
+    },
+    Scroll {
+        direction: ScrollDirection,
+        amount: u8,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -77,9 +89,13 @@ fn validate(action: &DesktopAction) -> Result<(), String> {
             }
         }
         DesktopAction::PressKey { key } => {
-            let normalized = normalize_key(key).ok_or_else(|| format!("Неизвестная клавиша «{key}»"))?;
+            let normalized =
+                normalize_key(key).ok_or_else(|| format!("Неизвестная клавиша «{key}»"))?;
             if is_modifier(&normalized) {
-                return Err("Модификатор нельзя нажать отдельно: используй hotkey с основной клавишей".into());
+                return Err(
+                    "Модификатор нельзя нажать отдельно: используй hotkey с основной клавишей"
+                        .into(),
+                );
             }
         }
         DesktopAction::Hotkey { keys } => {
@@ -92,7 +108,9 @@ fn validate(action: &DesktopAction) -> Result<(), String> {
                 }
             }
             if keys.iter().filter(|k| !is_modifier(k)).count() != 1 {
-                return Err("В сочетании должны быть модификаторы и ровно одна основная клавиша".into());
+                return Err(
+                    "В сочетании должны быть модификаторы и ровно одна основная клавиша".into(),
+                );
             }
         }
         DesktopAction::Click { x, y, count, .. } => {
@@ -153,8 +171,9 @@ fn normalize_key(key: &str) -> Option<String> {
         "left" | "arrowleft" | "влево" | "стрелкавлево" => "left",
         "right" | "arrowright" | "вправо" | "стрелкавправо" => "right",
         "capslock" => "capslock",
-        "f1" | "f2" | "f3" | "f4" | "f5" | "f6" | "f7" | "f8" | "f9" | "f10"
-        | "f11" | "f12" => raw.as_str(),
+        "f1" | "f2" | "f3" | "f4" | "f5" | "f6" | "f7" | "f8" | "f9" | "f10" | "f11" | "f12" => {
+            raw.as_str()
+        }
         _ if raw.chars().count() == 1 && raw.chars().all(|c| c.is_ascii_alphanumeric()) => {
             return Some(raw);
         }
@@ -164,7 +183,10 @@ fn normalize_key(key: &str) -> Option<String> {
 }
 
 fn is_modifier(key: &str) -> bool {
-    matches!(normalize_key(key).as_deref(), Some("ctrl" | "shift" | "alt" | "super"))
+    matches!(
+        normalize_key(key).as_deref(),
+        Some("ctrl" | "shift" | "alt" | "super")
+    )
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -181,16 +203,26 @@ fn output_text(bin: &str, output: Output) -> Result<String, String> {
     if output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        if !stderr.is_empty() && (stderr.to_lowercase().contains("permission") || stderr.to_lowercase().contains("accessibility")) {
+        if !stderr.is_empty()
+            && (stderr.to_lowercase().contains("permission")
+                || stderr.to_lowercase().contains("accessibility"))
+        {
             return Err(format!("{bin}: {stderr}"));
         }
-        Ok(if stdout.is_empty() { "Команда ввода отправлена системе".into() } else { stdout })
+        Ok(if stdout.is_empty() {
+            "Команда ввода отправлена системе".into()
+        } else {
+            stdout
+        })
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
         let reason = if !stderr.is_empty() { stderr } else { stdout };
         Err(if reason.is_empty() {
-            format!("{bin} завершился с кодом {}", output.status.code().unwrap_or(-1))
+            format!(
+                "{bin} завершился с кодом {}",
+                output.status.code().unwrap_or(-1)
+            )
         } else {
             format!("{bin}: {}", reason.chars().take(240).collect::<String>())
         })
@@ -204,7 +236,9 @@ fn execute_macos(action: &DesktopAction) -> Result<String, String> {
         .find(|p| std::path::Path::new(p).is_file())
         .map(|s| (*s).to_string())
         .or_else(|| find_on_path("cliclick"))
-        .ok_or_else(|| "Для мыши и клавиатуры macOS установи cliclick: brew install cliclick".to_string())?;
+        .ok_or_else(|| {
+            "Для мыши и клавиатуры macOS установи cliclick: brew install cliclick".to_string()
+        })?;
 
     let mut args: Vec<String> = vec!["-w".into(), "40".into()];
     match action {
@@ -214,7 +248,8 @@ fn execute_macos(action: &DesktopAction) -> Result<String, String> {
             let mut modifiers = Vec::new();
             let mut primary = None;
             for key in keys {
-                let normalized = normalize_key(key).ok_or_else(|| format!("Неизвестная клавиша «{key}»"))?;
+                let normalized =
+                    normalize_key(key).ok_or_else(|| format!("Неизвестная клавиша «{key}»"))?;
                 if is_modifier(&normalized) {
                     modifiers.push(cliclick_modifier(&normalized)?.to_string());
                 } else {
@@ -226,19 +261,24 @@ fn execute_macos(action: &DesktopAction) -> Result<String, String> {
             args.push(cliclick_press_normalized(&primary)?);
             args.push(format!("ku:{}", modifiers.join(",")));
         }
-        DesktopAction::Click { x, y, button, count } => {
-            match button {
-                MouseButton::Left if *count == 1 => args.push(format!("c:{x},{y}")),
-                MouseButton::Left if *count == 2 => args.push(format!("dc:{x},{y}")),
-                MouseButton::Left => args.push(format!("tc:{x},{y}")),
-                MouseButton::Right => {
-                    for _ in 0..*count {
-                        args.push(format!("rc:{x},{y}"));
-                    }
+        DesktopAction::Click {
+            x,
+            y,
+            button,
+            count,
+        } => match button {
+            MouseButton::Left if *count == 1 => args.push(format!("c:{x},{y}")),
+            MouseButton::Left if *count == 2 => args.push(format!("dc:{x},{y}")),
+            MouseButton::Left => args.push(format!("tc:{x},{y}")),
+            MouseButton::Right => {
+                for _ in 0..*count {
+                    args.push(format!("rc:{x},{y}"));
                 }
-                MouseButton::Middle => return Err("cliclick не предоставляет надёжную команду для средней кнопки".into()),
             }
-        }
+            MouseButton::Middle => {
+                return Err("cliclick не предоставляет надёжную команду для средней кнопки".into());
+            }
+        },
         DesktopAction::Move { x, y } => args.push(format!("m:{x},{y}")),
         DesktopAction::Scroll { direction, amount } => {
             let key = match direction {
@@ -361,25 +401,68 @@ fn execute_xdotool(bin: &str, action: &DesktopAction) -> Result<String, String> 
     let mut args: Vec<String> = Vec::new();
     match action {
         DesktopAction::TypeText { text } => return paste_text_linux(bin, true, text),
-        DesktopAction::PressKey { key } => args.extend(["key".into(), "--clearmodifiers".into(), xdotool_key(key)?]),
+        DesktopAction::PressKey { key } => {
+            args.extend(["key".into(), "--clearmodifiers".into(), xdotool_key(key)?])
+        }
         DesktopAction::Hotkey { keys } => {
-            let joined = keys.iter().map(|k| xdotool_key(k)).collect::<Result<Vec<_>, _>>()?.join("+");
+            let joined = keys
+                .iter()
+                .map(|k| xdotool_key(k))
+                .collect::<Result<Vec<_>, _>>()?
+                .join("+");
             args.extend(["key".into(), "--clearmodifiers".into(), joined]);
         }
-        DesktopAction::Click { x, y, button, count } => {
-            args.extend(["mousemove".into(), "--sync".into(), x.to_string(), y.to_string()]);
-            let button = match button { MouseButton::Left => "1", MouseButton::Middle => "2", MouseButton::Right => "3" };
-            args.extend(["click".into(), "--repeat".into(), count.to_string(), "--delay".into(), "100".into(), button.into()]);
+        DesktopAction::Click {
+            x,
+            y,
+            button,
+            count,
+        } => {
+            args.extend([
+                "mousemove".into(),
+                "--sync".into(),
+                x.to_string(),
+                y.to_string(),
+            ]);
+            let button = match button {
+                MouseButton::Left => "1",
+                MouseButton::Middle => "2",
+                MouseButton::Right => "3",
+            };
+            args.extend([
+                "click".into(),
+                "--repeat".into(),
+                count.to_string(),
+                "--delay".into(),
+                "100".into(),
+                button.into(),
+            ]);
         }
-        DesktopAction::Move { x, y } => args.extend(["mousemove".into(), "--sync".into(), x.to_string(), y.to_string()]),
+        DesktopAction::Move { x, y } => args.extend([
+            "mousemove".into(),
+            "--sync".into(),
+            x.to_string(),
+            y.to_string(),
+        ]),
         DesktopAction::Scroll { direction, amount } => {
-            let button = match direction { ScrollDirection::Up => "4", ScrollDirection::Down => "5", ScrollDirection::Left => "6", ScrollDirection::Right => "7" };
-            args.extend(["click".into(), "--repeat".into(), amount.to_string(), "--delay".into(), "60".into(), button.into()]);
+            let button = match direction {
+                ScrollDirection::Up => "4",
+                ScrollDirection::Down => "5",
+                ScrollDirection::Left => "6",
+                ScrollDirection::Right => "7",
+            };
+            args.extend([
+                "click".into(),
+                "--repeat".into(),
+                amount.to_string(),
+                "--delay".into(),
+                "60".into(),
+                button.into(),
+            ]);
         }
     }
     command_output(bin, &args).map(|_| "Ввод отправлен активному окну".into())
 }
-
 
 /// Вставляет Unicode-текст через системный буфер, а не раскладко-зависимые
 /// keycodes: `ydotool type` и `xdotool type` не могут гарантировать кириллицу
@@ -394,11 +477,21 @@ fn paste_text_linux(bin: &str, x11: bool, text: &str) -> Result<String, String> 
     }
 
     let paste_args: Vec<String> = if x11 {
-        vec!["key".into(), "--clearmodifiers".into(), "shift+Insert".into()]
+        vec![
+            "key".into(),
+            "--clearmodifiers".into(),
+            "shift+Insert".into(),
+        ]
     } else {
         // KEY_LEFTSHIFT=42, KEY_INSERT=110. Shift+Insert — системная
         // клавиатурная комбинация вставки, не зависящая от раскладки букв.
-        vec!["key".into(), "42:1".into(), "110:1".into(), "110:0".into(), "42:0".into()]
+        vec![
+            "key".into(),
+            "42:1".into(),
+            "110:1".into(),
+            "110:0".into(),
+            "42:0".into(),
+        ]
     };
     let paste = command_output(bin, &paste_args);
     if paste.is_ok() {
@@ -441,11 +534,9 @@ fn xdotool_key(key: &str) -> Result<String, String> {
 
 #[cfg(target_os = "linux")]
 fn execute_wtype(bin: &str, action: &DesktopAction) -> Result<String, String> {
-    let wtype_mod = |key: &str| {
-        match compact_key(key).as_str() {
-            "super" | "win" | "windows" | "meta" | "command" => "logo".to_string(),
-            other => other.to_string(),
-        }
+    let wtype_mod = |key: &str| match compact_key(key).as_str() {
+        "super" | "win" | "windows" | "meta" | "command" => "logo".to_string(),
+        other => other.to_string(),
     };
     let mut args: Vec<String> = Vec::new();
     // Пауза 100 мс между событиями обязательна: без неё композитор
@@ -459,21 +550,49 @@ fn execute_wtype(bin: &str, action: &DesktopAction) -> Result<String, String> {
             // модификаторы, нажать и отпустить основную клавишу,
             // отпустить модификаторы.
             for key in keys.iter().filter(|k| is_modifier(k)) {
-                args.extend(["-M".into(), wtype_mod(key).into(), "-s".into(), PAUSE.into()]);
+                args.extend([
+                    "-M".into(),
+                    wtype_mod(key).into(),
+                    "-s".into(),
+                    PAUSE.into(),
+                ]);
             }
             let primary = keys
                 .iter()
                 .find(|k| !is_modifier(k))
                 .ok_or("В сочетании отсутствует основная клавиша")?;
             let keysym = xdotool_key(primary)?;
-            args.extend(["-s".into(), PAUSE.into(), "-P".into(), keysym.clone(), "-s".into(), PAUSE.into(), "-p".into(), keysym]);
+            args.extend([
+                "-s".into(),
+                PAUSE.into(),
+                "-P".into(),
+                keysym.clone(),
+                "-s".into(),
+                PAUSE.into(),
+                "-p".into(),
+                keysym,
+            ]);
             for key in keys.iter().filter(|k| is_modifier(k)).rev() {
-                args.extend(["-s".into(), PAUSE.into(), "-m".into(), wtype_mod(key).into()]);
+                args.extend([
+                    "-s".into(),
+                    PAUSE.into(),
+                    "-m".into(),
+                    wtype_mod(key).into(),
+                ]);
             }
         }
         DesktopAction::PressKey { key } => {
             let keysym = xdotool_key(key)?;
-            args.extend(["-s".into(), PAUSE.into(), "-P".into(), keysym.clone(), "-s".into(), PAUSE.into(), "-p".into(), keysym]);
+            args.extend([
+                "-s".into(),
+                PAUSE.into(),
+                "-P".into(),
+                keysym.clone(),
+                "-s".into(),
+                PAUSE.into(),
+                "-p".into(),
+                keysym,
+            ]);
         }
         _ => return Err("wtype отправляет клавиши; для мыши нужен ydotool".into()),
     }
@@ -550,15 +669,54 @@ fn ydotool_keycode(key: &str) -> Result<u16, String> {
         "right" => 106,
         "down" => 108,
         "capslock" => 58,
-        "a" => 30, "b" => 48, "c" => 46, "d" => 32, "e" => 18, "f" => 33,
-        "g" => 34, "h" => 35, "i" => 23, "j" => 36, "k" => 37, "l" => 38,
-        "m" => 50, "n" => 49, "o" => 24, "p" => 25, "q" => 16, "r" => 19,
-        "s" => 31, "t" => 20, "u" => 22, "v" => 47, "w" => 17, "x" => 45,
-        "y" => 21, "z" => 44,
-        "1" => 2, "2" => 3, "3" => 4, "4" => 5, "5" => 6,
-        "6" => 7, "7" => 8, "8" => 9, "9" => 10, "0" => 11,
-        "f1" => 59, "f2" => 60, "f3" => 61, "f4" => 62, "f5" => 63, "f6" => 64,
-        "f7" => 65, "f8" => 66, "f9" => 67, "f10" => 68, "f11" => 87, "f12" => 88,
+        "a" => 30,
+        "b" => 48,
+        "c" => 46,
+        "d" => 32,
+        "e" => 18,
+        "f" => 33,
+        "g" => 34,
+        "h" => 35,
+        "i" => 23,
+        "j" => 36,
+        "k" => 37,
+        "l" => 38,
+        "m" => 50,
+        "n" => 49,
+        "o" => 24,
+        "p" => 25,
+        "q" => 16,
+        "r" => 19,
+        "s" => 31,
+        "t" => 20,
+        "u" => 22,
+        "v" => 47,
+        "w" => 17,
+        "x" => 45,
+        "y" => 21,
+        "z" => 44,
+        "1" => 2,
+        "2" => 3,
+        "3" => 4,
+        "4" => 5,
+        "5" => 6,
+        "6" => 7,
+        "7" => 8,
+        "8" => 9,
+        "9" => 10,
+        "0" => 11,
+        "f1" => 59,
+        "f2" => 60,
+        "f3" => 61,
+        "f4" => 62,
+        "f5" => 63,
+        "f6" => 64,
+        "f7" => 65,
+        "f8" => 66,
+        "f9" => 67,
+        "f10" => 68,
+        "f11" => 87,
+        "f12" => 88,
         _ => return Err(format!("Клавиша «{key}» не поддерживается ydotool")),
     };
     Ok(code)
@@ -592,11 +750,15 @@ fn execute_windows(action: &DesktopAction) -> Result<String, String> {
             key: normalize_key(key).ok_or_else(|| format!("Неизвестная клавиша «{key}»"))?,
         },
         DesktopAction::Hotkey { keys } => DesktopAction::Hotkey {
-            keys: keys.iter().map(|key| normalize_key(key).ok_or_else(|| format!("Неизвестная клавиша «{key}»"))).collect::<Result<Vec<_>, _>>()?,
+            keys: keys
+                .iter()
+                .map(|key| normalize_key(key).ok_or_else(|| format!("Неизвестная клавиша «{key}»")))
+                .collect::<Result<Vec<_>, _>>()?,
         },
         other => other.clone(),
     };
-    let json = serde_json::to_string(&canonical).map_err(|e| format!("Не удалось сериализовать действие: {e}"))?;
+    let json = serde_json::to_string(&canonical)
+        .map_err(|e| format!("Не удалось сериализовать действие: {e}"))?;
     let encoded = base64(json.as_bytes());
     let script = format!(
         r#"
@@ -643,7 +805,14 @@ switch ($a.type) {{
 "#
     );
     let output = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &script,
+        ])
         .output()
         .map_err(|e| format!("Не удалось запустить PowerShell: {e}"))?;
     output_text("PowerShell/Win32", output).map(|_| "Ввод отправлен активному окну".into())
@@ -660,8 +829,16 @@ fn base64(bytes: &[u8]) -> String {
         let n = ((b0 as u32) << 16) | ((b1 as u32) << 8) | b2 as u32;
         out.push(TABLE[((n >> 18) & 63) as usize] as char);
         out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -681,13 +858,28 @@ mod tests {
 
     #[test]
     fn rejects_invalid_hotkeys_and_text() {
-        assert!(validate(&DesktopAction::Hotkey { keys: vec!["CTRL".into()] }).is_err());
-        assert!(validate(&DesktopAction::Hotkey { keys: vec!["CTRL".into(), "SHIFT".into()] }).is_err());
+        assert!(
+            validate(&DesktopAction::Hotkey {
+                keys: vec!["CTRL".into()]
+            })
+            .is_err()
+        );
+        assert!(
+            validate(&DesktopAction::Hotkey {
+                keys: vec!["CTRL".into(), "SHIFT".into()]
+            })
+            .is_err()
+        );
         assert!(validate(&DesktopAction::TypeText { text: "".into() }).is_err());
     }
 
     #[test]
     fn accepts_a_typical_desktop_workflow_key_chord() {
-        assert!(validate(&DesktopAction::Hotkey { keys: vec!["CTRL".into(), "SHIFT".into(), "S".into()] }).is_ok());
+        assert!(
+            validate(&DesktopAction::Hotkey {
+                keys: vec!["CTRL".into(), "SHIFT".into(), "S".into()]
+            })
+            .is_ok()
+        );
     }
 }

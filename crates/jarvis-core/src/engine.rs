@@ -405,8 +405,7 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                 Ok(d) => {
                     // Предзаполняем окно хвостом pre-roll: свежий детектор
                     // иначе первые window_ms слеп (буфер копится заново).
-                    let prefill: Vec<f32> =
-                        audio_history.iter().copied().collect();
+                    let prefill: Vec<f32> = audio_history.iter().copied().collect();
                     wake_worker.replace_with_prefill(d, prefill);
                     println!("🔄 Модель wake word обновлена");
                 }
@@ -616,7 +615,9 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                                 // выключив фильтр в настройках.
                                 if !speaker_hint_spoken {
                                     speaker_hint_spoken = true;
-                                    println!("🎙️ Фильтр голоса недоступен ({reason}) — пропускаю всё");
+                                    println!(
+                                        "🎙️ Фильтр голоса недоступен ({reason}) — пропускаю всё"
+                                    );
                                     let _ = h.events.send(JarvisEvent::Log {
                                         message: format!(
                                             "Фильтр голоса недоступен ({reason}) — проверка отключена"
@@ -692,8 +693,7 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                             // слушания бесконечно, съедая цикл за циклом.
                             if !noise_input || followup_deadline.is_none() {
                                 listen_window_secs = settings_snap.followup_window_secs;
-                                followup_deadline =
-                                    followup_deadline_after(listen_window_secs);
+                                followup_deadline = followup_deadline_after(listen_window_secs);
                             }
                             audio_history.clear();
                             let _ = h.events.send(JarvisEvent::StateChanged {
@@ -822,8 +822,7 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                 // работать до конца сессии.
                 let probe_id = verify_id;
                 verify_id = verify_id.wrapping_add(1);
-                if h
-                    .speaker_tx
+                if h.speaker_tx
                     .try_send(SpeakerQuery::Verify {
                         id: probe_id,
                         samples: barge.recent_window(BARGE_VERIFY_WINDOW_SECS),
@@ -876,8 +875,7 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                 quiet_streak = 0;
                 state = AppState::WaitingForCommand;
                 listen_window_secs = settings_snap.followup_window_secs;
-                followup_deadline =
-                    Some(Instant::now() + Duration::from_secs(listen_window_secs));
+                followup_deadline = Some(Instant::now() + Duration::from_secs(listen_window_secs));
             }
             continue;
         }

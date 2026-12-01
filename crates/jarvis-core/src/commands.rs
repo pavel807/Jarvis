@@ -210,9 +210,7 @@ impl CommandsConfig {
         }
         // Музыка: «включи музыку» — это плеер, а не запуск приложения.
         // «Открыть музыку» — наоборот, команда пользователя.
-        if crate::router::request_is_media(&target)
-            && !direction.starts_with("откры")
-        {
+        if crate::router::request_is_media(&target) && !direction.starts_with("откры") {
             return None;
         }
 
@@ -248,10 +246,11 @@ impl CommandsConfig {
                     continue;
                 }
                 let needle: Vec<&str> = joined.split_whitespace().collect();
-                let Some(start) = words
-                    .windows(needle.len())
-                    .position(|w| w.iter().zip(needle.iter()).all(|(word, t)| word_eq(word, t)))
-                else {
+                let Some(start) = words.windows(needle.len()).position(|w| {
+                    w.iter()
+                        .zip(needle.iter())
+                        .all(|(word, t)| word_eq(word, t))
+                }) else {
                     continue;
                 };
                 let len = needle.len();
@@ -325,14 +324,9 @@ fn word_eq(word: &str, trigger: &str) -> bool {
     if min_len < 5 || a.len().abs_diff(b.len()) > 3 {
         return false;
     }
-    let common = a
-        .iter()
-        .zip(b.iter())
-        .take_while(|(x, y)| x == y)
-        .count();
+    let common = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
     common + 2 >= min_len
 }
-
 
 /// Фразы, которыми просят замолчать: остановить речь и диалог.
 ///
@@ -517,7 +511,9 @@ pub fn execute_command(
             Err(e) => {
                 let msg = format!("Не удалось открыть {action_value}: {e}");
                 eprintln!("⚠️ {msg}");
-                let _ = events.send(JarvisEvent::Error { message: msg.clone() });
+                let _ = events.send(JarvisEvent::Error {
+                    message: msg.clone(),
+                });
                 let _ = audio_tx.send(AudioMessage::SynthesizeAndPlay(msg));
                 false
             }
@@ -537,7 +533,9 @@ pub fn execute_command(
                 Err(e) => {
                     let msg = format!("Не удалось открыть {}: {e}", target.display());
                     eprintln!("⚠️ {msg}");
-                    let _ = events.send(JarvisEvent::Error { message: msg.clone() });
+                    let _ = events.send(JarvisEvent::Error {
+                        message: msg.clone(),
+                    });
                     let _ = audio_tx.send(AudioMessage::SynthesizeAndPlay(msg));
                     false
                 }
@@ -568,7 +566,9 @@ pub fn execute_command(
                 Err(e) => {
                     let msg = format!("Не удалось открыть браузер: {e}");
                     eprintln!("⚠️ {msg}");
-                    let _ = events.send(JarvisEvent::Error { message: msg.clone() });
+                    let _ = events.send(JarvisEvent::Error {
+                        message: msg.clone(),
+                    });
                     let _ = audio_tx.send(AudioMessage::SynthesizeAndPlay(msg));
                     false
                 }
@@ -582,7 +582,9 @@ pub fn execute_command(
             let query = extract_search_query(raw_text, &cmd.trigger_words);
             if query.is_empty() {
                 let msg = "Не удалось выделить поисковый запрос".to_string();
-                let _ = events.send(JarvisEvent::Error { message: msg.clone() });
+                let _ = events.send(JarvisEvent::Error {
+                    message: msg.clone(),
+                });
                 let _ = audio_tx.send(AudioMessage::SynthesizeAndPlay(msg));
                 return false;
             }
@@ -648,7 +650,9 @@ pub fn execute_command(
                 let events = events.clone();
                 std::thread::spawn(move || {
                     let outcome = crate::tools::execute(
-                        crate::tools::ToolCall::QuitApp { name: app_name.clone() },
+                        crate::tools::ToolCall::QuitApp {
+                            name: app_name.clone(),
+                        },
                         &audio,
                         &events,
                     );
@@ -701,7 +705,9 @@ pub fn execute_command(
             } else {
                 let msg = format!("Не удалось запустить: {action_value}");
                 eprintln!("⚠️ {msg}");
-                let _ = events.send(JarvisEvent::Error { message: msg.clone() });
+                let _ = events.send(JarvisEvent::Error {
+                    message: msg.clone(),
+                });
                 let _ = audio_tx.send(AudioMessage::SynthesizeAndPlay(msg));
                 false
             }
@@ -795,14 +801,11 @@ pub fn run_command_from(
         .find(|c| c.name.eq_ignore_ascii_case(wanted))
         // Модель могла назвать команду триггером — примем и это.
         .or_else(|| {
-            cfg.commands
-                .iter()
-                .filter(|c| c.enabled)
-                .find(|c| {
-                    c.trigger_words
-                        .iter()
-                        .any(|t| t.trim().eq_ignore_ascii_case(wanted))
-                })
+            cfg.commands.iter().filter(|c| c.enabled).find(|c| {
+                c.trigger_words
+                    .iter()
+                    .any(|t| t.trim().eq_ignore_ascii_case(wanted))
+            })
         });
 
     let Some(cmd) = cmd.cloned() else {
@@ -825,9 +828,11 @@ pub fn run_command_from(
     let action_value = substitute_params(cmd.action_value.trim(), args);
 
     match action_type.as_str() {
-        "url" if !action_value.is_empty() => {
-            ToolCall::OpenUrl { url: action_value, browser: None }.execute(audio_tx, events)
+        "url" if !action_value.is_empty() => ToolCall::OpenUrl {
+            url: action_value,
+            browser: None,
         }
+        .execute(audio_tx, events),
         "path" => ToolCall::OpenPath { path: action_value }.execute(audio_tx, events),
         "app" => ToolCall::OpenApp {
             name: action_value.clone(),

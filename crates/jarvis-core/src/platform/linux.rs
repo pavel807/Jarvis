@@ -254,7 +254,11 @@ fn find_desktop_app(want: &str) -> Option<DesktopApp> {
     // (реальный случай: вместо терминала открывался Docker).
     if crate::platform::is_terminal_request(want) {
         let names: Vec<String> = apps.iter().map(|a| a.name.clone()).collect();
-        let by_category: Vec<String> = apps.iter().filter(|a| a.terminal).map(|a| a.name.clone()).collect();
+        let by_category: Vec<String> = apps
+            .iter()
+            .filter(|a| a.terminal)
+            .map(|a| a.name.clone())
+            .collect();
         if let Some(name) = crate::platform::terminal_app_name(&names, &by_category) {
             if let Some(app) = apps.iter().find(|a| a.name == name) {
                 return Some(app.clone());
@@ -450,10 +454,7 @@ pub fn terminal_category_names() -> Vec<String> {
 }
 
 pub fn app_catalog() -> Vec<String> {
-    let mut names: Vec<String> = desktop_apps()
-        .into_iter()
-        .map(|a| a.name)
-        .collect();
+    let mut names: Vec<String> = desktop_apps().into_iter().map(|a| a.name).collect();
     names.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
     names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     names.truncate(40);
@@ -620,16 +621,22 @@ fn hyprland_window_control(action: &str, app: Option<&str>) -> Option<String> {
     match verb {
         "close" | "minimize" | "maximize" | "fullscreen" | "restore" | "focus"
         | "movetodesktop" | "half_left" | "half_right" | "tab_close" | "tab_close_all"
-        | "tab_restore" | "tab_next" | "tab_prev" | "tab_new" | "window_next"
-        | "window_prev" => {}
+        | "tab_restore" | "tab_next" | "tab_prev" | "tab_new" | "window_next" | "window_prev" => {}
         _ => return None,
     }
     let is_self = app.is_some() && crate::platform::is_self_window_target(app.unwrap_or(""));
     let target = match app {
         Some(wanted)
             if is_self
-                || ["активное", "активную", "активный", "это", "текущее", "active"]
-                    .contains(&wanted.trim().to_lowercase().as_str()) =>
+                || [
+                    "активное",
+                    "активную",
+                    "активный",
+                    "это",
+                    "текущее",
+                    "active",
+                ]
+                .contains(&wanted.trim().to_lowercase().as_str()) =>
         {
             // Своё окно ищем по классу, «активное» — по активному.
             if is_self {
@@ -697,8 +704,12 @@ fn hyprland_window_action(window: &LinuxWindow, action: &str) -> String {
             // служебный воркспейс «hidden» — из интерфейса это и есть свернуть.
             let ok = run_ok(
                 "hyprctl",
-                &["dispatch",
-                  &format!("hl.dsp.window.move({{ workspace = \"special:hidden\", window = \"{sel}\" }})")],
+                &[
+                    "dispatch",
+                    &format!(
+                        "hl.dsp.window.move({{ workspace = \"special:hidden\", window = \"{sel}\" }})"
+                    ),
+                ],
             );
             for _ in 0..6 {
                 match hypr_window_state(&addr) {
@@ -712,20 +723,30 @@ fn hyprland_window_action(window: &LinuxWindow, action: &str) -> String {
             format!("Окно {title} не свернулось")
         }
         "maximize" | "fullscreen" => {
-            let mode = if action == "fullscreen" { "fullscreen" } else { "maximized" };
-            let before = hypr_window_state(&addr)
-                .map(|(_, _, fs)| fs)
-                .unwrap_or(0);
+            let mode = if action == "fullscreen" {
+                "fullscreen"
+            } else {
+                "maximized"
+            };
+            let before = hypr_window_state(&addr).map(|(_, _, fs)| fs).unwrap_or(0);
             run_ok(
                 "hyprctl",
-                &["dispatch",
-                  &format!("hl.dsp.window.fullscreen({{ window = \"{sel}\", mode = \"{mode}\", action = \"toggle\" }})")],
+                &[
+                    "dispatch",
+                    &format!(
+                        "hl.dsp.window.fullscreen({{ window = \"{sel}\", mode = \"{mode}\", action = \"toggle\" }})"
+                    ),
+                ],
             );
             let after = hypr_window_state(&addr).map(|(_, _, fs)| fs).unwrap_or(0);
             if before == 0 && after != 0 {
                 format!(
                     "{} окно {title}",
-                    if mode == "fullscreen" { "Развернул на весь экран" } else { "Развёрнул до максимума" }
+                    if mode == "fullscreen" {
+                        "Развернул на весь экран"
+                    } else {
+                        "Развёрнул до максимума"
+                    }
                 )
             } else if before != 0 && after == 0 {
                 format!("Вернул окно {title} к обычному виду")
@@ -734,8 +755,7 @@ fn hyprland_window_action(window: &LinuxWindow, action: &str) -> String {
             }
         }
         "restore" => {
-            let (exists, ws, fs) = hypr_window_state(&addr)
-                .unwrap_or((false, String::new(), 0));
+            let (exists, ws, fs) = hypr_window_state(&addr).unwrap_or((false, String::new(), 0));
             if !exists {
                 return format!("Окно {title} уже закрыто");
             }
@@ -748,8 +768,12 @@ fn hyprland_window_action(window: &LinuxWindow, action: &str) -> String {
                     .unwrap_or_else(|| "1".to_string());
                 run_ok(
                     "hyprctl",
-                    &["dispatch",
-                      &format!("hl.dsp.window.move({{ workspace = \"{current}\", window = \"{sel}\" }})")],
+                    &[
+                        "dispatch",
+                        &format!(
+                            "hl.dsp.window.move({{ workspace = \"{current}\", window = \"{sel}\" }})"
+                        ),
+                    ],
                 );
                 return match hypr_window_state(&addr) {
                     Some((true, ws2, _)) if !ws2.starts_with("special") => {
@@ -764,14 +788,18 @@ fn hyprland_window_action(window: &LinuxWindow, action: &str) -> String {
                 let mode = if fs == 2 { "fullscreen" } else { "maximized" };
                 run_ok(
                     "hyprctl",
-                    &["dispatch",
-                      &format!("hl.dsp.window.fullscreen({{ window = \"{sel}\", mode = \"{mode}\", action = \"toggle\" }})")],
+                    &[
+                        "dispatch",
+                        &format!(
+                            "hl.dsp.window.fullscreen({{ window = \"{sel}\", mode = \"{mode}\", action = \"toggle\" }})"
+                        ),
+                    ],
                 );
                 // Hyprland применяет диспетчер асинхронно: читаем с ретраем.
                 for _ in 0..6 {
                     match hypr_window_state(&addr) {
                         Some((true, _, fs2)) if fs2 == 0 => {
-                            return format!("Вернул окно {title} к обычному виду")
+                            return format!("Вернул окно {title} к обычному виду");
                         }
                         _ => std::thread::sleep(Duration::from_millis(300)),
                     }
@@ -783,12 +811,19 @@ fn hyprland_window_action(window: &LinuxWindow, action: &str) -> String {
         "focus" => {
             let ok = run_ok(
                 "hyprctl",
-                &["dispatch", &format!("hl.dsp.focus({{ window = \"{sel}\" }})")],
+                &[
+                    "dispatch",
+                    &format!("hl.dsp.focus({{ window = \"{sel}\" }})"),
+                ],
             );
             let _ = run_ok(
                 "hyprctl",
-                &["dispatch",
-                  &format!("hl.dsp.window.alter_zorder({{ mode = \"top\", window = \"{sel}\" }})")],
+                &[
+                    "dispatch",
+                    &format!(
+                        "hl.dsp.window.alter_zorder({{ mode = \"top\", window = \"{sel}\" }})"
+                    ),
+                ],
             );
             let active = run("hyprctl", &["-j", "activewindow"])
                 .ok()
@@ -807,8 +842,12 @@ fn hyprland_window_action(window: &LinuxWindow, action: &str) -> String {
                 Some(target) => {
                     run_ok(
                         "hyprctl",
-                        &["dispatch",
-                          &format!("hl.dsp.window.move({{ workspace = \"{target}\", window = \"{sel}\" }})")],
+                        &[
+                            "dispatch",
+                            &format!(
+                                "hl.dsp.window.move({{ workspace = \"{target}\", window = \"{sel}\" }})"
+                            ),
+                        ],
                     );
                     // Верификация: окно обязано оказаться на столе N.
                     for _ in 0..6 {
@@ -835,7 +874,10 @@ fn hyprland_window_action(window: &LinuxWindow, action: &str) -> String {
                 .map(|w| w.id);
             run_ok(
                 "hyprctl",
-                &["dispatch", &format!("hl.dsp.focus({{ direction = \"{dir}\" }})")],
+                &[
+                    "dispatch",
+                    &format!("hl.dsp.focus({{ direction = \"{dir}\" }})"),
+                ],
             );
             for _ in 0..5 {
                 let now = run("hyprctl", &["-j", "activewindow"])
@@ -876,7 +918,10 @@ fn hyprland_window_action(window: &LinuxWindow, action: &str) -> String {
             if !already_active {
                 run_ok(
                     "hyprctl",
-                    &["dispatch", &format!("hl.dsp.focus({{ window = \"{sel}\" }})")],
+                    &[
+                        "dispatch",
+                        &format!("hl.dsp.focus({{ window = \"{sel}\" }})"),
+                    ],
                 );
                 std::thread::sleep(Duration::from_millis(600));
             }
@@ -950,7 +995,10 @@ fn hypr_desktop_switch(number: Option<&str>) -> String {
     };
     run_ok(
         "hyprctl",
-        &["dispatch", &format!("hl.dsp.focus({{ workspace = {target} }})")],
+        &[
+            "dispatch",
+            &format!("hl.dsp.focus({{ workspace = {target} }})"),
+        ],
     );
     for _ in 0..5 {
         let active = run("hyprctl", &["-j", "activeworkspace"])
@@ -985,7 +1033,10 @@ fn hypr_desktop_step(step: i64) -> String {
     };
     run_ok(
         "hyprctl",
-        &["dispatch", &format!("hl.dsp.focus({{ workspace = \"{target}\" }})")],
+        &[
+            "dispatch",
+            &format!("hl.dsp.focus({{ workspace = \"{target}\" }})"),
+        ],
     );
     for _ in 0..5 {
         let active = run("hyprctl", &["-j", "activeworkspace"])
@@ -1030,8 +1081,12 @@ fn hypr_minimize_all() -> String {
     for addr in &visible {
         run_ok(
             "hyprctl",
-            &["dispatch",
-              &format!("hl.dsp.window.move({{ workspace = \"special:hidden\", window = \"address:{addr}\" }})")],
+            &[
+                "dispatch",
+                &format!(
+                    "hl.dsp.window.move({{ workspace = \"special:hidden\", window = \"address:{addr}\" }})"
+                ),
+            ],
         );
     }
     for _ in 0..5 {
@@ -1116,18 +1171,25 @@ fn hypr_window_half(addr: &str, title: &str, left: bool) -> String {
     if !hypr_window_is_floating(addr) {
         run_ok(
             "hyprctl",
-            &["dispatch", &format!("hl.dsp.window.float({{ window = \"{sel}\" }})")],
+            &[
+                "dispatch",
+                &format!("hl.dsp.window.float({{ window = \"{sel}\" }})"),
+            ],
         );
     }
     run_ok(
         "hyprctl",
-        &["dispatch",
-          &format!("hl.dsp.window.resize({{ x = {w}, y = {h}, window = \"{sel}\" }})")],
+        &[
+            "dispatch",
+            &format!("hl.dsp.window.resize({{ x = {w}, y = {h}, window = \"{sel}\" }})"),
+        ],
     );
     run_ok(
         "hyprctl",
-        &["dispatch",
-          &format!("hl.dsp.window.move({{ x = {x}, y = {top}, window = \"{sel}\" }})")],
+        &[
+            "dispatch",
+            &format!("hl.dsp.window.move({{ x = {x}, y = {top}, window = \"{sel}\" }})"),
+        ],
     );
     for _ in 0..5 {
         if let Some(((ax, ay), (sw, sh))) = hypr_window_geometry(addr) {
@@ -1191,7 +1253,8 @@ fn hypr_window_title(addr: &str) -> Option<String> {
 }
 
 /// Состояние окна из IPC: (существует, имя воркспейса, fullscreen 0/1/2).
-fn hypr_window_state(addr: &str) -> Option<(bool, String, i64)> {    let out = run("hyprctl", &["-j", "clients"]).ok()?;
+fn hypr_window_state(addr: &str) -> Option<(bool, String, i64)> {
+    let out = run("hyprctl", &["-j", "clients"]).ok()?;
     let v: serde_json::Value = serde_json::from_str(&out).ok()?;
     for w in v.as_array()? {
         if w.get("address")?.as_str()? == addr {
@@ -1218,7 +1281,11 @@ fn parse_hypr_single(out: &str) -> Option<LinuxWindow> {
     let v: serde_json::Value = serde_json::from_str(out).ok()?;
     let class = v.get("class")?.as_str()?.to_string();
     let title = v.get("title")?.as_str()?.to_string();
-    let id = v.get("address").and_then(|a| a.as_str()).unwrap_or("").to_string();
+    let id = v
+        .get("address")
+        .and_then(|a| a.as_str())
+        .unwrap_or("")
+        .to_string();
     Some(LinuxWindow { id, class, title })
 }
 
@@ -1238,7 +1305,11 @@ fn parse_hypr_clients(out: &str) -> Vec<LinuxWindow> {
                 .filter_map(|w| {
                     let class = w.get("class")?.as_str()?.to_string();
                     let title = w.get("title")?.as_str()?.to_string();
-                    let id = w.get("address").and_then(|a| a.as_str()).unwrap_or("").to_string();
+                    let id = w
+                        .get("address")
+                        .and_then(|a| a.as_str())
+                        .unwrap_or("")
+                        .to_string();
                     Some(LinuxWindow { id, class, title })
                 })
                 .collect()
@@ -1264,7 +1335,11 @@ fn hyprctl_active() -> Option<LinuxWindow> {
     let v: serde_json::Value = serde_json::from_str(&out).ok()?;
     let class = v.get("class")?.as_str()?.to_string();
     let title = v.get("title")?.as_str()?.to_string();
-    let id = v.get("address").and_then(|a| a.as_str()).unwrap_or("").to_string();
+    let id = v
+        .get("address")
+        .and_then(|a| a.as_str())
+        .unwrap_or("")
+        .to_string();
     Some(LinuxWindow { id, class, title })
 }
 
@@ -1644,7 +1719,10 @@ pub fn window_control_checked(
     // Действия без выбора окна: переключение столов и «свернуть всё».
     // Разбор «глагол номер» — номер приезжает внутри строки действия.
     let (verb, desktop) = split_action_number(action);
-    if matches!(verb, "desktop" | "minimizeall" | "desktop_next" | "desktop_prev") {
+    if matches!(
+        verb,
+        "desktop" | "minimizeall" | "desktop_next" | "desktop_prev"
+    ) {
         if in_wayland_session() && command_exists("hyprctl") {
             let result = match verb {
                 "desktop" => hypr_desktop_switch(desktop),
@@ -1661,8 +1739,15 @@ pub fn window_control_checked(
 
     let is_self = app.is_none() || app.is_some_and(crate::platform::is_self_window_target);
     let is_active = app.is_some_and(|wanted| {
-        ["активное", "активную", "активный", "это", "текущее", "active"]
-            .contains(&wanted.trim().to_lowercase().as_str())
+        [
+            "активное",
+            "активную",
+            "активный",
+            "это",
+            "текущее",
+            "active",
+        ]
+        .contains(&wanted.trim().to_lowercase().as_str())
     });
 
     let window = if is_self {
@@ -1732,9 +1817,7 @@ pub fn window_control_checked(
             );
         }
         if is_active {
-            return WindowControlOutcome::Done(
-                "Не нашёл активное приложение с окном".to_string(),
-            );
+            return WindowControlOutcome::Done("Не нашёл активное приложение с окном".to_string());
         }
         return WindowControlOutcome::Done(format!(
             "Приложение {name} не найдено среди открытых{}",
@@ -2047,10 +2130,7 @@ pub fn get_volume() -> Option<u8> {
             // «[playback 66%]» — берём первый процент в скобках
             if let Some(start) = text.find('[') {
                 let tail = &text[start + 1..];
-                let pct: String = tail
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit())
-                    .collect();
+                let pct: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
                 if let Ok(v) = pct.parse::<u8>() {
                     return Some(v.min(100));
                 }
@@ -2352,7 +2432,11 @@ mod hypr_tests {
             {"address":"0xabc","hidden":false,"mapped":false,"class":"x","title":"не смаппено"}
         ]"#;
         let windows = parse_hypr_clients(out);
-        assert_eq!(windows.len(), 1, "скрытые и не смаппенные окна — не наблюдение");
+        assert_eq!(
+            windows.len(),
+            1,
+            "скрытые и не смаппенные окна — не наблюдение"
+        );
         assert_eq!(windows[0].class, "foot");
         assert_eq!(windows[0].title, "paveldev@omarchy:~");
     }
@@ -2370,4 +2454,3 @@ mod hypr_tests {
         assert_eq!(v.get("class").unwrap().as_str(), Some("jarvis-app"));
     }
 }
-

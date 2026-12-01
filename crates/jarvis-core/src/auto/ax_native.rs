@@ -147,9 +147,7 @@ fn cf_string_value(value: CFTypeRef) -> Option<String> {
 fn attribute_string(element: AXUIElementRef, attribute: &str) -> Option<String> {
     let key = cf_str(attribute);
     let mut value: CFTypeRef = ptr::null();
-    let err = unsafe {
-        AXUIElementCopyAttributeValue(element, cf_string_ref(&key), &mut value)
-    };
+    let err = unsafe { AXUIElementCopyAttributeValue(element, cf_string_ref(&key), &mut value) };
     if err != 0 || value.is_null() {
         return None;
     }
@@ -161,9 +159,7 @@ fn attribute_string(element: AXUIElementRef, attribute: &str) -> Option<String> 
 fn attribute_children(element: AXUIElementRef) -> Vec<AXUIElementRef> {
     let key = cf_str("AXChildren");
     let mut value: CFTypeRef = ptr::null();
-    let err = unsafe {
-        AXUIElementCopyAttributeValue(element, cf_string_ref(&key), &mut value)
-    };
+    let err = unsafe { AXUIElementCopyAttributeValue(element, cf_string_ref(&key), &mut value) };
     if err != 0 || value.is_null() {
         return Vec::new();
     }
@@ -282,21 +278,10 @@ pub fn collect(pid: i32) -> Result<NativeSnapshot, String> {
         if window_title.is_empty() {
             window_title = attribute_string(*window, "AXTitle").unwrap_or_default();
         }
-        walk(
-            *window,
-            1,
-            index + 1,
-            &mut elements,
-            &mut refs,
-            &mut 0usize,
-        );
+        walk(*window, 1, index + 1, &mut elements, &mut refs, &mut 0usize);
     }
 
-    let snapshot = ScreenSnapshot::new(
-        String::new(),
-        window_title,
-        elements,
-    );
+    let snapshot = ScreenSnapshot::new(String::new(), window_title, elements);
     Ok(NativeSnapshot { snapshot, refs })
 }
 
@@ -328,7 +313,8 @@ fn walk(
             name = attribute_string(element, "AXIdentifier").unwrap_or_default();
         }
         description = attribute_string(element, "AXDescription").unwrap_or_default();
-        if raw_role == "AXTextField" || raw_role == "AXTextArea" || raw_role == "AXSecureTextField" {
+        if raw_role == "AXTextField" || raw_role == "AXTextArea" || raw_role == "AXSecureTextField"
+        {
             value = attribute_string(element, "AXValue").unwrap_or_default();
         }
     }
@@ -365,17 +351,13 @@ pub fn press(snapshot: &NativeSnapshot, id: usize) -> Result<(), String> {
         .copied()
         .ok_or_else(|| "элемент не найден в снимке".to_string())?;
     let action = cf_str("AXPress");
-    let err = unsafe {
-        AXUIElementPerformAction(element, cf_string_ref(&action), ptr::null())
-    };
+    let err = unsafe { AXUIElementPerformAction(element, cf_string_ref(&action), ptr::null()) };
     match err {
         0 => Ok(()),
         AX_ERROR_ILLEGAL_ARGUMENT | AX_ERROR_CANNOT_PERFORM => {
             Err("элемент не поддерживает нажатие".to_string())
         }
-        AX_ERROR_APPLICATION_NOT_ACTIVE => {
-            Err("приложение не в переднем плане".to_string())
-        }
+        AX_ERROR_APPLICATION_NOT_ACTIVE => Err("приложение не в переднем плане".to_string()),
         other => Err(format!("Accessibility вернул ошибку {other}")),
     }
 }
@@ -436,11 +418,7 @@ pub fn frontmost_app() -> Option<String> {
         .output()
         .ok()?;
     let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if text.is_empty() {
-        None
-    } else {
-        Some(text)
-    }
+    if text.is_empty() { None } else { Some(text) }
 }
 
 /// Снимок переднего приложения.

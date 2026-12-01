@@ -8,7 +8,7 @@
 //! а после неё 2B-модель отвечала отсебятиной («Завтра будет ноябрь»).
 //! Вопрос «какая погода» — это данные, а не рассуждение: запрос → ответ.
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
 use std::time::Duration;
 
@@ -45,7 +45,9 @@ pub struct Weather {
 /// (в любом падеже) или значение `weather_city` из настроек.
 pub fn fetch(city: &str) -> Result<Weather> {
     let (name, lat, lon) = locate(city)?;
-    let url = format!("https://api.met.no/weatherapi/locationforecast/2.0/compact?lat={lat:.4}&lon={lon:.4}");
+    let url = format!(
+        "https://api.met.no/weatherapi/locationforecast/2.0/compact?lat={lat:.4}&lon={lon:.4}"
+    );
     let response = agent()
         .get(&url)
         .header("User-Agent", USER_AGENT)
@@ -96,14 +98,26 @@ pub fn speak_answer(weather: &Weather) -> String {
 /// Температура словами: «минус 3 градуса» / «плюс 11 градусов».
 fn degrees(t: f64) -> String {
     let rounded = t.round() as i64;
-    let sign = if rounded < 0 { "минус" } else { "плюс" };
-    format!("{sign} {} {}", rounded.abs(), plural(rounded.abs(), ("градус", "градуса", "градусов")))
+    let sign = if rounded < 0 {
+        "минус"
+    } else {
+        "плюс"
+    };
+    format!(
+        "{sign} {} {}",
+        rounded.abs(),
+        plural(rounded.abs(), ("градус", "градуса", "градусов"))
+    )
 }
 
 /// Ветер словами: «3 метра в секунду» (последнее слово подставит вызывающий).
 fn wind_words(w: f64) -> String {
     let rounded = w.round().max(0.0) as i64;
-    format!("{} {}", rounded, plural(rounded, ("метр", "метра", "метров")))
+    format!(
+        "{} {}",
+        rounded,
+        plural(rounded, ("метр", "метра", "метров"))
+    )
 }
 
 /// Русское склонение: 1 градус, 2 градуса, 5 градусов (11–14 — градусов).
@@ -164,9 +178,23 @@ pub fn is_weather_question(text: &str) -> bool {
 
 /// Слова-не-города: «на улице» значит «снаружи», а не город.
 const NOT_A_CITY: &[&str] = &[
-    "улице", "улицы", "дворе", "доме", "дома", "квартире", "комнате",
-    "офисе", "интернете", "экране", "сайте", "карте", "окне", "балу",
-    "работе", "кухне", "мире",
+    "улице",
+    "улицы",
+    "дворе",
+    "доме",
+    "дома",
+    "квартире",
+    "комнате",
+    "офисе",
+    "интернете",
+    "экране",
+    "сайте",
+    "карте",
+    "окне",
+    "балу",
+    "работе",
+    "кухне",
+    "мире",
 ];
 
 /// Вытащить город из фразы: слово после «в/во/на» («в Москве», «на улице»).
@@ -295,10 +323,7 @@ mod tests {
             extract_city("Какая сейчас погода на улице в Москве?"),
             Some("москве".into())
         );
-        assert_eq!(
-            extract_city("погода в городе Сочи"),
-            Some("сочи".into())
-        );
+        assert_eq!(extract_city("погода в городе Сочи"), Some("сочи".into()));
         // «на улице» — снаружи, не город: берём город по умолчанию.
         assert_eq!(extract_city("какая погода на улице"), None);
         assert_eq!(extract_city("погода"), None);
@@ -308,8 +333,14 @@ mod tests {
     fn symbols_translate_to_speech() {
         assert_eq!(describe_symbol("cloudy"), "облачно");
         assert_eq!(describe_symbol("partlycloudy_day"), "переменная облачность");
-        assert_eq!(describe_symbol("lightrainsnowshowers_night"), "небольшой мокрый снег");
-        assert_eq!(describe_symbol("rainshowersandthunder_day"), "дождь с грозой");
+        assert_eq!(
+            describe_symbol("lightrainsnowshowers_night"),
+            "небольшой мокрый снег"
+        );
+        assert_eq!(
+            describe_symbol("rainshowersandthunder_day"),
+            "дождь с грозой"
+        );
         assert_eq!(describe_symbol("clearsky"), "ясно");
     }
 
@@ -343,6 +374,9 @@ mod tests {
             description: "облачно".into(),
         };
         let speech = speak_answer(&w);
-        assert_eq!(speech, "Сейчас Москва — облачно, температура минус 3 градуса, ветер 4 метра в секунду.");
+        assert_eq!(
+            speech,
+            "Сейчас Москва — облачно, температура минус 3 градуса, ветер 4 метра в секунду."
+        );
     }
 }

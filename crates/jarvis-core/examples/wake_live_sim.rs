@@ -24,9 +24,7 @@ fn read_wav_16k(path: &str) -> Result<(Vec<f32>, usize)> {
     let spec = reader.spec();
     // Записи бывают и Float32 (train/*.wav — 44.1 кГц float), и целочисленные.
     let raw: Vec<f32> = match spec.sample_format {
-        hound::SampleFormat::Float => {
-            reader.samples::<f32>().map(|s| s.unwrap_or(0.0)).collect()
-        }
+        hound::SampleFormat::Float => reader.samples::<f32>().map(|s| s.unwrap_or(0.0)).collect(),
         hound::SampleFormat::Int => reader
             .samples::<i32>()
             .map(|s| s.unwrap_or(0) as f32 / (1i32 << (spec.bits_per_sample - 1)) as f32)

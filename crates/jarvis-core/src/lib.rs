@@ -9,7 +9,9 @@ pub fn init_tuning() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
         let threads = cores.min(4).max(1).to_string();
         // RAYON_NUM_THREADS читается rayon'ом при создании глобального пула —
         // до первого par_iter. set_var небезопасен в edition 2024: других
@@ -29,12 +31,12 @@ pub(crate) mod test_support {
 pub mod agent;
 pub mod applescript;
 pub mod asr;
+pub mod audio;
 /// FFI-привязки к C API audio.cpp: OmniVoice (TTS) и GigaAM-v4 (ASR).
 #[cfg(audiocpp_linked)]
 pub mod audiocpp_ffi;
 /// Тихие логи audio.cpp: Metal-шум уходит из stderr.
 pub mod audiocpp_log;
-pub mod audio;
 pub mod calc;
 pub mod choice;
 pub mod commands;
@@ -84,7 +86,12 @@ fn time_now_rfc3339() -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
     let rem = secs % 86400;
-    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, (rem % 3600) / 60, rem % 60)
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
 }
 
 /// Стартовый прогрев «знания о системе»: сканирование установленных
@@ -113,7 +120,11 @@ pub fn warm_startup() {
             .ok()
             .and_then(|s| std::fs::write(&file, s).ok())
         {
-            Some(()) => println!("📚 База приложений: {} записей — {}", apps.len(), file.display()),
+            Some(()) => println!(
+                "📚 База приложений: {} записей — {}",
+                apps.len(),
+                file.display()
+            ),
             None => eprintln!("⚠️ Не записал базу приложений в {}", file.display()),
         }
     });
@@ -132,6 +143,7 @@ pub mod site_cache;
 pub mod telegram;
 // Фильтр говорящего (speakrs) — десктопная фича: без постоянного
 // прослушивания на телефоне профилю голоса неоткуда взяться.
+pub mod auto;
 #[cfg(not(target_os = "ios"))]
 pub mod speaker;
 pub mod stt;
@@ -144,8 +156,11 @@ pub mod topic;
 pub mod tts;
 pub mod tts_normalizer;
 pub mod tts_omnivoice;
-pub mod auto;
 // Wake-слово (RustPotter) — десктоп: на iOS слушание включается кнопкой.
+/// Мобильный движок iOS: tap-to-talk (микрофон → GigaAM → LLM →
+/// ZONOS3) на тех же моделях, что и десктоп, без wake-слова и автоматизации.
+#[cfg(target_os = "ios")]
+pub mod mobile;
 #[cfg(not(target_os = "ios"))]
 pub mod wake;
 #[cfg(not(target_os = "ios"))]
@@ -157,7 +172,3 @@ pub mod wake_train;
 pub mod wake_worker;
 pub mod weather;
 pub mod web;
-/// Мобильный движок iOS: tap-to-talk (микрофон → GigaAM → LLM →
-/// ZONOS3) на тех же моделях, что и десктоп, без wake-слова и автоматизации.
-#[cfg(target_os = "ios")]
-pub mod mobile;

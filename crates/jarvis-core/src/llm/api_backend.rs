@@ -21,8 +21,8 @@ use super::endpoints::{
 use super::streaming;
 use super::template::ChatTurn;
 use crate::events::{EventTx, JarvisEvent};
-use anyhow::{anyhow, Context, Result};
-use serde_json::{json, Value};
+use anyhow::{Context, Result, anyhow};
+use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -225,10 +225,7 @@ impl ApiEngine {
 
     /// Модель, по которой говорим сейчас.
     fn model(&self) -> String {
-        self.model
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.model.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Подменить модель: провайдер сказал, что такой у него нет.
@@ -311,10 +308,7 @@ impl ApiEngine {
             .send_json(&body)
             .map_err(|e| anyhow!("не удалось соединиться: {e}"))?;
         let status = response.status();
-        let text = response
-            .into_body()
-            .read_to_string()
-            .unwrap_or_default();
+        let text = response.into_body().read_to_string().unwrap_or_default();
         if status != 200 {
             let msg = serde_json::from_str::<Value>(&text)
                 .ok()
@@ -327,10 +321,13 @@ impl ApiEngine {
             if msg.is_empty() {
                 return Err(anyhow!("HTTP {status}"));
             }
-            return Err(anyhow!("HTTP {status}: {}", msg.chars().take(200).collect::<String>()));
+            return Err(anyhow!(
+                "HTTP {status}: {}",
+                msg.chars().take(200).collect::<String>()
+            ));
         }
-        let parsed: Value = serde_json::from_str(&text)
-            .map_err(|e| anyhow!("странный ответ провайдера: {e}"))?;
+        let parsed: Value =
+            serde_json::from_str(&text).map_err(|e| anyhow!("странный ответ провайдера: {e}"))?;
         let answer = parsed
             .pointer("/choices/0/message/content")
             .and_then(Value::as_str)
@@ -410,8 +407,8 @@ impl ApiEngine {
                 }
             };
             let status = response.status();
-            let retryable = status == ureq::http::StatusCode::TOO_MANY_REQUESTS
-                || status.is_server_error();
+            let retryable =
+                status == ureq::http::StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
             if retryable && attempt < MAX_ATTEMPTS && !cancel.load(Ordering::SeqCst) {
                 let wait = retry_after(response.headers().get("retry-after"))
                     .unwrap_or(delay)
@@ -471,9 +468,7 @@ impl ApiEngine {
             let wanted = self.model();
             if let Some(pick) = self.recover_model() {
                 let _ = self.events.send(JarvisEvent::Log {
-                    message: format!(
-                        "Облако: модели «{wanted}» у провайдера нет — беру {pick}"
-                    ),
+                    message: format!("Облако: модели «{wanted}» у провайдера нет — беру {pick}"),
                 });
                 let retry_body = self.request_body(messages.clone(), &params);
                 response = self.send_with_retry(&url, &retry_body, &auth, cancel)?;
@@ -482,10 +477,7 @@ impl ApiEngine {
 
         let status = response.status();
         if status != 200 {
-            let text = response
-                .into_body()
-                .read_to_string()
-                .unwrap_or_default();
+            let text = response.into_body().read_to_string().unwrap_or_default();
             // У Яндекса текст ошибки в JSON: {"error":{"message":".."}}.
             let msg = serde_json::from_str::<Value>(&text)
                 .ok()
@@ -498,7 +490,10 @@ impl ApiEngine {
             let detail = if msg.is_empty() {
                 format!("HTTP {status}")
             } else if msg.chars().count() > 300 {
-                format!("HTTP {status}: {}", msg.chars().take(300).collect::<String>())
+                format!(
+                    "HTTP {status}: {}",
+                    msg.chars().take(300).collect::<String>()
+                )
             } else {
                 format!("HTTP {status}: {msg}")
             };
@@ -780,9 +775,7 @@ fn agent_for(url: &str) -> &'static ureq::Agent {
 /// Нужен ли этому хосту корень НУЦ Минцифры.
 fn needs_ru_roots(url: &str) -> bool {
     let host = url_host(url);
-    host.ends_with(".sberbank.ru")
-        || host.ends_with(".giga.chat")
-        || host.ends_with(".gigachat.ru")
+    host.ends_with(".sberbank.ru") || host.ends_with(".giga.chat") || host.ends_with(".gigachat.ru")
 }
 
 /// Хост из URL (без схемы, пути, пользователя и порта).
@@ -855,9 +848,7 @@ fn gigachat_access_token(basic_key: &str, scope: &str, force_refresh: bool) -> R
     }
     let fingerprint = key_fingerprint(basic_key);
     {
-        let cached = GIGACHAT_TOKEN
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let cached = GIGACHAT_TOKEN.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(t) = cached.as_ref()
             && t.fingerprint == fingerprint
             && !force_refresh
@@ -878,7 +869,9 @@ fn gigachat_access_token(basic_key: &str, scope: &str, force_refresh: bool) -> R
     let mut h = nanos ^ (pid << 32) ^ c.wrapping_mul(0x9E3779B97F4A7C15);
     let mut bytes = [0u8; 16];
     for b in &mut bytes {
-        h = h.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        h = h
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         h ^= h >> 33;
         *b = (h >> 24) as u8;
     }
@@ -887,8 +880,22 @@ fn gigachat_access_token(basic_key: &str, scope: &str, force_refresh: bool) -> R
     bytes[8] = (bytes[8] & 0x3F) | 0x80;
     let rquid = format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
     );
 
     let response = agent_for(GIGACHAT_OAUTH_URL)
@@ -948,9 +955,7 @@ fn gigachat_access_token(basic_key: &str, scope: &str, force_refresh: bool) -> R
             Instant::now() + Duration::from_secs(secs_left.saturating_sub(180))
         })
         .unwrap_or_else(|| Instant::now() + Duration::from_secs(25 * 60));
-    let mut cache = GIGACHAT_TOKEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut cache = GIGACHAT_TOKEN.lock().unwrap_or_else(|e| e.into_inner());
     *cache = Some(GigachatToken {
         token: token.clone(),
         until,
@@ -983,8 +988,8 @@ fn sleep_or_cancel(total: Duration, cancel: &AtomicBool) {
 
 #[cfg(test)]
 mod tests {
-    use crate::llm::endpoints::GIGACHAT_LEGACY_BASE_URL;
     use super::*;
+    use crate::llm::endpoints::GIGACHAT_LEGACY_BASE_URL;
     use std::sync::atomic::AtomicBool;
 
     fn engine(preset: &str, model: &str) -> ApiEngine {
@@ -1018,7 +1023,11 @@ mod tests {
     fn gigachat_agent_has_ru_ca_roots() {
         // Бандл НУЦ разбирается: хотя бы 2 сертификата (root + sub CA).
         let certs = ru_ncc_certs();
-        assert!(certs.len() >= 2, "в бандле НУЦ {} сертификатов", certs.len());
+        assert!(
+            certs.len() >= 2,
+            "в бандле НУЦ {} сертификатов",
+            certs.len()
+        );
     }
 
     #[test]
@@ -1034,7 +1043,10 @@ mod tests {
         // получил непустой набор корней.
         let mut all = system_root_certs();
         all.extend(ru_ncc_certs());
-        assert!(!all.is_empty(), "набор корней доверия не должен быть пустым");
+        assert!(
+            !all.is_empty(),
+            "набор корней доверия не должен быть пустым"
+        );
     }
 
     #[test]
@@ -1057,7 +1069,10 @@ mod tests {
             "scope=GIGACHAT_API_PERS"
         );
         // Scope юрлица — другой, он приходит из настроек.
-        assert_eq!(oauth_request_body("GIGACHAT_API_CORP"), "scope=GIGACHAT_API_CORP");
+        assert_eq!(
+            oauth_request_body("GIGACHAT_API_CORP"),
+            "scope=GIGACHAT_API_CORP"
+        );
     }
 
     #[test]
@@ -1092,7 +1107,10 @@ mod tests {
         let body = engine.request_body(vec![json!({"role": "user", "content": "привет"})], &params);
         assert_eq!(body["stream"], json!(true));
         assert_eq!(body["model"], json!("test-model"));
-        assert!(body.get("max_tokens").is_none(), "0 = без лимита, поле не ставится");
+        assert!(
+            body.get("max_tokens").is_none(),
+            "0 = без лимита, поле не ставится"
+        );
         // top_p больше не молча теряется.
         assert_eq!(body["top_p"], json!(0.9));
 
@@ -1147,10 +1165,14 @@ mod tests {
                    data:[DONE]\n";
         let cancel = AtomicBool::new(false);
         let mut seen = Vec::new();
-        let outcome = parse_sse(std::io::BufReader::new(raw.as_bytes()), &cancel, &mut |d, acc| {
-            seen.push(d.to_string());
-            assert!(acc.contains("Привет"));
-        });
+        let outcome = parse_sse(
+            std::io::BufReader::new(raw.as_bytes()),
+            &cancel,
+            &mut |d, acc| {
+                seen.push(d.to_string());
+                assert!(acc.contains("Привет"));
+            },
+        );
         assert_eq!(outcome.text, "Привет, сэр");
         assert!(outcome.done);
         assert_eq!(outcome.bad_chunks, 0);
@@ -1164,7 +1186,11 @@ mod tests {
                    data:{\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\
                    data:[DONE]\n";
         let cancel = AtomicBool::new(false);
-        let outcome = parse_sse(std::io::BufReader::new(raw.as_bytes()), &cancel, &mut |_, _| {});
+        let outcome = parse_sse(
+            std::io::BufReader::new(raw.as_bytes()),
+            &cancel,
+            &mut |_, _| {},
+        );
         // Текст не потерян из-за битого чанка, но битый чанк посчитан.
         assert_eq!(outcome.text, "Держись");
         assert_eq!(outcome.bad_chunks, 1);
@@ -1176,7 +1202,11 @@ mod tests {
         // Поток закрылся без [DONE] и без finish_reason — ответ оборван.
         let raw = "data:{\"choices\":[{\"delta\":{\"content\":\"Начало\"}}]}\n";
         let cancel = AtomicBool::new(false);
-        let outcome = parse_sse(std::io::BufReader::new(raw.as_bytes()), &cancel, &mut |_, _| {});
+        let outcome = parse_sse(
+            std::io::BufReader::new(raw.as_bytes()),
+            &cancel,
+            &mut |_, _| {},
+        );
         assert_eq!(outcome.text, "Начало");
         assert!(!outcome.done);
         assert!(outcome.finish_reason.is_none());
@@ -1185,9 +1215,14 @@ mod tests {
 
     #[test]
     fn sse_with_finish_reason_counts_as_complete() {
-        let raw = "data:{\"choices\":[{\"delta\":{\"content\":\"Итог\"},\"finish_reason\":\"stop\"}]}\n";
+        let raw =
+            "data:{\"choices\":[{\"delta\":{\"content\":\"Итог\"},\"finish_reason\":\"stop\"}]}\n";
         let cancel = AtomicBool::new(false);
-        let outcome = parse_sse(std::io::BufReader::new(raw.as_bytes()), &cancel, &mut |_, _| {});
+        let outcome = parse_sse(
+            std::io::BufReader::new(raw.as_bytes()),
+            &cancel,
+            &mut |_, _| {},
+        );
         assert!(!outcome.done, "маркера [DONE] не было");
         assert_eq!(outcome.finish_reason.as_deref(), Some("stop"));
     }
@@ -1197,7 +1232,11 @@ mod tests {
         let raw = "data:{\"choices\":[{\"delta\":{\"content\":\"раз\"}}]}\n\
                    data:{\"choices\":[{\"delta\":{\"content\":\"два\"}}]}\n";
         let cancel = AtomicBool::new(true);
-        let outcome = parse_sse(std::io::BufReader::new(raw.as_bytes()), &cancel, &mut |_, _| {});
+        let outcome = parse_sse(
+            std::io::BufReader::new(raw.as_bytes()),
+            &cancel,
+            &mut |_, _| {},
+        );
         assert!(outcome.cancelled);
         assert!(outcome.text.is_empty());
     }

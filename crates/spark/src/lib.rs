@@ -8,9 +8,9 @@
 pub mod ast;
 pub mod codegen;
 pub mod interp;
-pub mod prelude;
 pub mod lexer;
 pub mod parser;
+pub mod prelude;
 
 use logos::Logos;
 
@@ -94,9 +94,7 @@ mod tests {
 
     #[test]
     fn builtins_generate() {
-        let rust = codegen::compile_to_string(
-            parse_source("a = arg(1)\nsay(a)\n").unwrap(),
-        );
+        let rust = codegen::compile_to_string(parse_source("a = arg(1)\nsay(a)\n").unwrap());
         assert!(rust.contains("spark_arg"), "{rust}");
         assert!(rust.contains("spark_say"), "{rust}");
     }
@@ -124,8 +122,12 @@ mod tests {
             "send_hotkey(\"CTRL+SHIFT+T\")\ntype_text(\"привет\")\nwindow_focus(\"chromium\")\ndesktop_switch(2)\nvolume_set(50)\nprint(battery())\n",
         ).unwrap());
         for fn_name in [
-            "spark_send_hotkey", "spark_type_text", "spark_window_focus",
-            "spark_desktop_switch", "spark_volume_set", "spark_battery",
+            "spark_send_hotkey",
+            "spark_type_text",
+            "spark_window_focus",
+            "spark_desktop_switch",
+            "spark_volume_set",
+            "spark_battery",
         ] {
             assert!(rust.contains(fn_name), "{fn_name} отсутствует:\n{rust}");
         }
@@ -162,11 +164,21 @@ mod tests {
         // плагин с window_focus не соберётся.
         let rust = codegen::compile_to_string(parse_source("print(1)\n").unwrap());
         for fn_name in [
-            "fn spark_send_hotkey", "fn spark_type_text", "fn spark_mouse_click",
-            "fn spark_window_list", "fn spark_window_focus", "fn spark_desktop_switch",
-            "fn spark_volume_set", "fn spark_brightness_set", "fn spark_screenshot",
-            "fn spark_clip_get", "fn spark_http_get", "fn spark_app_open",
-            "fn spark_battery", "fn spark_sleep_ms", "fn spark_out",
+            "fn spark_send_hotkey",
+            "fn spark_type_text",
+            "fn spark_mouse_click",
+            "fn spark_window_list",
+            "fn spark_window_focus",
+            "fn spark_desktop_switch",
+            "fn spark_volume_set",
+            "fn spark_brightness_set",
+            "fn spark_screenshot",
+            "fn spark_clip_get",
+            "fn spark_http_get",
+            "fn spark_app_open",
+            "fn spark_battery",
+            "fn spark_sleep_ms",
+            "fn spark_out",
         ] {
             assert!(rust.contains(fn_name), "{fn_name} нет в прелюдии");
         }
@@ -176,8 +188,7 @@ mod tests {
     fn run(script: &str, args: &[&str]) -> Result<(Vec<String>, Vec<String>), String> {
         let ast = parse_source(script)?;
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        interp::interpret(&ast, &args)
-            .map(|out| (out.say, out.prints))
+        interp::interpret(&ast, &args).map(|out| (out.say, out.prints))
     }
 
     #[test]
@@ -205,7 +216,10 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert_eq!(prints, vec!["1".to_string(), "2".to_string(), "10".to_string()]);
+        assert_eq!(
+            prints,
+            vec!["1".to_string(), "2".to_string(), "10".to_string()]
+        );
         assert_eq!(say, vec!["готово".to_string()]);
         // Блок for не глотает строки после себя: dedent-границы.
         let (_, prints) = run("for i in [1, 2]:\n    print(i)\nprint(\"хвост\")\n", &[]).unwrap();
@@ -228,17 +242,17 @@ mod tests {
         assert_eq!(say[0], "файл: тест");
         let _ = std::fs::remove_file(&tmp);
         // range и len и in.
-        let (_, prints) = run("for i in range(3):\n    print(i)\nprint(\"ab\".len())\nprint(\"оп\" in \"снегопад\")", &[]).unwrap();
+        let (_, prints) = run(
+            "for i in range(3):\n    print(i)\nprint(\"ab\".len())\nprint(\"оп\" in \"снегопад\")",
+            &[],
+        )
+        .unwrap();
         assert_eq!(prints, vec!["0", "1", "2", "2", "True"]);
     }
 
     #[test]
     fn interpreter_try_except_and_honest_gaps() {
-        let (say, _) = run(
-            "try:\n    x = 1 / 0\nexcept:\n    say(\"поймала\")\n",
-            &[],
-        )
-        .unwrap();
+        let (say, _) = run("try:\n    x = 1 / 0\nexcept:\n    say(\"поймала\")\n", &[]).unwrap();
         assert_eq!(say, vec!["поймала".to_string()]);
         // Словари и классы честно требуют rustc, а не молча ломаются.
         assert!(run("d = {\"a\": 1}\n", &[]).is_err());
@@ -258,11 +272,15 @@ mod tests {
         let rs = dir.join("plugin.rs");
         std::fs::write(&rs, &rust).unwrap();
         let out = std::process::Command::new("rustc")
-            .arg("--edition").arg("2024")
-            .arg("--crate-name").arg("plugin")
-            .arg("--emit").arg("metadata")
+            .arg("--edition")
+            .arg("2024")
+            .arg("--crate-name")
+            .arg("plugin")
+            .arg("--emit")
+            .arg("metadata")
             .arg(rs.to_str().unwrap())
-            .arg("--out-dir").arg(dir.to_str().unwrap())
+            .arg("--out-dir")
+            .arg(dir.to_str().unwrap())
             .output()
             .expect("rustc доступен в тестовом окружении");
         let _ = std::fs::remove_dir_all(&dir);
@@ -273,4 +291,3 @@ mod tests {
         );
     }
 }
-

@@ -8,6 +8,7 @@ pub mod core3d;
 pub mod icons;
 pub mod logic;
 pub mod scene;
+pub mod shader3d;
 pub mod theme;
 pub mod tray;
 pub mod ui;

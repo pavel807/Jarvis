@@ -246,7 +246,10 @@ pub fn math_answer(prompt: &str) -> Option<MathAnswer> {
     ]
     .iter()
     .any(|m| lower.contains(m));
-    let letters = t.chars().filter(|c| c.is_alphabetic() && !c.is_ascii()).count();
+    let letters = t
+        .chars()
+        .filter(|c| c.is_alphabetic() && !c.is_ascii())
+        .count();
     let pure_expr = letters == 0;
     if !marker && !pure_expr {
         return None;
@@ -297,7 +300,9 @@ fn leading_number(text: &str) -> Option<f64> {
 fn extract_expr(prompt: &str) -> Option<String> {
     let cleaned: String = prompt
         .chars()
-        .filter(|c| c.is_ascii_digit() || "+-*/%^().,".contains(*c) || c.is_whitespace() || *c == '=')
+        .filter(|c| {
+            c.is_ascii_digit() || "+-*/%^().,".contains(*c) || c.is_whitespace() || *c == '='
+        })
         .collect();
     let expr: String = cleaned
         .replace('=', " ")
