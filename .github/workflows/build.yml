@@ -166,7 +166,7 @@ jobs:
           # $HOME в env: шага GitHub Actions не раскрывает — передаём
           # абсолютный путь через $GITHUB_WORKSPACE и его же пишем в env.
           mkdir -p "$GITHUB_WORKSPACE/out/audiocpp/libs" "$GITHUB_WORKSPACE/out/audiocpp/include"
-          find build -name 'libaudiocpp.dylib*' -exec cp {} "$GITHUB_WORKSPACE/out/audiocpp/libs/" \;
+          find build -name 'libaudiocpp*.dylib*' -exec cp {} "$GITHUB_WORKSPACE/out/audiocpp/libs/" \;
           cp include/audiocpp.h "$GITHUB_WORKSPACE/out/audiocpp/include/"
       - name: Build (native, Metal)
         # -p, а не --bin: jarvis-cli — отдельный пакет воркспейса, и --bin
