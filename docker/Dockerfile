@@ -91,7 +91,7 @@ RUN CC=clang CXX=clang++ cmake -S /src/audio.cpp -B /src/audio.cpp/build -DCMAKE
 FROM --platform=linux/arm64 debian:bookworm-slim AS debian-arm64
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libasound2 libasound2-dev \
-        libssl-dev libstdc++6 \
+        libssl-dev libstdc++6 libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 
 # ============================================================
@@ -151,13 +151,18 @@ COPY --from=debian-arm64 /usr/lib/aarch64-linux-gnu/libssl.so* /opt/arm64-libs/
 COPY --from=debian-arm64 /usr/lib/aarch64-linux-gnu/libcrypto.so* /opt/arm64-libs/
 COPY --from=debian-arm64 /usr/lib/aarch64-linux-gnu/pkgconfig /opt/arm64-sysroot/usr/lib/aarch64-linux-gnu/pkgconfig
 COPY --from=debian-arm64 /usr/include/openssl /opt/arm64-sysroot/usr/include/openssl
+# Debian кладёт машинно-зависимые opensslconf.h/configuration.h в multiarch-
+# каталог, а не в общий /usr/include/openssl. Без них openssl-sys не соберётся.
+COPY --from=debian-arm64 /usr/include/aarch64-linux-gnu/openssl /opt/arm64-sysroot/usr/include/openssl
 COPY --from=audiocpp-arm64 /opt/audiocpp /opt/audiocpp
 ENV AUDIOCPP_LIB_DIR=/opt/audiocpp
 ENV RUSTFLAGS="-L native=/opt/arm64-libs"
 ENV PKG_CONFIG_PATH=/opt/arm64-sysroot/usr/lib/aarch64-linux-gnu/pkgconfig
 ENV PKG_CONFIG_SYSROOT_DIR=/opt/arm64-sysroot
 COPY . .
-RUN cargo zigbuild --release --target aarch64-unknown-linux-gnu -p jarvis-cli
+# .2.36 — glibc Debian 12: библиотеки sysroot собраны именно под неё, и без
+# суффикса Zig линкует против 2.17, которой не хватает pthread/dl-символов.
+RUN cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.36 -p jarvis-cli
 
 # scratch — по той же причине, что и у linux-x64-artifacts: экспорт полного
 # rootfs Debian тянул root-only каталоги и ломал upload-artifact.
@@ -166,6 +171,8 @@ COPY --from=builder-linux-arm64 /src/target/aarch64-unknown-linux-gnu/release/ja
 # Библиотеки — рядом с бинарником: rpath $ORIGIN ищет их там, а не в
 # вложенном audiocpp/libs (ENV из образа при type=local не сохраняется).
 COPY --from=audiocpp-arm64 /opt/audiocpp/libs/ /app/
+# libaudiocpp под zig линкуется с libatomic — в slim её нет.
+COPY --from=debian-arm64 /usr/lib/aarch64-linux-gnu/libatomic.so.1 /app/
 
 # ============================================================
 # Windows x64: кросс-сборка jarvis-cli через cargo-xwin (MSVC-таргет).
