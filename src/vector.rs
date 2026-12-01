@@ -308,6 +308,14 @@ pub fn from_disk(
     fit: Fit,
 ) -> Option<VectorImage> {
     let content = svg_content(relative)?;
+    // Фоны нарисованы в старой неоновой палитре. Тема по умолчанию —
+    // фосфорный терминал, поэтому перекрашиваем их на лету: исходники
+    // остаются нетронутыми, а смена палитры живёт в одном месте (theme.rs).
+    let content = if relative.starts_with("backgrounds/") {
+        SharedString::from(crate::theme::Theme::phosphor_svg(&content))
+    } else {
+        content
+    };
     Some(VectorImage::build(id, content, width, height, fit))
 }
 

@@ -1,8 +1,11 @@
-//! Дизайн-система IRONHEART J.A.R.V.I.S.
+//! Дизайн-система J.A.R.V.I.S — «фосфорный терминал».
 //!
 //! Один файл — все токены интерфейса. Компоненты берут значения только отсюда.
 //! `apply` красит глобальную тему gpui-kit через `Theme::update`, поэтому
 //! встроенные кнопки/меню/скроллбары получают нашу палитру, а не дефолтную.
+//!
+//! Тема по умолчанию — хакерский пиксель-арт: чёрный экран, фосфорно-зелёный
+//! текст, прямые углы, моноширинный шрифт и жёсткие тени без размытия.
 
 use gpui_kit::component::{Theme as KitTheme, ThemeColor};
 use gpui_kit::{App, BoxShadow, Hsla, point, px};
@@ -13,24 +16,24 @@ pub struct Theme;
 impl Theme {
     // --- Поверхности -----------------------------------------------------
 
-    /// База окна: OLED-чёрный.
+    /// База окна: чёрный экран терминала.
     pub fn base() -> Hsla {
-        gpui_kit::rgb(0x08080c).into()
+        gpui_kit::rgb(0x030704).into()
     }
 
     /// Второй слой: карточки, панели, всплывающие блоки.
     pub fn overlay() -> Hsla {
-        gpui_kit::rgb(0x121216).into()
+        gpui_kit::rgb(0x071009).into()
     }
 
     /// Третий слой: подложки, вложенные карточки, поля ввода.
     pub fn elevated() -> Hsla {
-        gpui_kit::rgb(0x18181e).into()
+        gpui_kit::rgb(0x0a1a0f).into()
     }
 
-    /// Стекло: база, приподнятая белым.
+    /// Стекло: база, приподнятая фосфорным светом.
     pub fn glass() -> Hsla {
-        Theme::base().blend(Theme::on_scene().opacity(0.07))
+        Theme::base().blend(Theme::on_scene().opacity(0.06))
     }
 
     /// Стекло, подкрашенное акцентом.
@@ -55,9 +58,9 @@ impl Theme {
 
     // --- Акценты ---------------------------------------------------------
 
-    /// Primary: неоновая магента.
+    /// Primary: фосфорно-зелёный терминала.
     pub fn accent() -> Hsla {
-        gpui_kit::rgb(0xff2e88).into()
+        gpui_kit::rgb(0x33ff66).into()
     }
 
     /// Светлый оттенок акцента.
@@ -70,12 +73,13 @@ impl Theme {
         shade(Theme::accent(), 0.56)
     }
 
-    /// Secondary: неоновый циан.
+    /// Secondary: мятный «канал связи».
     pub fn secondary() -> Hsla {
-        gpui_kit::rgb(0x22e1ff).into()
+        gpui_kit::rgb(0x14e0a3).into()
     }
 
-    /// Имя акцента для виджетов.
+    /// Имя акцента для виджетов: держим имя, чтобы виджеты не знали о смене
+    /// палитры (раньше акцент был магентой).
     pub fn magenta() -> Hsla {
         Theme::accent()
     }
@@ -87,24 +91,24 @@ impl Theme {
 
     /// Тёплый янтарный: пауза, ожидание.
     pub fn amber() -> Hsla {
-        gpui_kit::rgb(0xffb03a).into()
+        gpui_kit::rgb(0xffc247).into()
     }
 
     /// Успех.
     pub fn success() -> Hsla {
-        gpui_kit::rgb(0x46e39b).into()
+        gpui_kit::rgb(0x63ff9c).into()
     }
 
     /// Ошибка.
     pub fn danger() -> Hsla {
-        gpui_kit::rgb(0xff4d6a).into()
+        gpui_kit::rgb(0xff5a5f).into()
     }
 
     // --- Текст -----------------------------------------------------------
 
-    /// Текст поверх сцены: чистый белый.
+    /// Текст поверх сцены: фосфорный белый.
     pub fn on_scene() -> Hsla {
-        gpui_kit::rgb(0xffffff).into()
+        gpui_kit::rgb(0xd9ffe4).into()
     }
 
     /// Основной текст интерфейса.
@@ -114,64 +118,93 @@ impl Theme {
 
     /// Вторичный текст.
     pub fn text_dim() -> Hsla {
-        gpui_kit::rgb(0x9a9aa6).into()
+        gpui_kit::rgb(0x8fb79a).into()
     }
 
     /// Приглушённый текст.
     pub fn text_muted() -> Hsla {
-        gpui_kit::rgb(0x5c5c68).into()
+        gpui_kit::rgb(0x5d7f66).into()
     }
 
     /// Приглушённый текст поверх сцены.
     pub fn on_scene_muted() -> Hsla {
-        Theme::on_scene().opacity(0.70)
+        Theme::on_scene().opacity(0.72)
     }
 
     /// Самый тихий текст.
     pub fn text_faint() -> Hsla {
-        Theme::on_scene().opacity(0.38)
+        Theme::on_scene().opacity(0.42)
     }
 
     // --- Типографика -----------------------------------------------------
 
-    /// Основной шрифт.
-    pub const SANS: &'static str = "Avenir Next";
+    /// Основной шрифт: терминал моноширинный везде.
+    pub const SANS: &'static str = "JetBrainsMono NFM";
     /// Моноширинный шрифт.
     pub const MONO: &'static str = "JetBrainsMono NFM";
 
     // --- Радиусы ----------------------------------------------------------
 
-    /// Мелкий радиус.
-    pub const RADIUS_XS: f32 = 4.;
+    /// Пиксель-арт: прямые углы. Радиусы оставлены как токены, чтобы
+    /// компоненты не хардкодили скругления, но все равны нулю.
+    pub const RADIUS_XS: f32 = 0.;
     /// Базовый радиус.
-    pub const RADIUS_SM: f32 = 8.;
+    pub const RADIUS_SM: f32 = 0.;
     /// Средний: карточки.
-    pub const RADIUS_MD: f32 = 12.;
+    pub const RADIUS_MD: f32 = 0.;
     /// Крупный: панели.
-    pub const RADIUS_LG: f32 = 16.;
+    pub const RADIUS_LG: f32 = 0.;
     /// Листы.
-    pub const RADIUS_SHEET: f32 = 22.;
+    pub const RADIUS_SHEET: f32 = 0.;
     /// Таблетка.
-    pub const RADIUS_PILL: f32 = 999.;
+    pub const RADIUS_PILL: f32 = 0.;
 
     // --- Свечение и тени --------------------------------------------------
 
-    /// Мягкое свечение акцентом.
+    /// Жёсткое «пиксельное» свечение: вместо размытия — смещённый блок.
     pub fn glow_magenta(alpha: f32) -> Vec<BoxShadow> {
         Theme::glow(Theme::accent(), alpha, 18.)
     }
 
-    /// Мягкое свечение цианом.
+    /// Жёсткое свечение мяты.
     pub fn glow_cyan(alpha: f32) -> Vec<BoxShadow> {
         Theme::glow(Theme::secondary(), alpha, 18.)
     }
 
     /// Свечение произвольным цветом.
-    pub fn glow(color: Hsla, alpha: f32, blur: f32) -> Vec<BoxShadow> {
+    ///
+    /// Параметр `blur` сохранён ради вызовов, но в пиксель-арте размытия нет:
+    /// цветной блок просто сдвинут на два пикселя вправо-вниз.
+    pub fn glow(color: Hsla, alpha: f32, _blur: f32) -> Vec<BoxShadow> {
         vec![BoxShadow {
             color: color.opacity(alpha),
-            offset: point(px(0.), px(0.)),
-            blur_radius: px(blur),
+            offset: point(px(2.), px(2.)),
+            blur_radius: px(0.),
+            spread_radius: px(0.),
+            inset: false,
+        }]
+    }
+
+    /// Жёсткая тень блока: чёрный квадрат со сдвигом, без размытия.
+    pub fn pixel_shadow(alpha: f32) -> Vec<BoxShadow> {
+        vec![BoxShadow {
+            color: gpui_kit::black().opacity(alpha),
+            offset: point(px(3.), px(3.)),
+            blur_radius: px(0.),
+            spread_radius: px(0.),
+            inset: false,
+        }]
+    }
+
+    /// Тень пиксельной клавиши: цветная подложка-«подставка» со сдвигом.
+    ///
+    /// Так кнопка выглядит как выступающая клавиша, а не как подсвеченный
+    /// текст: под ней виден тёмный слой того же тона.
+    pub fn key_shadow(edge: Hsla) -> Vec<BoxShadow> {
+        vec![BoxShadow {
+            color: edge.opacity(0.9),
+            offset: point(px(3.), px(3.)),
+            blur_radius: px(0.),
             spread_radius: px(0.),
             inset: false,
         }]
@@ -182,18 +215,18 @@ impl Theme {
         vec![BoxShadow {
             color: Theme::on_scene().opacity(alpha),
             offset: point(px(0.), px(-1.)),
-            blur_radius: px(2.),
+            blur_radius: px(0.),
             spread_radius: px(0.),
             inset: true,
         }]
     }
 
-    /// Тень листа: глубокая, вверх.
+    /// Тень листа: жёсткая полоса вверх, как у панели терминала.
     pub fn panel_shadow() -> Vec<BoxShadow> {
         vec![BoxShadow {
-            color: gpui_kit::black().opacity(0.55),
-            offset: point(px(0.), px(-12.)),
-            blur_radius: px(36.),
+            color: gpui_kit::black().opacity(0.72),
+            offset: point(px(0.), px(-4.)),
+            blur_radius: px(0.),
             spread_radius: px(0.),
             inset: false,
         }]
@@ -202,10 +235,10 @@ impl Theme {
     /// Тень дока.
     pub fn dock_shadow() -> Vec<BoxShadow> {
         vec![BoxShadow {
-            color: gpui_kit::black().opacity(0.50),
-            offset: point(px(0.), px(12.)),
-            blur_radius: px(30.),
-            spread_radius: px(-8.),
+            color: gpui_kit::black().opacity(0.72),
+            offset: point(px(0.), px(4.)),
+            blur_radius: px(0.),
+            spread_radius: px(0.),
             inset: false,
         }]
     }
@@ -236,6 +269,47 @@ impl Theme {
         };
         [to_lin(rgb.r), to_lin(rgb.g), to_lin(rgb.b)]
     }
+
+    /// Перекрасить фоновый SVG из старой неоновой палитры в фосфорную.
+    ///
+    /// Фоны — растр по смыслу (их цвет и есть декорация), поэтому меняем
+    /// сами цвета файла, сохраняя их роль: магента становится фосфором,
+    /// циан — мятой, тёмные подложки — зеленовато-чёрными. Остальные
+    /// (белый, чёрный, янтарь) остаются как есть либо теплеют.
+    pub fn phosphor_svg(svg: &str) -> String {
+        const MAP: &[(&str, &str)] = &[
+            ("#ff2e88", "#33ff66"),
+            ("#22e1ff", "#14e0a3"),
+            ("#a06bff", "#1fae55"),
+            ("#ffb03a", "#ffc247"),
+            ("#46e39b", "#7dffa8"),
+            ("#9be8ff", "#a8ffd0"),
+            ("#fff7e6", "#e9fff0"),
+            ("#43164a", "#123a1d"),
+            ("#2d1a40", "#0c2a15"),
+            ("#241231", "#0d2415"),
+            ("#1a1430", "#0b1e11"),
+            ("#171233", "#0a1c10"),
+            ("#12403a", "#0b3324"),
+            ("#123c4c", "#0a2f31"),
+            ("#0d2027", "#061c16"),
+            ("#0d1c31", "#061a22"),
+            ("#45211a", "#2b1c0d"),
+            ("#0a0710", "#050b07"),
+            ("#08070f", "#040a06"),
+            ("#07070f", "#030a05"),
+            ("#07070e", "#030a05"),
+            ("#060a0c", "#030b07"),
+            ("#05080f", "#020a05"),
+            ("#05050a", "#020803"),
+            ("#030306", "#010502"),
+        ];
+        let mut out = svg.to_string();
+        for (from, to) in MAP {
+            out = out.replace(from, to);
+        }
+        out
+    }
 }
 
 /// Палитра для gpui-kit: все встроенные компоненты получают наши цвета.
@@ -261,7 +335,7 @@ pub fn apply(cx: &mut App) {
         colors.muted = Theme::glass();
         colors.muted_foreground = Theme::on_scene_muted();
 
-        // Основное действие — неоновая магента.
+        // Основное действие — фосфорная клавиша: зелёная заливка, чёрный текст.
         colors.primary = Theme::accent();
         colors.primary_foreground = Theme::base();
         colors.primary_hover = Theme::accent_light();
@@ -373,9 +447,10 @@ pub fn apply(cx: &mut App) {
         colors.window_border = Theme::hairline();
 
         theme.colors = colors;
-        theme.radius = px(11.);
-        theme.radius_lg = px(15.);
-        theme.window_radius = px(12.);
+        // Пиксель-арт: ни одного скругления, кроме системных углов окна.
+        theme.radius = px(0.);
+        theme.radius_lg = px(0.);
+        theme.window_radius = px(0.);
         theme.font_size = px(13.);
         theme.font_family = Theme::SANS.into();
         theme.mono_font_family = Theme::MONO.into();

@@ -12,19 +12,16 @@ use gpui_kit::component::collapsible::Collapsible;
 use gpui_kit::component::dialog::{DialogClose, DialogFooter};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, Theme, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AnyWindowHandle, AppContext as _, Context, Entity, FocusHandle, Focusable as _,
-    WindowControlArea,
     FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    MouseMoveEvent, ObjectFit,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, Task, Window, div, img, linear_color_stop, linear_gradient, px, relative,
-    rems,
+    MouseMoveEvent, ObjectFit, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Task, Window,
+    WindowControlArea, div, img, linear_color_stop, linear_gradient, px, relative, rems,
 };
 
 use crate::core3d;
@@ -213,7 +210,11 @@ impl Layout {
             } else {
                 (32.0 * scale).clamp(15., 64.)
             },
-            chip: if phone { 44. } else { (44.0 * scale).clamp(30., 104.) },
+            chip: if phone {
+                44.
+            } else {
+                (44.0 * scale).clamp(30., 104.)
+            },
             gap: if phone { 0.9 } else { 1.6 * scale },
             // Контент центрируется в обоих режимах — отступы симметричные.
             pad_top: if phone { 0.6 } else { 1.6 * scale },
@@ -286,36 +287,51 @@ fn pick_api_model(current: &str, models: &[String]) -> Option<String> {
 // Тени и кольцо фокуса берём из дизайн-системы (Tokens), чтобы лист, док
 // и поле ввода светились одинаково.
 
-/// Нейтральная кнопка в нашей палитре.
+/// Нейтральная кнопка — пиксельная клавиша: рамка, прямые углы, тень.
 fn ghost_button(id: impl Into<gpui_kit::ElementId>, s: &Skin, cx: &gpui_kit::App) -> Button {
     let variant = ButtonCustomVariant::new(cx)
         .color(s.fg.opacity(0.0))
-        .foreground(s.muted)
-        .hover(s.fg.opacity(0.08))
-        .active(s.fg.opacity(0.12));
-    Button::new(id).custom(variant)
+        .foreground(s.fg)
+        .hover(s.accent.opacity(0.16))
+        .active(s.accent.opacity(0.26));
+    Button::new(id)
+        .custom(variant)
+        .border_1()
+        .border_color(s.hairline_strong)
+        .rounded(px(0.))
+        .shadow(Tokens::pixel_shadow(0.55))
 }
 
-/// Главное действие: магента.
+/// Главное действие: фосфорная клавиша — яркая заливка, чёрный текст.
 fn accent_button(id: impl Into<gpui_kit::ElementId>, s: &Skin, cx: &gpui_kit::App) -> Button {
     let variant = ButtonCustomVariant::new(cx)
         .color(s.accent)
-        .foreground(s.accent_light)
-        .hover(s.accent.opacity(0.30))
-        .active(s.accent.opacity(0.42));
-    Button::new(id).custom(variant)
+        .foreground(s.bg)
+        .hover(s.accent_light)
+        .active(Tokens::accent_dark());
+    Button::new(id)
+        .custom(variant)
+        .border_2()
+        .border_color(s.accent_light.opacity(0.9))
+        .rounded(px(0.))
+        .shadow(Tokens::key_shadow(Tokens::accent_dark()))
 }
 
-/// Разрушающее действие: красный только на hover.
+/// Разрушающее действие: красная рамка и красный текст, без заливки.
 fn danger_button(id: impl Into<gpui_kit::ElementId>, s: &Skin, cx: &gpui_kit::App) -> Button {
-    // Разрушающее действие должно читаться как кнопка, а не как обычный
-    // текст: слегка подкрашенная подложка и красная надпись.
+    // Разрушающее действие читается как кнопка, а не как текст: квадратная
+    // красная рамка на тёмной подложке, как клавиша аварийного сброса.
     let variant = ButtonCustomVariant::new(cx)
-        .color(s.danger.opacity(0.10))
+        .color(s.danger.opacity(0.16))
         .foreground(s.danger)
-        .hover(s.danger.opacity(0.22))
-        .active(s.danger.opacity(0.32));
-    Button::new(id).custom(variant)
+        .hover(s.danger.opacity(0.26))
+        .active(s.danger.opacity(0.36));
+    Button::new(id)
+        .custom(variant)
+        .border_2()
+        .border_color(s.danger.opacity(0.65))
+        .rounded(px(0.))
+        .shadow(Tokens::key_shadow(s.danger.opacity(0.45)))
 }
 
 /// Снимок голосового состояния.
@@ -411,9 +427,8 @@ impl JarvisView {
         // Поле чата — обычный Input из кита: IME, вставка, выделение и
         // позиция курсора достаются бесплатно. Отправка — по Enter
         // (PressEnter) или по кнопке.
-        let chat_input_state = cx.new(|cx| {
-            InputState::new(&mut *window, cx).placeholder("Спроси что-нибудь…")
-        });
+        let chat_input_state =
+            cx.new(|cx| InputState::new(&mut *window, cx).placeholder("Спроси что-нибудь…"));
         cx.subscribe_in(&chat_input_state, window, {
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { .. } => this.send_chat(window, cx),
@@ -782,7 +797,8 @@ impl JarvisView {
             .opacity(shell_opacity)
             .bg(linear_gradient(
                 180.,
-                linear_color_stop(s.accent, 0.).opacity(0.05 + 0.18 * (self.progress as f32 / 100.0)),
+                linear_color_stop(s.accent, 0.)
+                    .opacity(0.05 + 0.18 * (self.progress as f32 / 100.0)),
                 linear_color_stop(s.accent, 1.).opacity(0.),
             ));
 
@@ -821,7 +837,7 @@ impl JarvisView {
             .left(px(dot_x - 3.0))
             .top(px(dot_y - 3.0))
             .size(px(6.0))
-            .rounded_full()
+            .rounded(px(0.))
             .bg(s.accent_light)
             .opacity(shell_opacity)
             .shadow(Tokens::glow(s.accent, 0.85, 12.));
@@ -831,16 +847,17 @@ impl JarvisView {
             .text_size(rems(2.2))
             .line_height(relative(1.))
             .font_weight(FontWeight::BOLD)
-            .text_color(s.fg)
-            .child(format!("{}%", self.progress.min(100)));
+            .text_color(s.accent)
+            .child(format!("[{}%]", self.progress.min(100)));
 
         let caption = div()
             .max_w(px(dial * 0.58))
+            .font_family(Tokens::MONO)
             .text_size(px(10.5))
             .line_height(relative(1.25))
             .text_center()
             .text_color(s.muted)
-            .child(Self::state_or_bake_label());
+            .child(Self::state_or_bake_label().to_uppercase());
 
         // Процент и подпись — отдельным слоем, отцентрованным по кругу:
         // раньше текст выдавливался из-под кольца наружу.
@@ -904,11 +921,7 @@ impl JarvisView {
             .h(px(halo_size))
             .opacity(halo_opacity)
             .when_some(orb, |el, image| {
-                el.child(
-                    img(image.source())
-                        .size_full()
-                        .object_fit(ObjectFit::Fill),
-                )
+                el.child(img(image.source()).size_full().object_fit(ObjectFit::Fill))
             });
 
         // Без круглой маски и без overflow_hidden: кадр прозрачный, модель не режется.
@@ -933,13 +946,13 @@ impl JarvisView {
             .child(lit);
 
         let headline = div()
-            .font_family(Tokens::SANS)
+            .font_family(Tokens::MONO)
             .text_size(px(layout.label))
             .line_height(relative(1.05))
-            .font_weight(FontWeight::LIGHT)
+            .font_weight(FontWeight::BOLD)
             .text_color(s.fg)
             .text_center()
-            .child(label);
+            .child(label.to_uppercase());
 
         let hint_line = div()
             .max_w(rems(30.))
@@ -1023,7 +1036,10 @@ impl JarvisView {
                 "Модель не загрузилась".into(),
                 "Откройте настройки, чтобы перезагрузить LLM.".into(),
             ),
-            _ => ("Готов".into(), "Скажите «эй Джарвис» или откройте чат.".into()),
+            _ => (
+                "Готов".into(),
+                "Скажите «эй Джарвис» или откройте чат.".into(),
+            ),
         }
     }
 
@@ -1134,7 +1150,7 @@ impl JarvisView {
             .bg(s.fg.opacity(0.06))
             .border_1()
             .border_color(s.hairline)
-            .child("v6.3.0");
+            .child("[v6.3.0]");
 
         let status = self.render_status_line(snap, &s, compact);
 
@@ -1148,19 +1164,38 @@ impl JarvisView {
             .pr(px(22.))
             .py(px(13.))
             // Широкая панель — тоже зона перетаскивания окна.
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, _| {
-                this.drag_begin(window);
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, _| {
+                    this.drag_begin(window);
+                }),
+            )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 this.drag_move(event, window, cx);
             }))
             .child(AppIcon::Custom("icons/reactor.svg").view(17., s.accent))
             .child(
                 div()
+                    .font_family(Tokens::MONO)
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(s.accent)
+                    .child(">"),
+            )
+            .child(
+                div()
+                    .font_family(Tokens::MONO)
                     .text_size(px(12.))
                     .font_weight(FontWeight::BOLD)
                     .text_color(s.accent)
                     .child("J.A.R.V.I.S"),
+            )
+            .child(
+                div()
+                    .font_family(Tokens::MONO)
+                    .text_size(px(12.))
+                    .text_color(s.accent.opacity(0.55))
+                    .child("_"),
             )
             .when(!compact, |this| this.child(version))
             .child(div().flex_1())
@@ -1206,8 +1241,10 @@ impl JarvisView {
             .children(colors.iter().map(|color| {
                 div()
                     .size(px(5.))
-                    .rounded_full()
+                    .rounded(px(0.))
                     .bg(*color)
+                    .border_1()
+                    .border_color(color.opacity(0.8))
                     .shadow(Tokens::glow(*color, 0.55, 7.))
             }));
 
@@ -1233,19 +1270,23 @@ impl JarvisView {
             .pr(px(14.))
             // Перетаскивание: нажатие только запоминается, окно едет на
             // первом движении мыши — иначе обычный клик дёрнул бы окно.
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, _| {
-                this.drag_begin(window);
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, _| {
+                    this.drag_begin(window);
+                }),
+            )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 this.drag_move(event, window, cx);
             }))
             .child(AppIcon::Custom("icons/reactor.svg").view(15., s.accent))
             .child(
                 div()
-                    .text_size(px(11.))
+                    .font_family(Tokens::MONO)
+                    .text_size(px(10.))
                     .font_weight(FontWeight::BOLD)
                     .text_color(s.accent)
-                    .child("J.A.R.V.I.S"),
+                    .child("J.A.R.V.I.S_"),
             )
             .child(div().flex_1())
             .child(dots)
@@ -1259,24 +1300,26 @@ impl JarvisView {
         h_flex()
             .items_center()
             .gap(px(if compact { 10. } else { 16. }))
-            .child(self.render_status_chip("ДВИЖОК", colors[0], compact, s))
-            .child(self.render_status_chip("МИКРОФОН", colors[1], compact, s))
-            .child(self.render_status_chip("ГОЛОС", colors[2], compact, s))
-            .child(self.render_status_chip("WAKE", colors[3], compact, s))
+            .child(self.render_status_chip("ДВИЖОК", colors[0], compact))
+            .child(self.render_status_chip("МИКРОФОН", colors[1], compact))
+            .child(self.render_status_chip("ГОЛОС", colors[2], compact))
+            .child(self.render_status_chip("WAKE", colors[3], compact))
             .into_any_element()
     }
 
-    fn render_status_chip(&self, label: &str, color: Hsla, compact: bool, s: &Skin) -> AnyElement {
+    fn render_status_chip(&self, label: &str, color: Hsla, compact: bool) -> AnyElement {
         let dot = div()
-            .size(px(5.))
-            .rounded_full()
+            .size(px(6.))
+            .rounded(px(0.))
             .bg(color)
+            .border_1()
+            .border_color(color.opacity(0.8))
             .shadow(Tokens::glow(color, 0.55, 7.));
 
         let text = div()
             .font_family(Tokens::MONO)
             .text_size(px(9.5))
-            .text_color(s.muted)
+            .text_color(color.opacity(0.78))
             .child(label.to_string());
 
         h_flex()
@@ -1308,13 +1351,13 @@ impl JarvisView {
         h_flex()
             .items_center()
             .gap(px(2.))
-            .px(px(10.))
-            .py(px(8.))
-            .rounded(px(Tokens::RADIUS_PILL))
+            .px(px(8.))
+            .py(px(6.))
+            .rounded(px(0.))
             .bg(s.glass)
-            .border_1()
-            .border_color(s.hairline)
-            .shadow(Tokens::dock_shadow())
+            .border_2()
+            .border_color(s.hairline_strong)
+            .shadow(Tokens::pixel_shadow(0.72))
             .children(items)
             .into_any_element()
     }
@@ -1351,34 +1394,38 @@ impl JarvisView {
             Chip::Settings => "dock-settings",
         };
 
-        let circle_bg = if engaged { tone.opacity(0.14) } else { s.glass };
-        let circle_border = if engaged {
-            tone.opacity(0.60)
+        let key_bg = if engaged {
+            tone.opacity(0.18)
         } else {
-            s.hairline
+            s.bg.opacity(0.72)
+        };
+        let key_border = if engaged {
+            tone.opacity(0.85)
+        } else {
+            s.hairline_strong
         };
         let icon_color = if engaged { tone } else { s.fg };
         let label_color = if engaged { tone } else { s.muted };
-        let hover_bg = s.fg.opacity(0.05);
+        let hover_bg = s.accent.opacity(0.10);
 
-        let circle = div()
+        let key = div()
             .w(px(size))
             .h(px(size))
-            .rounded(px(size * 0.5))
-            .bg(circle_bg)
-            .border_1()
-            .border_color(circle_border)
+            .rounded(px(0.))
+            .bg(key_bg)
+            .border_2()
+            .border_color(key_border)
             .flex()
             .items_center()
             .justify_center()
-            .when(engaged, |el| el.shadow(Tokens::glow(tone, 0.35, 18.)))
+            .when(engaged, |el| el.shadow(Tokens::key_shadow(tone)))
             .child(icon.view(icon_size, icon_color));
 
         let caption = div()
             .font_family(Tokens::MONO)
-            .text_size(px(9.))
+            .text_size(px(8.5))
             .text_color(label_color)
-            .child(label.to_string());
+            .child(label.to_uppercase());
 
         div()
             .id(SharedString::from(id))
@@ -1386,16 +1433,16 @@ impl JarvisView {
             .flex_col()
             .items_center()
             .gap(px(4.))
-            .px(px(12.))
-            .py(px(6.))
-            .rounded(px(20.))
+            .px(px(10.))
+            .py(px(5.))
+            .rounded(px(0.))
             .cursor_pointer()
             .hover(move |style| style.bg(hover_bg))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.on_chip(chip, cx);
                 cx.notify();
             }))
-            .child(circle)
+            .child(key)
             .child(caption)
             .into_any_element()
     }
@@ -1422,9 +1469,9 @@ impl JarvisView {
             .gap(px(2.))
             .px(px(6.))
             .pb(px(8.))
-            .border_t_1()
-            .border_color(s.hairline)
-            .bg(s.glass)
+            .border_t_2()
+            .border_color(s.hairline_strong)
+            .bg(s.bg)
             .children(items)
             .into_any_element()
     }
@@ -1458,32 +1505,34 @@ impl JarvisView {
         let badge = div()
             .w(px(46.))
             .h(px(28.))
-            .rounded(px(10.))
+            .rounded(px(0.))
             .bg(if engaged {
-                engaged_tone.opacity(0.14)
+                engaged_tone.opacity(0.16)
             } else {
-                s.bg.opacity(0.)
+                s.elevated
             })
             .border_1()
             .border_color(if engaged {
-                engaged_tone.opacity(0.38)
+                engaged_tone.opacity(0.80)
             } else {
-                s.hairline.opacity(0.)
+                s.hairline
             })
             .flex()
             .items_center()
             .justify_center()
-            .child(AppIcon::Lucide(chip_icon(chip, snap)).view(18., if engaged {
-                engaged_tone
-            } else {
-                s.fg
-            }));
+            .when(engaged, |el| {
+                el.border_2().shadow(Tokens::key_shadow(engaged_tone))
+            })
+            .child(
+                AppIcon::Lucide(chip_icon(chip, snap))
+                    .view(18., if engaged { engaged_tone } else { s.fg }),
+            );
 
         let caption = div()
             .font_family(Tokens::MONO)
-            .text_size(px(9.))
+            .text_size(px(8.5))
             .text_color(if engaged { tone } else { s.muted })
-            .child(label.to_string());
+            .child(label.to_uppercase());
 
         div()
             .id(SharedString::from(chip_id(chip)))
@@ -1494,8 +1543,9 @@ impl JarvisView {
             .flex_col()
             .items_center()
             .gap(px(3.))
+            .py(px(4.))
             .cursor_pointer()
-            .hover(|style| style.bg(s.fg.opacity(0.05)))
+            .hover(|style| style.bg(s.accent.opacity(0.08)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.on_chip(chip, cx);
                 cx.notify();
@@ -1684,30 +1734,30 @@ impl JarvisView {
             .on_click(cx.listener(|this, _, _, cx| {
                 this.set_sheet(Sheet::None, cx);
             }))
-            .child(
+            .child(h_flex().gap(px(3.)).children((0..3).map(|_| {
                 div()
-                    .w(px(40.))
+                    .w(px(12.))
                     .h(px(4.))
-                    .rounded(px(2.))
-                    .bg(s.muted.opacity(0.5)),
-            );
+                    .rounded(px(0.))
+                    .bg(s.muted.opacity(0.55))
+            })));
 
         let titles = v_flex()
             .gap(px(2.))
             .child(
                 div()
-                    .font_family(Tokens::SANS)
-                    .text_size(px(15.))
+                    .font_family(Tokens::MONO)
+                    .text_size(px(14.))
                     .font_weight(FontWeight::BOLD)
                     .text_color(s.fg)
-                    .child(self.sheet.title().to_string()),
+                    .child(format!("> {}", self.sheet.title().to_uppercase())),
             )
             .child(
                 div()
                     .font_family(Tokens::MONO)
                     .text_size(px(9.5))
                     .text_color(s.muted)
-                    .child(subtitle),
+                    .child(format!("// {subtitle}")),
             );
 
         let refresh = ghost_button("models-refresh", &s, cx)
@@ -1730,12 +1780,14 @@ impl JarvisView {
         let back = div()
             .id(SharedString::from("sheet-back"))
             .size(px(30.))
-            .rounded(px(9.))
+            .rounded(px(0.))
+            .border_1()
+            .border_color(s.hairline_strong)
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .hover(|style| style.bg(s.fg.opacity(0.08)))
+            .hover(|style| style.bg(s.accent.opacity(0.12)))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.set_sheet(Sheet::None, cx);
             }))
@@ -1766,10 +1818,9 @@ impl JarvisView {
                 .right_0()
                 .top(px(PHONE_STATUS_H + slide))
                 .bottom(px(PHONE_TABS_H - slide))
-                .rounded_tl(px(20.))
-                .rounded_tr(px(20.))
-                .bg(s.glass)
-                .border_t_1()
+                .rounded(px(0.))
+                .bg(s.elevated)
+                .border_2()
                 .border_color(s.hairline_strong)
                 .shadow(Tokens::panel_shadow())
                 .pt(px(6.))
@@ -1786,10 +1837,9 @@ impl JarvisView {
             .right_0()
             .bottom(px(-offset))
             .h(relative(0.68))
-            .rounded_tl(px(22.))
-            .rounded_tr(px(22.))
-            .bg(s.glass)
-            .border_t_1()
+            .rounded(px(0.))
+            .bg(s.elevated)
+            .border_2()
             .border_color(s.hairline_strong)
             .shadow(Tokens::panel_shadow())
             .pt(px(8.))
@@ -1827,15 +1877,14 @@ impl JarvisView {
                 .max_w(relative(0.92))
                 .px(px(12.))
                 .py(px(8.))
-                .rounded(px(14.))
-                .rounded_tl(px(4.))
-                .bg(s.secondary.opacity(0.08))
-                .border_1()
-                .border_color(s.secondary.opacity(0.35))
+                .rounded(px(0.))
+                .border_l_2()
+                .border_color(s.secondary.opacity(0.70))
+                .bg(s.secondary.opacity(0.06))
                 .text_size(px(13.))
                 .line_height(relative(1.45))
                 .text_color(s.fg)
-                .child(format!("{streaming}▌"));
+                .child(format!("> {streaming}▌"));
 
             let block = v_flex()
                 .w_full()
@@ -1857,35 +1906,40 @@ impl JarvisView {
             TurnRole::Note => ("СИСТЕМА", s.muted, false),
         };
 
-        let bubble = match turn.role {
-            TurnRole::User => div()
-                .bg(s.accent.opacity(0.12))
-                .border_1()
-                .border_color(s.accent.opacity(0.25))
-                .rounded(px(14.))
-                .rounded_br(px(4.))
-                .text_color(s.fg),
-            TurnRole::Assistant => div()
-                .bg(s.glass)
-                .border_1()
-                .border_color(s.hairline)
-                .rounded(px(14.))
-                .rounded_tl(px(4.))
-                .text_color(s.fg),
-            TurnRole::Note => div()
-                .bg(s.elevated)
-                .border_1()
-                .border_color(s.hairline)
-                .rounded(px(10.))
-                .text_color(s.muted),
+        let (prefix, bubble) = match turn.role {
+            TurnRole::User => (
+                "$ ",
+                div()
+                    .bg(s.accent.opacity(0.08))
+                    .border_l_2()
+                    .border_color(s.accent.opacity(0.70))
+                    .text_color(s.fg),
+            ),
+            TurnRole::Assistant => (
+                "> ",
+                div()
+                    .bg(s.glass)
+                    .border_l_2()
+                    .border_color(s.secondary.opacity(0.65))
+                    .text_color(s.fg),
+            ),
+            TurnRole::Note => (
+                "// ",
+                div()
+                    .bg(s.elevated)
+                    .border_l_2()
+                    .border_color(s.muted.opacity(0.50))
+                    .text_color(s.muted),
+            ),
         };
 
         let bubble = bubble
             .px(px(12.))
             .py(px(8.))
+            .rounded(px(0.))
             .text_size(px(13.))
             .line_height(relative(1.45))
-            .child(turn.text.clone());
+            .child(format!("{prefix}{}", turn.text));
 
         let block = v_flex()
             .max_w(relative(0.92))
@@ -1915,25 +1969,28 @@ impl JarvisView {
         let text = self.chat_input_state.read(cx).value().to_string();
         let send_enabled = !text.trim().is_empty();
 
-        let border = if focused {
-            s.accent.opacity(0.65)
-        } else {
-            s.hairline
-        };
+        let border = if focused { s.accent } else { s.hairline_strong };
 
         let send_button = accent_button("send-chat", &s, cx)
             .small()
-            .rounded(px(10.))
-            .label("Отправить")
+            .label("ОТПРАВИТЬ")
             .on_click(cx.listener(|this, _, window, cx| {
                 this.send_chat(window, cx);
             }));
 
         // Само поле — Input из кита без собственной рамки: оформление
-        // (стекло, волосяная граница, кольцо фокуса) рисует подложка.
+        // (терминальная подложка, рамка, кольцо фокуса) рисует подложка.
+        let prompt = div()
+            .font_family(Tokens::MONO)
+            .text_size(px(13.))
+            .font_weight(FontWeight::BOLD)
+            .text_color(s.accent)
+            .child(">");
+
         let row = h_flex()
             .gap(px(8.))
             .items_center()
+            .child(prompt)
             .child(
                 Input::new(&self.chat_input_state)
                     .appearance(false)
@@ -1946,11 +2003,11 @@ impl JarvisView {
         let input = div()
             .id("chat-input")
             .w_full()
-            .px(px(12.))
-            .py(px(10.))
-            .rounded(px(14.))
+            .px(px(10.))
+            .py(px(8.))
+            .rounded(px(0.))
             .bg(s.elevated)
-            .border_1()
+            .border_2()
             .border_color(border)
             .when(focused, |el| el.shadow(Tokens::focus_ring(s.accent)))
             .cursor_text()
@@ -2023,19 +2080,7 @@ impl JarvisView {
                         .child(format!("{done}/{total}")),
                 );
 
-            let bar_fill = div()
-                .h_full()
-                .w(relative(progress.max(0.004)))
-                .rounded_full()
-                .bg(s.accent)
-                .shadow(Tokens::glow(s.accent, 0.45, 10.));
-
-            let bar = div()
-                .h(px(4.))
-                .w_full()
-                .rounded_full()
-                .bg(s.fg.opacity(0.07))
-                .child(bar_fill);
+            let bar = pixel_progress(progress, &s);
 
             let summary = v_flex()
                 .w_full()
@@ -2059,23 +2104,15 @@ impl JarvisView {
                 let is_done = task.done;
                 let label = task.text.clone();
 
-                let check_border = if is_done {
-                    s.accent.opacity(0.65)
-                } else {
-                    s.hairline_strong
-                };
-                let check_bg = if is_done {
-                    s.accent.opacity(0.30)
-                } else {
-                    s.elevated
-                };
+                let check_border = if is_done { s.accent } else { s.hairline_strong };
+                let check_bg = if is_done { s.accent } else { s.elevated };
 
                 let checkbox = div()
                     .id(SharedString::from(format!("task-{id}")))
                     .w(px(20.))
                     .h(px(20.))
-                    .rounded(px(6.))
-                    .border_1()
+                    .rounded(px(0.))
+                    .border_2()
                     .border_color(check_border)
                     .bg(check_bg)
                     .cursor_pointer()
@@ -2089,7 +2126,7 @@ impl JarvisView {
                         });
                         cx.notify();
                     }))
-                    .when(is_done, |this| this.child(AppIcon::CHECK.view(12., s.fg)));
+                    .when(is_done, |this| this.child(AppIcon::CHECK.view(12., s.bg)));
 
                 let text_color = if is_done { s.muted } else { s.fg };
                 let label_el = div()
@@ -2207,7 +2244,8 @@ impl JarvisView {
             ));
         }
         if !speech.is_empty() {
-            col = col.child(self.render_section_head("asr", "Распознавание речи", speech.len(), cx));
+            col =
+                col.child(self.render_section_head("asr", "Распознавание речи", speech.len(), cx));
             let mut group = v_flex().w_full().gap(px(6.));
             for m in &speech {
                 group = group.child(self.render_model_card(m, cx));
@@ -2297,7 +2335,11 @@ impl JarvisView {
     const API_PRESETS: [(&'static str, &'static str, &'static str); 4] = [
         ("yandex", "Yandex", "https://llm.api.cloud.yandex.net/v1"),
         ("gigachat", "GigaChat", "https://api.giga.chat/v1"),
-        ("evolution", "Evolution", "https://foundation-models.api.cloud.ru/v1"),
+        (
+            "evolution",
+            "Evolution",
+            "https://foundation-models.api.cloud.ru/v1",
+        ),
         ("openai", "OpenAI", "https://api.openai.com/v1"),
     ];
 
@@ -2355,7 +2397,7 @@ impl JarvisView {
             .border_1()
             .border_color(s.hairline)
             .cursor_pointer()
-            .hover(|style| style.bg(s.elevated))
+            .hover(|style| style.bg(s.accent.opacity(0.08)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 group.toggle(this);
                 cx.notify();
@@ -2541,7 +2583,11 @@ impl JarvisView {
             .bg(s.glass)
             .border_1()
             .border_color(s.hairline)
-            .hover(|style| style.bg(s.elevated).border_color(s.hairline_strong))
+            .hover(|style| {
+                style
+                    .bg(s.accent.opacity(0.05))
+                    .border_color(s.accent.opacity(0.35))
+            })
             .child(title_row)
             .child(actions)
             .into_any_element()
@@ -2569,7 +2615,7 @@ impl JarvisView {
             .border_1()
             .border_color(s.hairline)
             .cursor_pointer()
-            .hover(|style| style.bg(s.elevated))
+            .hover(|style| style.bg(s.accent.opacity(0.08)))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.api_open = !this.api_open;
                 cx.notify();
@@ -2612,9 +2658,8 @@ impl JarvisView {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.api_preset = id.to_string();
                 let addr = base.to_string();
-                this.api_base_state.update(cx, |st, cx| {
-                    st.replace_all(addr, &mut *window, cx)
-                });
+                this.api_base_state
+                    .update(cx, |st, cx| st.replace_all(addr, &mut *window, cx));
                 // Модель прежнего облака в новом списке быть не может:
                 // список очищаем, выбор сбрасываем.
                 this.api_model.clear();
@@ -2848,9 +2893,9 @@ impl JarvisView {
     /// Список моделей от провайдера: ответ пришёл в логику — переносим его
     /// в список выбора.
     fn sync_api_models(&mut self, cx: &mut Context<Self>) {
-        let (models, preset) = self
-            .logic
-            .read_with(cx, |l, _| (l.api_models.clone(), l.api_models_preset.clone()));
+        let (models, preset) = self.logic.read_with(cx, |l, _| {
+            (l.api_models.clone(), l.api_models_preset.clone())
+        });
         // Ответ запоздал и относится к прежнему пресету — игнорируем.
         if preset != self.api_preset {
             self.api_models.clear();
@@ -2897,12 +2942,7 @@ impl JarvisView {
                             .text_color(s.muted)
                             .child(format!("{what} · {percent}%")),
                     )
-                    .child(
-                        Progress::new("model-download-progress")
-                            .value(*percent as f32 / 100.)
-                            .color(s.accent)
-                            .w_full(),
-                    ),
+                    .child(pixel_progress(*percent as f32 / 100., &s)),
             );
         } else {
             row = row.child(
@@ -3136,13 +3176,13 @@ impl JarvisView {
         let s = self.skin(cx);
 
         let headline = div()
-            .font_family(Tokens::SANS)
-            .text_size(px(26.))
+            .font_family(Tokens::MONO)
+            .text_size(px(22.))
             .line_height(relative(1.1))
-            .font_weight(FontWeight::LIGHT)
-            .text_color(s.fg)
+            .font_weight(FontWeight::BOLD)
+            .text_color(s.accent)
             .text_center()
-            .child("Добро пожаловать");
+            .child("ДОБРО ПОЖАЛОВАТЬ");
 
         let subtitle = div()
             .font_family(Tokens::MONO)
@@ -3150,7 +3190,7 @@ impl JarvisView {
             .line_height(relative(1.5))
             .text_center()
             .text_color(s.muted)
-            .max_w(px(340.))
+            .max_w(px(360.))
             .child(
                 "Я — Джарвис. Голос и распознавание речи работают на локальных                  моделях: скачай их сейчас или позже в разделе «Модели».",
             );
@@ -3159,17 +3199,19 @@ impl JarvisView {
             accent_button(id, &s, cx).small().label(label)
         };
 
-        let tts_btn = download("fr-download-tts", "Озвучка · 1,3 ГБ")
+        let tts_btn = download("fr-download-tts", "ОЗВУЧКА · 1,3 ГБ")
             .icon(Icon::new(Lucide::Volume2).with_size(px(14.)))
             .on_click(cx.listener(|this, _, _, cx| {
-                this.logic.update(cx, |l, _| l.download_speech_model("omnivoice"));
+                this.logic
+                    .update(cx, |l, _| l.download_speech_model("omnivoice"));
                 cx.notify();
             }));
 
-        let asr_btn = download("fr-download-asr", "Распознавание · 490 МБ")
+        let asr_btn = download("fr-download-asr", "РАСПОЗНАВАНИЕ · 490 МБ")
             .icon(Icon::new(Lucide::AudioLines).with_size(px(14.)))
             .on_click(cx.listener(|this, _, _, cx| {
-                this.logic.update(cx, |l, _| l.download_speech_model("gigaam"));
+                this.logic
+                    .update(cx, |l, _| l.download_speech_model("gigaam"));
                 cx.notify();
             }));
 
@@ -3185,12 +3227,7 @@ impl JarvisView {
                             .text_color(s.accent)
                             .child(format!("{what} · {pct}%")),
                     )
-                    .child(
-                        Progress::new("first-run-progress")
-                            .value(*pct as f32 / 100.)
-                            .color(s.accent)
-                            .w_full(),
-                    );
+                    .child(pixel_progress(*pct as f32 / 100., &s));
                 (Some(row), true)
             }
             None => (None, false),
@@ -3199,9 +3236,9 @@ impl JarvisView {
         // «Начать» активна всегда: модели можно докачать и позже.
         let start = accent_button("fr-start", &s, cx)
             .label(if downloads_running {
-                "Продолжить в фоне"
+                "ПРОДОЛЖИТЬ В ФОНЕ"
             } else {
-                "Начать"
+                "НАЧАТЬ"
             })
             .on_click(cx.listener(|this, _, _, cx| {
                 this.logic.update(cx, |l, _| l.complete_first_run());
@@ -3214,20 +3251,41 @@ impl JarvisView {
             .text_size(px(9.))
             .text_color(s.faint)
             .text_center()
-            .child("Голос: OmniVoice 0.6B через audio.cpp · Речь: GigaAM-v4 RNN-T");
+            .child("[ГОЛОС: OMNIVOICE 0.6B · РЕЧЬ: GIGAAM-V4 RNN-T]");
 
-        v_flex()
-            .absolute()
-            .inset_0()
-            .bg(s.bg.opacity(0.94))
-            .items_center()
-            .justify_center()
-            .gap(px(18.))
-            .px(px(28.))
+        let boot_line = h_flex()
+            .w_full()
+            .justify_between()
             .child(
                 div()
-                    .child(AppIcon::Custom("icons/reactor.svg").view(44., s.accent)),
+                    .font_family(Tokens::MONO)
+                    .text_size(px(9.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(s.accent.opacity(0.75))
+                    .child("// BOOTSTRAP"),
             )
+            .child(
+                div()
+                    .font_family(Tokens::MONO)
+                    .text_size(px(9.))
+                    .text_color(s.muted)
+                    .child("root@jarvis:~$"),
+            );
+
+        let frame = v_flex()
+            .w(px(470.))
+            .max_w(relative(0.94))
+            .items_center()
+            .gap(px(16.))
+            .px(px(26.))
+            .py(px(22.))
+            .bg(s.bg)
+            .border_2()
+            .border_color(s.accent.opacity(0.55))
+            .shadow(Tokens::pixel_shadow(0.85))
+            .child(boot_line)
+            .child(div().h(px(1.)).w_full().bg(s.accent.opacity(0.22)))
+            .child(div().child(AppIcon::Custom("icons/reactor.svg").view(44., s.accent)))
             .child(headline)
             .child(subtitle)
             .child(
@@ -3240,7 +3298,16 @@ impl JarvisView {
             )
             .children(progress_row)
             .child(start)
-            .child(hint)
+            .child(hint);
+
+        v_flex()
+            .absolute()
+            .inset_0()
+            .bg(s.bg.opacity(0.96))
+            .items_center()
+            .justify_center()
+            .px(px(20.))
+            .child(frame)
             .into_any_element()
     }
 
@@ -3386,8 +3453,28 @@ fn role_label(text: &str, color: Hsla) -> AnyElement {
     div()
         .font_family(Tokens::MONO)
         .text_size(px(9.))
+        .font_weight(FontWeight::BOLD)
         .text_color(color.opacity(0.85))
-        .child(text.to_string())
+        .child(format!("[{text}]"))
+        .into_any_element()
+}
+
+/// Пиксельный индикатор прогресса: ряд отдельных сегментов, без плавной
+/// заливки и скруглений.
+fn pixel_progress(value: f32, s: &Skin) -> AnyElement {
+    const SEGMENTS: usize = 24;
+    let filled = (value.clamp(0.0, 1.0) * SEGMENTS as f32).round() as usize;
+    h_flex()
+        .w_full()
+        .h(px(8.))
+        .gap(px(2.))
+        .children((0..SEGMENTS).map(move |i| {
+            div().flex_1().h_full().bg(if i < filled {
+                s.accent
+            } else {
+                s.fg.opacity(0.10)
+            })
+        }))
         .into_any_element()
 }
 
@@ -3395,25 +3482,29 @@ fn section_title(text: &str, s: &Skin) -> AnyElement {
     div()
         .font_family(Tokens::MONO)
         .text_size(px(10.))
-        .text_color(s.muted)
+        .font_weight(FontWeight::BOLD)
+        .text_color(s.accent.opacity(0.65))
         .pt(px(8.))
         .pb(px(2.))
-        .child(text.to_string())
+        .child(format!("// {}", text.to_uppercase()))
         .into_any_element()
 }
 
 fn status_row(label: &str, value: &str, color: Hsla, s: &Skin) -> AnyElement {
     let dot = div()
         .size(px(6.))
-        .rounded_full()
+        .rounded(px(0.))
         .bg(color)
+        .border_1()
+        .border_color(color.opacity(0.8))
         .shadow(Tokens::glow(color, 0.5, 6.));
 
     let left = h_flex().items_center().gap(px(8.)).child(dot).child(
         div()
-            .text_size(px(12.))
+            .font_family(Tokens::MONO)
+            .text_size(px(11.))
             .text_color(s.muted)
-            .child(label.to_string()),
+            .child(label.to_uppercase()),
     );
 
     let right = div()
