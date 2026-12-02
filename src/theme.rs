@@ -273,6 +273,71 @@ impl Theme {
         layers
     }
 
+    /// Утопленная клавиша: торец съеден, верхняя грань ушла в тень,
+    /// свет поймал низ. Лицо при этом смещается вниз на глубину фаски —
+    /// вместе с тенью это читается как настоящее нажатие.
+    pub fn key_3d_pressed(edge: Hsla, glow: f32) -> Vec<BoxShadow> {
+        let mut layers = vec![
+            // Глубокая тень стала короче: клавиша ушла вниз.
+            BoxShadow {
+                color: gpui_kit::black().opacity(0.85),
+                offset: point(px(0.), px(3.)),
+                blur_radius: px(0.),
+                spread_radius: px(0.),
+                inset: false,
+            },
+            // Цветной торец почти съеден — он ушёл под лицевую панель.
+            BoxShadow {
+                color: edge.opacity(0.30),
+                offset: point(px(0.), px(1.)),
+                blur_radius: px(0.),
+                spread_radius: px(0.),
+                inset: false,
+            },
+            // Верхняя грань теперь в тени.
+            BoxShadow {
+                color: gpui_kit::black().opacity(0.38),
+                offset: point(px(0.), px(2.)),
+                blur_radius: px(0.),
+                spread_radius: px(0.),
+                inset: true,
+            },
+            // Низ ловит свет.
+            BoxShadow {
+                color: Theme::on_scene().opacity(0.12),
+                offset: point(px(0.), px(-2.)),
+                blur_radius: px(0.),
+                spread_radius: px(0.),
+                inset: true,
+            },
+            // Боковые грани меняются местами.
+            BoxShadow {
+                color: Theme::on_scene().opacity(0.05),
+                offset: point(px(-2.), px(0.)),
+                blur_radius: px(0.),
+                spread_radius: px(0.),
+                inset: true,
+            },
+            BoxShadow {
+                color: gpui_kit::black().opacity(0.30),
+                offset: point(px(2.), px(0.)),
+                blur_radius: px(0.),
+                spread_radius: px(0.),
+                inset: true,
+            },
+        ];
+        if glow > 0.001 {
+            layers.push(BoxShadow {
+                color: edge.opacity(glow * 0.6),
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(0.),
+                spread_radius: px(1.),
+                inset: false,
+            });
+        }
+        layers
+    }
+
     /// Внутренняя подсветка стекла.
     pub fn inner_light(alpha: f32) -> Vec<BoxShadow> {
         vec![BoxShadow {
@@ -333,46 +398,6 @@ impl Theme {
         [to_lin(rgb.r), to_lin(rgb.g), to_lin(rgb.b)]
     }
 
-    /// Перекрасить фоновый SVG из старой неоновой палитры в фосфорную.
-    ///
-    /// Фоны — растр по смыслу (их цвет и есть декорация), поэтому меняем
-    /// сами цвета файла, сохраняя их роль: магента становится фосфором,
-    /// циан — мятой, тёмные подложки — зеленовато-чёрными. Остальные
-    /// (белый, чёрный, янтарь) остаются как есть либо теплеют.
-    pub fn phosphor_svg(svg: &str) -> String {
-        const MAP: &[(&str, &str)] = &[
-            ("#ff2e88", "#33ff66"),
-            ("#22e1ff", "#14e0a3"),
-            ("#a06bff", "#1fae55"),
-            ("#ffb03a", "#ffc247"),
-            ("#46e39b", "#7dffa8"),
-            ("#9be8ff", "#a8ffd0"),
-            ("#fff7e6", "#e9fff0"),
-            ("#43164a", "#123a1d"),
-            ("#2d1a40", "#0c2a15"),
-            ("#241231", "#0d2415"),
-            ("#1a1430", "#0b1e11"),
-            ("#171233", "#0a1c10"),
-            ("#12403a", "#0b3324"),
-            ("#123c4c", "#0a2f31"),
-            ("#0d2027", "#061c16"),
-            ("#0d1c31", "#061a22"),
-            ("#45211a", "#2b1c0d"),
-            ("#0a0710", "#050b07"),
-            ("#08070f", "#040a06"),
-            ("#07070f", "#030a05"),
-            ("#07070e", "#030a05"),
-            ("#060a0c", "#030b07"),
-            ("#05080f", "#020a05"),
-            ("#05050a", "#020803"),
-            ("#030306", "#010502"),
-        ];
-        let mut out = svg.to_string();
-        for (from, to) in MAP {
-            out = out.replace(from, to);
-        }
-        out
-    }
 }
 
 /// Палитра для gpui-kit: все встроенные компоненты получают наши цвета.

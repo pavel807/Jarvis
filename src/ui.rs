@@ -6,14 +6,12 @@
 use std::time::Duration;
 
 use gpui_kit::actions;
-use gpui_kit::assets::IconName as Lucide;
-use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::collapsible::Collapsible;
 use gpui_kit::component::dialog::{DialogClose, DialogFooter};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, Theme, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Sizable as _, Theme, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -26,11 +24,12 @@ use gpui_kit::{
 
 use crate::core3d;
 use crate::icons::Icon as AppIcon;
+use crate::key_button::{KeyButton, Variant as KeyVariant};
 use crate::logic::{Logic, ModelCard, Role as TurnRole, Status, TaskRow, Turn};
 use crate::scene::Scene;
+use crate::shader_sprite;
 use crate::theme::Theme as Tokens;
 use crate::tray::TrayCommand;
-use crate::vector;
 
 // ============================================================================
 // Действия
@@ -117,10 +116,10 @@ impl Sheet {
 
     fn icon(self) -> AppIcon {
         match self {
-            Sheet::Chat => AppIcon::Lucide(Lucide::MessageCircle),
-            Sheet::Tasks => AppIcon::Lucide(Lucide::ListTodo),
-            Sheet::Models => AppIcon::Lucide(Lucide::Brain),
-            _ => AppIcon::Lucide(Lucide::Settings),
+            Sheet::Chat => AppIcon::Terminal,
+            Sheet::Tasks => AppIcon::TaskList,
+            Sheet::Models => AppIcon::NeuralCore,
+            _ => AppIcon::Config,
         }
     }
 }
@@ -224,23 +223,80 @@ impl Layout {
     }
 }
 
+/// Размеры иконок, которые встречаются в интерфейсе.
+const ICON_SIZES: [f32; 9] = [12., 14., 15., 16., 17., 18., 22., 34., 44.];
+
+/// Прогреть все иконки: каждый глиф, каждый размер и каждый цвет, какие
+/// только встречаются в панелях.
+///
+/// Пекарня справляется с этим за доли секунды, а иконка, проявившаяся на
+/// втором кадре, — это тот самый визуальный баг, которого быть не должно.
+fn warm_icons(s: &Skin, layout: &Layout, dpr: f32) {
+    let colors = [
+        s.accent,
+        s.accent_light,
+        s.fg,
+        s.bg,
+        s.muted,
+        s.faint,
+        s.secondary,
+        s.amber,
+        s.danger,
+    ];
+    for id in crate::shader_sprite::IconId::ALL {
+        for size in ICON_SIZES {
+            for color in colors {
+                crate::shader_sprite::warm_icon(id, color, size, dpr);
+            }
+        }
+    }
+    // Иконки дока: их размер зависит от окна, поэтому греем текущий.
+    let dock_size = (layout.chip * 0.42).round();
+    for id in [
+        AppIcon::Mic,
+        AppIcon::MicOff,
+        AppIcon::Terminal,
+        AppIcon::TaskList,
+        AppIcon::NeuralCore,
+        AppIcon::Config,
+    ] {
+        for color in [s.fg, s.accent, s.danger, s.amber, s.secondary] {
+            crate::shader_sprite::warm_icon(id.id(), color, dock_size, dpr);
+        }
+    }
+}
+
+/// Прогреть фон: небо, дек и сканлайны.
+///
+/// Они занимают весь кадр, поэтому готовятся целиком: пока картинка не
+/// испечена, фон проявляется отдельным кадром после запуска.
+fn warm_background(w: f32, h: f32, dpr: f32) {
+    crate::shader_sprite::warm_sky(Scene::Reactor, w, h, dpr);
+    crate::shader_sprite::warm_deck(w, w * JarvisView::DECK_ASPECT, dpr);
+    crate::shader_sprite::warm_scanlines(w, h, dpr);
+}
+
+/// Палитра интерфейса.
+///
+/// Публичная: кнопка-клавиша в `key_button` красит себя этими же
+/// цветами, что и остальной интерфейс, иначе она выглядела бы чужой.
 #[derive(Clone, Copy)]
-struct Skin {
-    bg: Hsla,
-    fg: Hsla,
-    muted: Hsla,
-    faint: Hsla,
-    accent: Hsla,
-    accent_light: Hsla,
-    secondary: Hsla,
-    success: Hsla,
-    amber: Hsla,
-    danger: Hsla,
-    glass: Hsla,
-    elevated: Hsla,
-    hairline: Hsla,
-    hairline_strong: Hsla,
-    scrim: Hsla,
+pub struct Skin {
+    pub bg: Hsla,
+    pub fg: Hsla,
+    pub muted: Hsla,
+    pub faint: Hsla,
+    pub accent: Hsla,
+    pub accent_light: Hsla,
+    pub secondary: Hsla,
+    pub success: Hsla,
+    pub amber: Hsla,
+    pub danger: Hsla,
+    pub glass: Hsla,
+    pub elevated: Hsla,
+    pub hairline: Hsla,
+    pub hairline_strong: Hsla,
+    pub scrim: Hsla,
 }
 
 fn skin(theme: &Theme) -> Skin {
@@ -287,53 +343,19 @@ fn pick_api_model(current: &str, models: &[String]) -> Option<String> {
 // Тени и кольцо фокуса берём из дизайн-системы (Tokens), чтобы лист, док
 // и поле ввода светились одинаково.
 
-/// Нейтральная кнопка — пиксельная клавиша: рамка, прямые углы, тень.
-fn ghost_button(id: impl Into<gpui_kit::ElementId>, s: &Skin, cx: &gpui_kit::App) -> Button {
-    let variant = ButtonCustomVariant::new(cx)
-        .color(s.fg.opacity(0.0))
-        .foreground(s.fg)
-        .hover(s.accent.opacity(0.16))
-        .active(s.accent.opacity(0.26));
-    Button::new(id)
-        .custom(variant)
-        .border_1()
-        .border_color(s.hairline_strong)
-        .rounded(px(0.))
-        .shadow(Tokens::key_3d(Tokens::accent_dark().opacity(0.6), 0.0))
+/// Нейтральная клавиша — пиксельная кнопка: рамка, прямые углы, тень.
+fn ghost_button(id: impl Into<SharedString>, s: &Skin) -> KeyButton {
+    KeyButton::new(id, KeyVariant::Ghost, *s)
 }
 
-/// Главное действие: фосфорная клавиша — яркая заливка, чёрный текст.
-fn accent_button(id: impl Into<gpui_kit::ElementId>, s: &Skin, cx: &gpui_kit::App) -> Button {
-    let variant = ButtonCustomVariant::new(cx)
-        .color(s.accent)
-        .foreground(s.bg)
-        .hover(s.accent_light)
-        .active(Tokens::accent_dark());
-    // Живой неон: кромка клавиши медленно дышит в такт WGSL-фону.
-    let pulse = (crate::shader3d::time() * 1.6).sin() * 0.5 + 0.5;
-    Button::new(id)
-        .custom(variant)
-        .border_2()
-        .border_color(s.accent_light.opacity(0.9))
-        .rounded(px(0.))
-        .shadow(Tokens::key_3d(Tokens::accent_dark(), 0.10 + 0.16 * pulse))
+/// Главное действие: фосфорная клавиша — яркая заливка, тёмный текст.
+fn accent_button(id: impl Into<SharedString>, s: &Skin) -> KeyButton {
+    KeyButton::new(id, KeyVariant::Accent, *s)
 }
 
 /// Разрушающее действие: красная рамка и красный текст, без заливки.
-fn danger_button(id: impl Into<gpui_kit::ElementId>, s: &Skin, cx: &gpui_kit::App) -> Button {
-    // Разрушающее действие читается как кнопка, а не как текст: квадратная
-    // красная рамка на тёмной подложке, как клавиша аварийного сброса.
-    let variant = ButtonCustomVariant::new(cx)
-        .color(s.danger.opacity(0.16))
-        .foreground(s.danger)
-        .hover(s.danger.opacity(0.26))
-        .active(s.danger.opacity(0.36));
-    Button::new(id)
-        .custom(variant)
-        .border_2()
-        .border_color(s.danger.opacity(0.65))
-        .rounded(px(0.))
-        .shadow(Tokens::key_3d(s.danger.opacity(0.55), 0.06))
+fn danger_button(id: impl Into<SharedString>, s: &Skin) -> KeyButton {
+    KeyButton::new(id, KeyVariant::Danger, *s)
 }
 
 /// Снимок голосового состояния.
@@ -376,6 +398,18 @@ pub struct JarvisView {
     veil: f32,
     veil_on: bool,
     reactor_blend: f32,
+    /// Идентификатор нажатой клавиши: пока он задан, лицо уходит вниз,
+    /// а тень становится утопленной. Пусто — ничего не нажато.
+    pressed: Option<SharedString>,
+    /// Размер кадра, под который прогрет фон: при ресайзе картинку
+    /// печём заново.
+    warm_w: f32,
+    warm_h: f32,
+    /// Плотность пикселей на момент последнего прогорева.
+    warm_dpr: f32,
+    /// Когда последний раз прогревали фон: чтобы при перетаскивании
+    /// границы окна не сыпать очередь полноэкранных выпечек.
+    warm_at: Option<std::time::Instant>,
     breath: f32,
     chat_input_state: Entity<InputState>,
     /// Развёрнута ли группа локальных моделей Qwen3.5.
@@ -427,6 +461,29 @@ impl JarvisView {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+
+        // Пекарня спрайтов поднимается сразу: иконки и кольцо должны быть
+        // готовы к первому кадру, иначе они проявятся позже отдельными
+        // кадрами — это и есть «визуальный баг», которого хочется избежать.
+        crate::shader_sprite::start();
+        let dpr = window.scale_factor();
+        let skin = skin(cx.theme());
+        let viewport = window.viewport_size();
+        let width = viewport.width.as_f32().max(1.);
+        let height = viewport.height.as_f32().max(1.);
+        // Прогрев: пекарня печёт заранее всё, что может появиться на
+        // первом кадре, — иначе иконка или фон проявятся позже отдельным
+        // кадром. Это и есть тот визуальный баг, которого быть не должно.
+        let layout = Layout::for_window(width, height);
+        warm_icons(&skin, &layout, dpr);
+        crate::shader_sprite::warm_ring(
+            0,
+            skin.accent_light,
+            skin.accent,
+            skin.fg.opacity(0.14),
+            dpr,
+        );
+        warm_background(width, height, dpr);
 
         // Поле чата — обычный Input из кита: IME, вставка, выделение и
         // позиция курсора достаются бесплатно. Отправка — по Enter
@@ -512,15 +569,20 @@ impl JarvisView {
         // новая. Без этого окно не узнает, что пора показать свежий кадр.
         let shader = cx.spawn(async move |this, cx| {
             let mut last = 0u64;
+            let mut last_sprites = 0u64;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(50))
                     .await;
+                // Смотрим и на фон, и на пекарню спрайтов: видимость
+                // спрайтов не должна зависеть от живости фонового потока.
                 let generation = crate::shader3d::generation();
-                if generation == last {
+                let sprites = crate::shader_sprite::generation();
+                if generation == last && sprites == last_sprites {
                     continue;
                 }
                 last = generation;
+                last_sprites = sprites;
                 if this.update(cx, |_, cx| cx.notify()).is_err() {
                     break;
                 }
@@ -528,6 +590,22 @@ impl JarvisView {
         });
 
         let boot = cx.spawn(async move |this, cx| {
+            // Барьер готовности: не показываем первый кадр, пока пекарня
+            // не испечёт кольцо и иконки. Иначе они проявятся позже.
+            // Страховка по времени: если пекарня не поднялась, ждать
+            // бесконечно нельзя — интерфейс всё равно должен открыться.
+            let mut waited = 0u32;
+            loop {
+                if crate::shader_sprite::pending_count() == 0 {
+                    break;
+                }
+                if waited >= 200 {
+                    eprintln!("⚠️  спрайты не испеклись за 4 с — рисуем как есть");
+                    break;
+                }
+                waited += 1;
+                cx.background_executor().timer(Duration::from_millis(20)).await;
+            }
             let mut t = 0.0f32;
             loop {
                 cx.background_executor().timer(FRAME).await;
@@ -622,7 +700,12 @@ impl JarvisView {
             hover_chip_target: 0.0,
             pulse: 1.0,
             veil: 0.0,
+            warm_w: 0.,
+            warm_h: 0.,
+            warm_dpr: 1.,
+            warm_at: None,
             veil_on: false,
+            pressed: None,
             reactor_blend: 0.0,
             breath: 0.0,
             chat_input_state,
@@ -653,6 +736,11 @@ impl JarvisView {
     fn set_sheet(&mut self, sheet: Sheet, cx: &mut Context<Self>) {
         let prev = self.sheet;
         self.sheet = sheet;
+        // Небо листа печём заранее: оно проявляется на переходе, а мигать
+        // на переходе нечего.
+        if let Some(scene) = sheet.scene() {
+            crate::shader_sprite::warm_sky(scene, self.warm_w, self.warm_h, self.warm_dpr);
+        }
         self.sheet_target = if sheet.is_open() { 1.0 } else { 0.0 };
         if prev != sheet {
             self.pulse = 0.0;
@@ -802,7 +890,7 @@ impl JarvisView {
 
         // Диаметр круга загрузки: настоящий круг на любой стадии, а не
         // «скруглённый квадрат», меняющий форму по ходу анимации.
-        let diameter = ((w.min(h) * 0.44).max(150.0)).min(292.0);
+        let diameter = (w.min(h) * 0.44).clamp(150.0, 292.0);
         let bloom = self.bloom;
 
         // Seed — круг растёт от нуля; Bloom — раскрывается ореолом на весь
@@ -844,15 +932,22 @@ impl JarvisView {
             .border_color(s.hairline)
             .shadow(Tokens::panel_shadow());
 
-        // Кольцо прогресса: та же геометрия, что и у диска.
-        let ring = img(loading_ring_svg(self.progress, &s).source())
+        // Кольцо прогресса: та же геометрия, что и у диска. Рисует
+        // WGSL-шейдер, поэтому дуга гладкая на любом размере.
+        let ring = div()
             .absolute()
             .left(px(dial_left))
             .top(px(dial_top))
             .w(px(dial))
             .h(px(dial))
-            .object_fit(ObjectFit::Fill)
-            .opacity(shell_opacity);
+            .opacity(shell_opacity)
+            .child(shader_sprite::ring(
+                self.progress,
+                s.accent_light,
+                s.accent,
+                s.fg.opacity(0.14),
+                dial,
+            ));
 
         // Бегущая точка по кольцу: позиция считается на лету, поэтому растр
         // не перерисовывается на каждом кадре.
@@ -930,17 +1025,9 @@ impl JarvisView {
         let lit_opacity = self.reactor_blend;
         let (label, hint) = self.describe_state(snap);
 
-        // Ореол — assets/backgrounds/orb-glow.svg: мягкое радиальное
-        // свечение. Оно отделяет тёмный низ корпуса реактора от тёмного
-        // фона: без ореола нижняя четверть реактора «теряется» и кажется
-        // срезанной по горизонтали.
-        let orb = vector::from_disk(
-            "jarvis-orb",
-            "backgrounds/orb-glow.svg",
-            420.,
-            420.,
-            vector::Fit::Square,
-        );
+        // Ореол — мягкое радиальное свечение из WGSL-шейдера. Оно
+        // отделяет тёмный низ корпуса реактора от тёмного фона: без
+        // ореола нижняя четверть реактора «теряется».
         let halo = div()
             .absolute()
             .left(px((reactor_size - halo_size) * 0.5))
@@ -948,9 +1035,7 @@ impl JarvisView {
             .w(px(halo_size))
             .h(px(halo_size))
             .opacity(halo_opacity)
-            .when_some(orb, |el, image| {
-                el.child(img(image.source()).size_full().object_fit(ObjectFit::Fill))
-            });
+            .child(shader_sprite::glow(s.accent_light, halo_size));
 
         // Без круглой маски и без overflow_hidden: кадр прозрачный, модель не режется.
         let quiet = div().absolute().inset_0().opacity(quiet_opacity).child(
@@ -1080,13 +1165,12 @@ impl JarvisView {
         let viewport = window.viewport_size();
         let w = viewport.width.as_f32().max(1.);
         let h = viewport.height.as_f32().max(1.);
-        let sky = vector::cover_center("jarvis-sky", Scene::Reactor.sky(), w, h);
-        let deck = vector::band("jarvis-deck", Scene::Reactor.deck(), w, Self::DECK_ASPECT);
+        // Небо и дек рисует WGSL-шейдер: те же звёзды, туманности и
+        // перспективная сетка, что были в SVG-сценах.
+        let sky = shader_sprite::sky(Scene::Reactor, w, h);
+        let deck = shader_sprite::deck(w, w * Self::DECK_ASPECT);
         let sheet_t = ease_out_cubic(self.sheet_t);
-        let sheet_sky = self.sheet.scene().and_then(|scene| {
-            let id = SharedString::from(format!("jarvis-sky-{}", scene_name(scene)));
-            vector::cover_center(id, scene.sky(), w, h)
-        });
+        let sheet_sky = self.sheet.scene().map(|scene| shader_sprite::sky(scene, w, h));
 
         let top_veil = div()
             .absolute()
@@ -1122,25 +1206,23 @@ impl JarvisView {
             .absolute()
             .inset_0()
             .overflow_hidden()
-            .when_some(sky, |el, image| {
-                el.child(
-                    img(image.source())
-                        .absolute()
-                        .inset_0()
-                        .w(px(w))
-                        .h(px(h))
-                        .object_fit(ObjectFit::Fill),
-                )
-            })
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .w(px(w))
+                    .h(px(h))
+                    .child(sky),
+            )
             .when_some(sheet_sky, |el, image| {
                 el.child(
-                    img(image.source())
+                    div()
                         .absolute()
                         .inset_0()
                         .w(px(w))
                         .h(px(h))
-                        .object_fit(ObjectFit::Fill)
-                        .opacity(sheet_t * 0.9),
+                        .opacity(sheet_t * 0.9)
+                        .child(image),
                 )
             })
             .child(
@@ -1155,17 +1237,15 @@ impl JarvisView {
                     .object_fit(ObjectFit::Fill)
                     .opacity(0.52),
             )
-            .when_some(deck, |el, image| {
-                el.child(
-                    img(image.source())
-                        .absolute()
-                        .bottom_0()
-                        .left_0()
-                        .w(px(image.width()))
-                        .h(px(image.height()))
-                        .object_fit(ObjectFit::Fill),
-                )
-            })
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .w(px(w))
+                    .h(px(w * Self::DECK_ASPECT))
+                    .child(deck),
+            )
             .child(top_veil)
             .child(bottom_veil)
             .when(sheet_t > 0.001, |el| el.child(dim))
@@ -1190,7 +1270,7 @@ impl JarvisView {
             .bg(s.fg.opacity(0.06))
             .border_1()
             .border_color(s.hairline)
-            .child("[v6.3.0]");
+            .child(format!("[v{}]", env!("CARGO_PKG_VERSION")));
 
         let status = self.render_status_line(snap, &s, compact);
 
@@ -1213,7 +1293,7 @@ impl JarvisView {
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 this.drag_move(event, window, cx);
             }))
-            .child(AppIcon::Custom("icons/reactor.svg").view(17., s.accent))
+            .child(AppIcon::Core.view(17., s.accent))
             .child(
                 div()
                     .font_family(Tokens::MONO)
@@ -1319,7 +1399,7 @@ impl JarvisView {
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 this.drag_move(event, window, cx);
             }))
-            .child(AppIcon::Custom("icons/reactor.svg").view(15., s.accent))
+            .child(AppIcon::Core.view(15., s.accent))
             .child(
                 div()
                     .font_family(Tokens::MONO)
@@ -1412,7 +1492,10 @@ impl JarvisView {
     ) -> AnyElement {
         let s = self.skin(cx);
         let size = layout.chip * (1.0 + 0.04 * self.hover_chip);
-        let icon_size = size * 0.42;
+        // Иконка не растёт вместе с клавишей: иначе на каждом кадре
+        // подъёма менялся бы её размер, а значит и растровый кадр — и
+        // иконка мигала бы, пока печётся новый.
+        let icon_size = (layout.chip * 0.42).round();
 
         let active = self.chip_active(chip, snap);
         let tone = Self::chip_tone(chip, snap, active, &s);
@@ -1424,7 +1507,7 @@ impl JarvisView {
             _ => active,
         };
 
-        let icon = AppIcon::Lucide(chip_icon(chip, snap));
+        let icon = chip_icon(chip, snap);
 
         let id = match chip {
             Chip::Mic => "dock-mic",
@@ -1433,6 +1516,7 @@ impl JarvisView {
             Chip::Models => "dock-models",
             Chip::Settings => "dock-settings",
         };
+        let pressed = self.pressed.as_deref() == Some(id);
 
         let key_bg = if engaged {
             tone.opacity(0.18)
@@ -1479,10 +1563,13 @@ impl JarvisView {
             .flex()
             .items_center()
             .justify_center()
-            .shadow(Tokens::key_3d(
-                edge,
-                if engaged { 0.16 + 0.14 * pulse } else { 0.0 },
-            ))
+            .shadow(if pressed {
+                Tokens::key_3d_pressed(edge, 0.16 + 0.14 * pulse)
+            } else {
+                Tokens::key_3d(edge, if engaged { 0.16 + 0.14 * pulse } else { 0.0 })
+            })
+            // Продавливание: лицо уходит вниз на глубину фаски.
+            .when(pressed, |el| el.mt(px(4.)))
             .child(icon.view(icon_size, icon_color));
 
         let caption = div()
@@ -1502,7 +1589,31 @@ impl JarvisView {
             .rounded(px(0.))
             .cursor_pointer()
             .hover(move |style| style.bg(hover_bg))
-            .active(|style| style.mt(px(1.)))
+            // Нажатие запоминаем в состоянии: так клавиша продавливается
+            // независимо от того, где именно нажали — по подписи тоже.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.pressed = Some(SharedString::from(id));
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.pressed = None;
+                    cx.notify();
+                }),
+            )
+            // Отпустили мышь мимо элемента — клавиша не должна остаться
+            // продавленной.
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.pressed = None;
+                    cx.notify();
+                }),
+            )
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.on_chip(chip, cx);
                 cx.notify();
@@ -1587,6 +1698,9 @@ impl JarvisView {
                 1.,
             ),
         );
+        let tab_id = chip_id(chip);
+        let pressed = self.pressed.as_deref() == Some(tab_id);
+
         let badge = div()
             .w(px(46.))
             .h(px(28.))
@@ -1602,16 +1716,28 @@ impl JarvisView {
             .items_center()
             .justify_center()
             .when(engaged, |el| el.border_2())
-            .shadow(Tokens::key_3d(
-                if engaged {
-                    engaged_tone
-                } else {
-                    Tokens::accent_dark().opacity(0.55)
-                },
-                if engaged { 0.14 + 0.12 * pulse } else { 0.0 },
-            ))
+            .shadow(if pressed {
+                Tokens::key_3d_pressed(
+                    if engaged {
+                        engaged_tone
+                    } else {
+                        Tokens::accent_dark().opacity(0.55)
+                    },
+                    if engaged { 0.14 + 0.12 * pulse } else { 0.0 },
+                )
+            } else {
+                Tokens::key_3d(
+                    if engaged {
+                        engaged_tone
+                    } else {
+                        Tokens::accent_dark().opacity(0.55)
+                    },
+                    if engaged { 0.14 + 0.12 * pulse } else { 0.0 },
+                )
+            })
+            .when(pressed, |el| el.mt(px(4.)))
             .child(
-                AppIcon::Lucide(chip_icon(chip, snap))
+                chip_icon(chip, snap)
                     .view(18., if engaged { engaged_tone } else { s.fg }),
             );
 
@@ -1622,7 +1748,7 @@ impl JarvisView {
             .child(label.to_uppercase());
 
         div()
-            .id(SharedString::from(chip_id(chip)))
+            .id(SharedString::from(tab_id))
             .flex_1()
             // Без display:flex items_center не работает: иконка и подпись
             // липли к левому краю ячейки вместо центрирования.
@@ -1633,6 +1759,29 @@ impl JarvisView {
             .py(px(4.))
             .cursor_pointer()
             .hover(|style| style.bg(s.accent.opacity(0.08)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.pressed = Some(SharedString::from(tab_id));
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.pressed = None;
+                    cx.notify();
+                }),
+            )
+            // Отпустили мышь мимо элемента — вкладка не должна остаться
+            // продавленной.
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.pressed = None;
+                    cx.notify();
+                }),
+            )
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.on_chip(chip, cx);
                 cx.notify();
@@ -1847,7 +1996,7 @@ impl JarvisView {
                     .child(format!("// {subtitle}")),
             );
 
-        let refresh = ghost_button("models-refresh", &s, cx)
+        let refresh = ghost_button("models-refresh", &s)
             .small()
             .label("Обновить")
             .on_click(cx.listener(|this, _, _, cx| {
@@ -1855,8 +2004,8 @@ impl JarvisView {
                 cx.notify();
             }));
 
-        let close = ghost_button("close-sheet", &s, cx)
-            .icon(Icon::new(IconName::Close).with_size(px(22.)))
+        let close = ghost_button("close-sheet", &s)
+            .icon(AppIcon::Close.view(22., s.fg))
             .accessibility_label("Закрыть")
             .on_click(cx.listener(|this, _, _, cx| {
                 this.set_sheet(Sheet::None, cx);
@@ -1878,7 +2027,7 @@ impl JarvisView {
             .on_click(cx.listener(|this, _, _, cx| {
                 this.set_sheet(Sheet::None, cx);
             }))
-            .child(AppIcon::CHEVRON_LEFT.view(18., s.fg));
+            .child(AppIcon::BracketLeft.view(18., s.fg));
 
         let header = h_flex()
             .w_full()
@@ -1915,6 +2064,7 @@ impl JarvisView {
                 .child(header)
                 .child(divider)
                 .child(content)
+                .child(hud_corners(s.accent.opacity(0.75), 18.))
                 .into_any_element();
         }
 
@@ -1948,7 +2098,7 @@ impl JarvisView {
 
         if turns.is_empty() && streaming.is_empty() {
             col = col.child(empty_state(
-                AppIcon::Lucide(Lucide::MessageCircle),
+                AppIcon::Terminal,
                 "Пока тихо",
                 "Скажите «эй Джарвис» или напишите ниже.",
                 &s,
@@ -2058,7 +2208,7 @@ impl JarvisView {
 
         let border = if focused { s.accent } else { s.hairline_strong };
 
-        let send_button = accent_button("send-chat", &s, cx)
+        let send_button = accent_button("send-chat", &s)
             .small()
             .label("ОТПРАВИТЬ")
             .on_click(cx.listener(|this, _, window, cx| {
@@ -2141,7 +2291,7 @@ impl JarvisView {
 
         if tasks.is_empty() {
             col = col.child(empty_state(
-                AppIcon::Lucide(Lucide::ListTodo),
+                AppIcon::TaskList,
                 "Задач пока нет",
                 "Список синхронизируется с tasks.md.",
                 &s,
@@ -2213,7 +2363,7 @@ impl JarvisView {
                         });
                         cx.notify();
                     }))
-                    .when(is_done, |this| this.child(AppIcon::CHECK.view(12., s.bg)));
+                    .when(is_done, |this| this.child(AppIcon::OkMark.view(12., s.bg)));
 
                 let text_color = if is_done { s.muted } else { s.fg };
                 let label_el = div()
@@ -2223,8 +2373,8 @@ impl JarvisView {
                     .text_color(text_color)
                     .child(label);
 
-                let remove = danger_button(SharedString::from(format!("del-task-{id}")), &s, cx)
-                    .icon(Icon::new(IconName::Close).with_size(px(16.)))
+                let remove = danger_button(SharedString::from(format!("del-task-{id}")), &s)
+                    .icon(AppIcon::Close.view(16., s.danger))
                     .accessibility_label("Удалить задачу")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.logic.update(cx, |l, cx_l| {
@@ -2251,7 +2401,7 @@ impl JarvisView {
             }
         }
 
-        let open_file = ghost_button("open-tasks-file", &s, cx)
+        let open_file = ghost_button("open-tasks-file", &s)
             .small()
             .label("Открыть tasks.md")
             .on_click(cx.listener(|this, _, _, cx| {
@@ -2289,7 +2439,7 @@ impl JarvisView {
 
         if models.is_empty() {
             col = col.child(empty_state(
-                AppIcon::Lucide(Lucide::Brain),
+                AppIcon::NeuralCore,
                 "Каталог пуст",
                 "Нажмите «Обновить», чтобы загрузить список моделей.",
                 &s,
@@ -2363,7 +2513,7 @@ impl JarvisView {
         let s = self.skin(cx);
         let (backend, model) = self.logic.read_with(cx, |l, _| l.llm_source());
         let cloud = backend == "api";
-        let local = ghost_button("src-local", &s, cx)
+        let local = ghost_button("src-local", &s)
             .small()
             .label("Локальные веса")
             .on_click(cx.listener(|this, _, _, cx| {
@@ -2371,9 +2521,9 @@ impl JarvisView {
                 cx.notify();
             }));
         let cloud_button = if cloud {
-            accent_button("src-cloud", &s, cx).small().label("Облако")
+            accent_button("src-cloud", &s).small().label("Облако")
         } else {
-            ghost_button("src-cloud", &s, cx).small().label("Облако")
+            ghost_button("src-cloud", &s).small().label("Облако")
         }
         .on_click(cx.listener(|this, _, _, cx| {
             this.logic.update(cx, |l, _| l.set_llm_source("api"));
@@ -2433,13 +2583,13 @@ impl JarvisView {
     /// Точка входа: главное действие (загрузка) и настройка облака.
     fn render_models_actions(&self, cx: &mut Context<Self>) -> AnyElement {
         let s = self.skin(cx);
-        let download = accent_button("models-download", &s, cx)
+        let download = accent_button("models-download", &s)
             .small()
             .label("Загрузить модель…")
             .on_click(cx.listener(|this, _, window, cx| {
                 this.open_download_dialog(window, cx);
             }));
-        let api = ghost_button("models-api", &s, cx)
+        let api = ghost_button("models-api", &s)
             .small()
             .label("Настроить API")
             .on_click(cx.listener(|this, _, _, cx| {
@@ -2467,9 +2617,9 @@ impl JarvisView {
         let s = self.skin(cx);
         let open = group.is_open(self);
         let chevron = if open {
-            Lucide::ChevronDown
+            AppIcon::BracketDown
         } else {
-            Lucide::ChevronRight
+            AppIcon::BracketRight
         };
 
         let header = h_flex()
@@ -2489,7 +2639,7 @@ impl JarvisView {
                 group.toggle(this);
                 cx.notify();
             }))
-            .child(AppIcon::Lucide(chevron).view(14., s.accent))
+            .child(chevron.view(14., s.accent))
             .child(
                 div()
                     .text_size(px(13.))
@@ -2619,7 +2769,7 @@ impl JarvisView {
         if downloadable && !installed {
             let nm = m.name.clone();
             let kd = m.kind.clone();
-            let download = accent_button(SharedString::from(format!("dl-{}", m.name)), &s, cx)
+            let download = accent_button(SharedString::from(format!("dl-{}", m.name)), &s)
                 .small()
                 .label("Скачать")
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -2639,7 +2789,7 @@ impl JarvisView {
         // на эту модель (и уводит с облака, если оно отвечало).
         if m.kind == "llm" && installed {
             let nm = m.name.clone();
-            let use_button = accent_button(SharedString::from(format!("use-{}", m.name)), &s, cx)
+            let use_button = accent_button(SharedString::from(format!("use-{}", m.name)), &s)
                 .small()
                 .label("Включить")
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -2651,7 +2801,7 @@ impl JarvisView {
 
         if removable && installed {
             let nm = m.name.clone();
-            let remove = danger_button(SharedString::from(format!("rm-{}", m.name)), &s, cx)
+            let remove = danger_button(SharedString::from(format!("rm-{}", m.name)), &s)
                 .small()
                 .label("Удалить")
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -2685,9 +2835,9 @@ impl JarvisView {
         let s = self.skin(cx);
         let open = self.api_open;
         let chevron = if open {
-            Lucide::ChevronDown
+            AppIcon::BracketDown
         } else {
-            Lucide::ChevronRight
+            AppIcon::BracketRight
         };
 
         let header = h_flex()
@@ -2707,7 +2857,7 @@ impl JarvisView {
                 this.api_open = !this.api_open;
                 cx.notify();
             }))
-            .child(AppIcon::Lucide(chevron).view(14., s.accent))
+            .child(chevron.view(14., s.accent))
             .child(
                 div()
                     .min_w(px(0.))
@@ -2738,9 +2888,9 @@ impl JarvisView {
         for (id, label, base) in Self::API_PRESETS {
             let selected = self.api_preset == id;
             let button = if selected {
-                accent_button(id, &s, cx).small().label(label)
+                accent_button(id, &s).small().label(label)
             } else {
-                ghost_button(id, &s, cx).small().label(label)
+                ghost_button(id, &s).small().label(label)
             }
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.api_preset = id.to_string();
@@ -2768,7 +2918,7 @@ impl JarvisView {
             presets = presets.child(button);
         }
 
-        let save = accent_button("api-save", &s, cx)
+        let save = accent_button("api-save", &s)
             .small()
             .label("Сохранить")
             .on_click(cx.listener(|this, _, _, cx| {
@@ -2795,7 +2945,7 @@ impl JarvisView {
                 cx.notify();
             }));
 
-        let check = ghost_button("api-check", &s, cx)
+        let check = ghost_button("api-check", &s)
             .small()
             .label("Проверить API")
             .on_click(cx.listener(|this, _, _, cx| {
@@ -2803,7 +2953,7 @@ impl JarvisView {
                 cx.notify();
             }));
 
-        let refresh = ghost_button("api-models-refresh", &s, cx)
+        let refresh = ghost_button("api-models-refresh", &s)
             .small()
             .label("Обновить список")
             .on_click(cx.listener(|this, _, _, cx| {
@@ -2872,7 +3022,7 @@ impl JarvisView {
         } else {
             self.api_model.clone()
         };
-        let toggle = ghost_button("api-models-toggle", &s, cx)
+        let toggle = ghost_button("api-models-toggle", &s)
             .small()
             .label(format!("Выбрать модель: {current}"))
             .on_click(cx.listener(|this, _, _, cx| {
@@ -2934,9 +3084,9 @@ impl JarvisView {
             let name = model.clone();
             let id = format!("api-model-{model}");
             let button = if selected {
-                accent_button(id, &s, cx).small().label(name.clone())
+                accent_button(id, &s).small().label(name.clone())
             } else {
-                ghost_button(id, &s, cx).small().label(name.clone())
+                ghost_button(id, &s).small().label(name.clone())
             };
             list = list.child(button.on_click(cx.listener(move |this, _, _, cx| {
                 this.api_model = name.clone();
@@ -3008,7 +3158,7 @@ impl JarvisView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let s = self.skin(cx);
-        let cancel = ghost_button("cancel-download", &s, cx)
+        let cancel = ghost_button("cancel-download", &s)
             .small()
             .label("Отменить загрузку")
             .on_click(cx.listener(|this, _, _, cx| {
@@ -3063,7 +3213,6 @@ impl JarvisView {
                         "llm",
                         &logic,
                         &s,
-                        cx,
                     ));
                     list = list.child(download_row(
                         "GigaAM-v4 RNN-T",
@@ -3072,7 +3221,6 @@ impl JarvisView {
                         "speech",
                         &logic,
                         &s,
-                        cx,
                     ));
                     list = list.child(download_row(
                         "OmniVoice 0.6B Q8",
@@ -3081,7 +3229,6 @@ impl JarvisView {
                         "speech",
                         &logic,
                         &s,
-                        cx,
                     ));
                     list = list.child(
                         div()
@@ -3146,7 +3293,7 @@ impl JarvisView {
             status.cwd.clone()
         };
 
-        let open_dir = ghost_button("open-models-dir", &s, cx)
+        let open_dir = ghost_button("open-models-dir", &s)
             .small()
             .label("Открыть каталог моделей")
             .on_click(cx.listener(|this, _, _, cx| {
@@ -3171,7 +3318,7 @@ impl JarvisView {
             )
             .child(h_flex().w_full().justify_end().child(open_dir));
 
-        let mic_request = accent_button("mic-request", &s, cx)
+        let mic_request = accent_button("mic-request", &s)
             .small()
             .label("Запросить микрофон")
             .on_click(cx.listener(|this, _, _, cx| {
@@ -3179,7 +3326,7 @@ impl JarvisView {
                 cx.notify();
             }));
 
-        let llm_reload = ghost_button("llm-reload", &s, cx)
+        let llm_reload = ghost_button("llm-reload", &s)
             .small()
             .label("Перезагрузить LLM")
             .on_click(cx.listener(|this, _, _, cx| {
@@ -3187,7 +3334,7 @@ impl JarvisView {
                 cx.notify();
             }));
 
-        let api_test = ghost_button("api-test", &s, cx)
+        let api_test = ghost_button("api-test", &s)
             .small()
             .label("Проверить API")
             .on_click(cx.listener(|this, _, _, cx| {
@@ -3195,7 +3342,7 @@ impl JarvisView {
                 cx.notify();
             }));
 
-        let stop_speech = ghost_button("stop-speech", &s, cx)
+        let stop_speech = ghost_button("stop-speech", &s)
             .small()
             .label("Остановить речь")
             .on_click(cx.listener(|this, _, _, cx| {
@@ -3220,9 +3367,9 @@ impl JarvisView {
             let id = SharedString::from(format!("wake-phrase-{}", idx));
             let selected = jarvis_core::settings::same_wake_phrase(&status.wake_word, value);
             let button = if selected {
-                accent_button(id, &s, cx).small().label(*label)
+                accent_button(id, &s).small().label(*label)
             } else {
-                ghost_button(id, &s, cx).small().label(*label)
+                ghost_button(id, &s).small().label(*label)
             };
             let phrase = value.to_string();
             wake_row = wake_row.child(button.on_click(cx.listener(move |this, _, _, cx| {
@@ -3282,12 +3429,12 @@ impl JarvisView {
                 "Я — Джарвис. Голос и распознавание речи работают на локальных                  моделях: скачай их сейчас или позже в разделе «Модели».",
             );
 
-        let download = |id: &'static str, label: &'static str| -> Button {
-            accent_button(id, &s, cx).small().label(label)
+        let download = |id: &'static str, label: &'static str| -> KeyButton {
+            accent_button(id, &s).small().label(label)
         };
 
         let tts_btn = download("fr-download-tts", "ОЗВУЧКА · 1,3 ГБ")
-            .icon(Icon::new(Lucide::Volume2).with_size(px(14.)))
+            .icon(AppIcon::Signal.view(14., s.bg))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.logic
                     .update(cx, |l, _| l.download_speech_model("omnivoice"));
@@ -3295,7 +3442,7 @@ impl JarvisView {
             }));
 
         let asr_btn = download("fr-download-asr", "РАСПОЗНАВАНИЕ · 490 МБ")
-            .icon(Icon::new(Lucide::AudioLines).with_size(px(14.)))
+            .icon(AppIcon::Waveform.view(14., s.bg))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.logic
                     .update(cx, |l, _| l.download_speech_model("gigaam"));
@@ -3321,7 +3468,7 @@ impl JarvisView {
         };
 
         // «Начать» активна всегда: модели можно докачать и позже.
-        let start = accent_button("fr-start", &s, cx)
+        let start = accent_button("fr-start", &s)
             .label(if downloads_running {
                 "ПРОДОЛЖИТЬ В ФОНЕ"
             } else {
@@ -3372,7 +3519,7 @@ impl JarvisView {
             .shadow(Tokens::pixel_shadow(0.85))
             .child(boot_line)
             .child(div().h(px(1.)).w_full().bg(s.accent.opacity(0.22)))
-            .child(div().child(AppIcon::Custom("icons/reactor.svg").view(44., s.accent)))
+            .child(div().child(AppIcon::Core.view(44., s.accent)))
             .child(headline)
             .child(subtitle)
             .child(
@@ -3464,6 +3611,25 @@ impl Render for JarvisView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Список моделей провайдера мог прийти из логики — переносим в меню.
         self.sync_api_models(cx);
+
+        // Фон печём под текущий размер окна: при ресайзе старая картинка
+        // растягивается (небо это переносит спокойно), а новая печётся сама.
+        // Пауза между выпечками бережёт очередь при перетаскивании границы.
+        let viewport = window.viewport_size();
+        let w = viewport.width.as_f32().max(1.);
+        let h = viewport.height.as_f32().max(1.);
+        let changed = (w - self.warm_w).abs() > 1. || (h - self.warm_h).abs() > 1.;
+        let cooled = self
+            .warm_at
+            .map(|at| at.elapsed() > Duration::from_millis(250))
+            .unwrap_or(true);
+        if changed && cooled {
+            self.warm_w = w;
+            self.warm_h = h;
+            self.warm_dpr = window.scale_factor();
+            self.warm_at = Some(std::time::Instant::now());
+            warm_background(w, h, self.warm_dpr);
+        }
         let s = self.skin(cx);
         let viewport = window.viewport_size();
         let layout = Layout::for_window(
@@ -3507,6 +3673,20 @@ impl Render for JarvisView {
 
             let sheet = self.render_sheet(window, &snap, cx);
             page = page.child(sheet);
+
+            // Сканлайн-оверлей поверх панелей: CRT-строки по всему окну.
+            // Печёт их WGSL-пекарня, линии идут по device-пикселям, поэтому
+            // на Retina не расплываются.
+            page = page.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .opacity(0.35)
+                    .child(shader_sprite::scanlines(
+                        viewport.width.as_f32(),
+                        viewport.height.as_f32(),
+                    )),
+            );
         }
 
         if self.stage != Stage::Ready {
@@ -3535,6 +3715,34 @@ impl Render for JarvisView {
 // ============================================================================
 // Вспомогательные элементы
 // ============================================================================
+
+/// Уголки HUD: четыре Г-образные рамки по краям панели.
+///
+/// Обычные элементы GPUI, без картинок: рамка рисуется границами, а
+/// неона даёт цвет. Так панель держит «приборный» вид и не тянет лишних
+/// ассетов.
+fn hud_corners(color: Hsla, len: f32) -> AnyElement {
+    let corner = |top: bool, left: bool| {
+        let el = div()
+            .absolute()
+            .w(px(len))
+            .h(px(len))
+            .border_color(color);
+        let el = if top { el.top_0() } else { el.bottom_0() };
+        let el = if left { el.left_0() } else { el.right_0() };
+        // Внутренние стороны угла: верх и лево — как у скобки.
+        let el = if top { el.border_t_2() } else { el.border_b_2() };
+        if left { el.border_l_2() } else { el.border_r_2() }
+    };
+    div()
+        .absolute()
+        .inset_0()
+        .child(corner(true, true))
+        .child(corner(true, false))
+        .child(corner(false, true))
+        .child(corner(false, false))
+        .into_any_element()
+}
 
 fn role_label(text: &str, color: Hsla) -> AnyElement {
     div()
@@ -3654,10 +3862,10 @@ fn kind_label(kind: &str) -> &'static str {
 
 fn kind_icon(kind: &str) -> AppIcon {
     match kind {
-        "llm" => AppIcon::Lucide(Lucide::Brain),
-        "tts" => AppIcon::Lucide(Lucide::MessageCircle),
-        "speech" | "asr" | "wake" | "vad" => AppIcon::Lucide(Lucide::Mic),
-        _ => AppIcon::Lucide(Lucide::Brain),
+        "llm" => AppIcon::NeuralCore,
+        "tts" => AppIcon::Terminal,
+        "speech" | "asr" | "wake" | "vad" => AppIcon::Mic,
+        _ => AppIcon::NeuralCore,
     }
 }
 
@@ -3673,19 +3881,19 @@ fn chip_id(chip: Chip) -> &'static str {
 }
 
 /// Иконка пункта навигации: у микрофона она меняется на «выключен».
-fn chip_icon(chip: Chip, snap: &VoiceSnapshot) -> Lucide {
+fn chip_icon(chip: Chip, snap: &VoiceSnapshot) -> AppIcon {
     match chip {
         Chip::Mic => {
             if snap.paused {
-                Lucide::MicOff
+                AppIcon::MicOff
             } else {
-                Lucide::Mic
+                AppIcon::Mic
             }
         }
-        Chip::Chat => Lucide::MessageCircle,
-        Chip::Tasks => Lucide::ListTodo,
-        Chip::Models => Lucide::Brain,
-        Chip::Settings => Lucide::Settings,
+        Chip::Chat => AppIcon::Terminal,
+        Chip::Tasks => AppIcon::TaskList,
+        Chip::Models => AppIcon::NeuralCore,
+        Chip::Settings => AppIcon::Config,
     }
 }
 
@@ -3703,10 +3911,9 @@ fn download_row(
     kind: &'static str,
     logic: &Entity<Logic>,
     s: &Skin,
-    cx: &mut gpui_kit::App,
 ) -> AnyElement {
     let logic = logic.clone();
-    let button = accent_button(SharedString::from(format!("dl-{key}")), s, cx)
+    let button = accent_button(SharedString::from(format!("dl-{key}")), s)
         .small()
         .label("Скачать")
         .on_click(move |_, _, cx| {
@@ -3756,15 +3963,6 @@ fn llm_pill(status: &str, s: &Skin) -> (String, Hsla) {
     }
 }
 
-fn scene_name(scene: Scene) -> &'static str {
-    match scene {
-        Scene::Reactor => "reactor",
-        Scene::Tasks => "tasks",
-        Scene::Utils => "utils",
-        Scene::Journal => "journal",
-        Scene::Settings => "settings",
-    }
-}
 
 fn shorten(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
@@ -3805,33 +4003,10 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Радиус кольца прогресса в координатах SVG (viewBox 240x240).
+/// Радиус кольца прогресса в долях полуразмера. Шейдер рисует кольцо
+/// ровно с этим отношением (104/120 в старом SVG), иначе бегущая точка
+/// сошла бы с дуги.
 const RING_RADIUS: f32 = 104.;
-
-fn loading_ring_svg(progress: u8, s: &Skin) -> crate::vector::VectorImage {
-    const CIRCUMFERENCE: f32 = 2. * std::f32::consts::PI * RING_RADIUS;
-    // Шаг 2%: растр кольца перерисовывается редко, а не на каждый кадр.
-    let step = (progress.min(100) / 2) * 2;
-    let offset = CIRCUMFERENCE * (1. - step as f32 / 100.);
-    let svg = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" width="240" height="240">
-<defs><linearGradient id="ring" x1="0" y1="0" x2="1" y2="1">
-<stop offset="0" stop-color="{light}"/><stop offset="1" stop-color="{accent}"/>
-</linearGradient></defs>
-<circle cx="120" cy="120" r="{radius}" fill="none" stroke="{track}" stroke-width="6"/>
-<circle cx="120" cy="120" r="{radius}" fill="none" stroke="url(#ring)" stroke-width="6"
-stroke-linecap="round" stroke-dasharray="{circumference}" stroke-dashoffset="{offset}"
-transform="rotate(-90 120 120)"/>
-</svg>"#,
-        light = crate::vector::hex(s.accent_light),
-        accent = crate::vector::hex(s.accent),
-        track = crate::vector::hex(s.fg.opacity(0.14)),
-        radius = RING_RADIUS,
-        circumference = CIRCUMFERENCE,
-        offset = offset,
-    );
-    crate::vector::VectorImage::square(format!("jarvis-ring:{step}"), svg, 256.)
-}
 
 #[cfg(test)]
 mod tests {

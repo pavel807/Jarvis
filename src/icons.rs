@@ -1,37 +1,92 @@
-//! Иконки панели: фирменные SVG из assets/icons + набор Lucide.
+//! Иконки панели: собственные WGSL-глифы.
 //!
-//! `Icon::view(size, color)` отдаёт готовый элемент одного цвета: GPUI
-//! рисует SVG как альфа-маску и красит её цветом текста, поэтому одна
-//! иконка работает в любом состоянии темы.
-use gpui_kit::assets::IconName;
-use gpui_kit::{Hsla, IntoElement, SharedString, Styled, px, svg};
+//! Раньше здесь был каталог Lucide, который GPUI растрировал через usvg и
+//! красил как альфа-маску. Теперь глиф рисует шейдер: он резче на Retina,
+//! не зависит от usvg и не тащит за собой файл ассетов.
 
-/// Иконка: либо фирменный файл, либо Lucide из каталога gpui-kit-assets.
-#[derive(Clone, Copy, Debug)]
+use gpui_kit::{AnyElement, Hsla};
+
+use crate::shader_sprite::{self, IconId};
+
+/// Иконка панели.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Icon {
-    /// Фирменный SVG по пути относительно корня ассетов.
-    Custom(&'static str),
-    /// Каталог Lucide.
-    Lucide(IconName),
+    /// Фирменный знак реактора.
+    Core,
+    Mic,
+    MicOff,
+    /// Рамка терминала с приглашением.
+    Terminal,
+    TaskList,
+    /// Гексагон-ядро с узлами графа.
+    NeuralCore,
+    /// Шестигранная гайка-диск.
+    Config,
+    BracketLeft,
+    BracketRight,
+    BracketDown,
+    /// Столбики энергии.
+    Signal,
+    /// Осциллограмма.
+    Waveform,
+    OkMark,
+    /// Крест в угловых скобках.
+    Close,
 }
 
 impl Icon {
-    /// Часто используемые — короткие имена.
-    pub const CHECK: Icon = Icon::Lucide(IconName::Check);
-    pub const CHEVRON_DOWN: Icon = Icon::Lucide(IconName::ChevronDown);
-    pub const CHEVRON_LEFT: Icon = Icon::Lucide(IconName::ChevronLeft);
-    pub const CHEVRON_RIGHT: Icon = Icon::Lucide(IconName::ChevronRight);
-
-    /// Путь к SVG для обоих семейств.
-    pub fn path(self) -> SharedString {
+    /// Глиф шейдера, которым рисуется эта иконка.
+    pub fn id(self) -> IconId {
         match self {
-            Icon::Custom(path) => path.into(),
-            Icon::Lucide(name) => name.path(),
+            Icon::Core => IconId::Core,
+            Icon::Mic => IconId::Mic,
+            Icon::MicOff => IconId::MicOff,
+            Icon::Terminal => IconId::Terminal,
+            Icon::TaskList => IconId::TaskList,
+            Icon::NeuralCore => IconId::NeuralCore,
+            Icon::Config => IconId::Config,
+            Icon::BracketLeft => IconId::BracketLeft,
+            Icon::BracketRight => IconId::BracketRight,
+            Icon::BracketDown => IconId::BracketDown,
+            Icon::Signal => IconId::Signal,
+            Icon::Waveform => IconId::Waveform,
+            Icon::OkMark => IconId::OkMark,
+            Icon::Close => IconId::Close,
         }
     }
 
-    /// Отрисовать силуэт заданного размера и цвета.
-    pub fn view(self, size: f32, color: Hsla) -> impl IntoElement {
-        svg().path(self.path()).size(px(size)).text_color(color)
+    /// Отрисовать глиф заданного размера и цвета.
+    pub fn view(self, size: f32, color: Hsla) -> AnyElement {
+        shader_sprite::icon(self.id(), color, size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn каждый_значок_ведёт_к_своему_глифу() {
+        let icons = [
+            Icon::Core,
+            Icon::Mic,
+            Icon::MicOff,
+            Icon::Terminal,
+            Icon::TaskList,
+            Icon::NeuralCore,
+            Icon::Config,
+            Icon::BracketLeft,
+            Icon::BracketRight,
+            Icon::BracketDown,
+            Icon::Signal,
+            Icon::Waveform,
+            Icon::OkMark,
+            Icon::Close,
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for icon in icons {
+            assert!(seen.insert(icon.id()), "{} повторяется", icon.id().name());
+        }
+        assert_eq!(icons.len(), IconId::ALL.len());
     }
 }

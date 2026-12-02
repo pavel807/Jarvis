@@ -1,18 +1,20 @@
 //! Библиотечная часть приложения Джарвиса.
 //!
 //! Всё, что не является точкой входа, живёт здесь: логика движка, палитра,
-//! векторный рендер SVG, 3D-реактор и интерфейс. Так один и тот же код
+//! WGSL-пекарня спрайтов, 3D-реактор и интерфейс. Так один и тот же код
 //! доступен и бинарнику `jarvis`, и примерам (например, превью-рендеру
 //! реактора в PNG без запуска окна).
 pub mod core3d;
 pub mod icons;
+pub mod key_button;
 pub mod logic;
 pub mod scene;
 pub mod shader3d;
+pub mod shader_sprite;
+pub mod sky_data;
 pub mod theme;
 pub mod tray;
 pub mod ui;
-pub mod vector;
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -60,21 +62,21 @@ pub fn quit_now() -> ! {
 }
 
 // ===========================================================================
-// Ассеты: каталоги, в которых ищутся иконки, SVG-фоны и модели
+// Ассеты: каталоги, в которых ищется модель реактора
 // ===========================================================================
 
-/// Каталоги, в которых ищутся ассеты приложения (иконки, локальные SVG).
+/// Каталоги, в которых ищутся файлы приложения (модель реактора).
 pub fn asset_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     // Распакованный payload (packaged-приложение) и корень репозитория в dev.
     roots.push(jarvis_core::paths::base_dir().join("assets"));
     // Рядом с исполняемым файлом (release-сборка).
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            roots.push(dir.join("assets"));
-            // macOS .app: Contents/MacOS/../Resources/assets.
-            roots.push(dir.join("../Resources/assets"));
-        }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        roots.push(dir.join("assets"));
+        // macOS .app: Contents/MacOS/../Resources/assets.
+        roots.push(dir.join("../Resources/assets"));
     }
     // cargo run из репозитория: корень крейта.
     roots.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets"));

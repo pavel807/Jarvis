@@ -1,4 +1,7 @@
 //! Фоновая сцена панели: небо и дек, выбираемые по разделу.
+//!
+//! Раньше сцена указывала путь к SVG-файлу. Теперь небо рисует WGSL-шейдер,
+//! а сцена задаёт параметры: какая палитра и какой рисунок звёзд.
 
 /// Раздел приложения — у него своя сцена.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -20,19 +23,14 @@ impl Scene {
         Scene::Settings,
     ];
 
-    /// Небо раздела.
-    pub fn sky(self) -> &'static str {
+    /// Имя сцены — по нему ищется блок данных неба в `sky_data`.
+    pub fn name(self) -> &'static str {
         match self {
-            Scene::Reactor => "backgrounds/scene-sky-reactor.svg",
-            Scene::Tasks => "backgrounds/scene-sky-tasks.svg",
-            Scene::Utils => "backgrounds/scene-sky-utils.svg",
-            Scene::Journal => "backgrounds/scene-sky-journal.svg",
-            Scene::Settings => "backgrounds/scene-sky-settings.svg",
+            Scene::Reactor => "reactor",
+            Scene::Tasks => "tasks",
+            Scene::Utils => "utils",
+            Scene::Journal => "journal",
+            Scene::Settings => "settings",
         }
-    }
-
-    /// Дек комнаты: нижняя полоса, общая для всех разделов.
-    pub fn deck(self) -> &'static str {
-        "backgrounds/scene-deck-room.svg"
     }
 }
