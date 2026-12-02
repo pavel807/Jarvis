@@ -202,19 +202,30 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
-          # Только платформенные артефакты. Без фильтра шаг тянет ещё и
-          # docker-build кэш (*.dockerbuild): он лежит в отдельном блобе и
-          # роняет скачивание целиком — релиз из-за него не собрался.
-          # Linux ARM64 в релиз не входит: его сборка эмулированная.
-          pattern: |
-            jarvis-linux-x64
-            jarvis-windows-x64
-            jarvis-macos-arm64
+          # Только платформенные артефакты. Шаблон обязательно в одну строку:
+          # многострочный pattern в download-artifact@v4 не матчит ничего
+          # (скачивается 0 файлов, каталог artifacts не создаётся) — на этом
+          # релиз 7.0.2 и упал. docker-build кэш (*.dockerbuild) отсекается
+          # префиксом: такие имена не начинаются с jarvis-.
+          pattern: jarvis-*
+      - name: Check artifacts
+        run: |
+          for a in jarvis-linux-x64 jarvis-windows-x64 jarvis-macos-arm64; do
+            if [ ! -d "artifacts/$a" ]; then
+              echo "::error::artifact $a is missing"
+              exit 1
+            fi
+          done
       - name: Archive per platform
         run: |
           cd artifacts
           for d in */; do
-            tar -czf "${d%/}.tar.gz" -C "$d" .
+            name="${d%/}"
+            # Linux ARM64 в релиз не входит: его сборка эмулированная.
+            case "$name" in
+              jarvis-linux-arm64) continue ;;
+            esac
+            tar -czf "${name}.tar.gz" -C "$name" .
           done
       - uses: softprops/action-gh-release@v2
         with:
