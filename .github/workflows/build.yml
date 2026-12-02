@@ -202,6 +202,14 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
+          # Только платформенные артефакты. Без фильтра шаг тянет ещё и
+          # docker-build кэш (*.dockerbuild): он лежит в отдельном блобе и
+          # роняет скачивание целиком — релиз из-за него не собрался.
+          # Linux ARM64 в релиз не входит: его сборка эмулированная.
+          pattern: |
+            jarvis-linux-x64
+            jarvis-windows-x64
+            jarvis-macos-arm64
       - name: Archive per platform
         run: |
           cd artifacts
