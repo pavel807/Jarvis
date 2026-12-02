@@ -23,4 +23,14 @@ tar -czf "$archive" \
   commands.toml \
   settings.example.toml
 
+# Библиотека audio.cpp едет вместе с приложением: без неё динамический
+# загрузчик не найдёт её, и озвучка с распознаванием речи не поднимутся.
+# Копируем все варианты имени: install_name бывает версионным
+# (libaudiocpp.0.dylib), а грузить надо именно тот, что прописан.
+for lib in target/release/libaudiocpp* target/release/audiocpp.dll; do
+  if [ -f "$lib" ]; then
+    cp -p "$lib" "$out/"
+  fi
+done
+
 echo "📦 payload: $archive ($(du -h "$archive" | cut -f1))"

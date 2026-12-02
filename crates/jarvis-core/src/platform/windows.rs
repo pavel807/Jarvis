@@ -270,9 +270,13 @@ $hit=@($procs | Where-Object { $p=$_; $pn=$p.ProcessName.ToLower(); @($tokens | 
 /// Настоящее установленное приложение из меню «Пуск». `None` — такого
 /// приложения нет: подменять его файлом или сайтом нельзя.
 /// Каталог установленных приложений для контекста агента.
-/// Записи базы приложений: на этой платформе пока каталог не собирается.
+/// Записи базы приложений: каталог «Пуск» (имя, AppID, AppID). Разбор
+/// ярлыков до пути .exe не нужен: запуск и так идёт через AppID.
 pub fn app_db_entries() -> Vec<(String, String, String)> {
-    Vec::new()
+    start_apps()
+        .into_iter()
+        .map(|(name, appid)| (name, appid.clone(), appid))
+        .collect()
 }
 
 pub fn app_catalog() -> Vec<String> {

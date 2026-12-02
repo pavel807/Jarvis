@@ -1,20 +1,26 @@
 //! FFI-привязки к C API audio.cpp (`include/audiocpp.h`, ABI 0.x).
 //!
-//! Поверхность — ровно то, что нужно TTS-движку: реестр → модель → сессия →
-//! запрос → результат → аудио. Всё остальное (стриминг, стили, артефакты,
-//! интроспекция опций) остаётся за кадром.
+//! Поверхность — ровно то, что нужно TTS-движку: реестр → модель →
+//! streaming-сессия → запрос → события/результат → аудио. OmniVoice в
+//! audio.cpp 0.9.7 умеет отдавать речь чанками через pull-стриминг, поэтому
+//! сессия всегда создаётся в режиме `streaming`: и обычный синтез, и
+//! потоковая озвучка идут одним путём — без второй копии модели в памяти.
 //!
 //! Договорённости ABI (из доков): каждый вызов возвращает `audiocpp_status`;
 //! детали последней ошибки на этом потоке — `audiocpp_last_error()`; хендлы
-//! держат родителей живыми, поэтому порядок освобождения свободный;returned
-//! указатели заимствованы до освобождения владельца.
+//! держат родителей живыми, поэтому порядок освобождения свободный;
+//! возвращённые указатели заимствованы до освобождения владельца.
 
 use anyhow::{Result, bail};
 use std::os::raw::{c_float, c_int};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // Объявления C API и помощники — в общем модуле crate::audiocpp_ffi
 // (его использует и ASR GigaAM-v4).
 use crate::audiocpp_ffi::*;
+
+/// Частота, на которой OmniVoice отдаёт аудио.
+use super::SAMPLE_RATE;
 
 /// Запрос на синтез: текст, голос и параметры генерации.
 ///
@@ -32,13 +38,20 @@ pub struct SynthRequest<'a> {
     pub seed: Option<u32>,
     pub steps: Option<u32>,
     pub speed: Option<f32>,
+    /// Размер чанка потоковой генерации в секундах аудио.
+    ///
+    /// `None` — умолчание модели (один кусок до 30 с). Для живой озвучки
+    /// ставим несколько секунд: тогда `next_stream_event` отдаёт речь
+    /// кусками, и звук начинается, не дожидаясь всей фразы.
+    pub chunk_seconds: Option<f32>,
 }
 
-/// Загруженная модель OmniVoice: реестр + модель + готовая сессия TTS.
+/// Загруженная модель OmniVoice: реестр + модель + streaming-сессия TTS.
 ///
-/// Хендлы не потокобезопасны по отдельности; движок держит их за `Mutex`
-/// и вызывает из потока плеера. Отдельные хендлы могут жить параллельно —
-/// wake-утилиты создают собственные экземпляры движка.
+/// Одна сессия обслуживает и обычный синтез (`synthesize`), и потоковый
+/// (`synthesize_streaming`): в streaming-режиме первый путь просто дожидается
+/// финального результата, не собирая чанки в плеер. Хендлы не потокобезопасны
+/// по отдельности; движок держит их за `Mutex` и вызывает из потока плеера.
 pub struct AudioCppModel {
     registry: *mut Registry,
     model: *mut Model,
@@ -50,7 +63,7 @@ unsafe impl Send for AudioCppModel {}
 unsafe impl Sync for AudioCppModel {}
 
 impl AudioCppModel {
-    /// Загрузить модель и поднять offline-сессию TTS.
+    /// Загрузить модель и поднять streaming-сессию TTS.
     ///
     /// `model_path` — файл GGUF с зашитым спеком или каталог пакета
     /// (config.json + веса). `backend` — имя бэкенда ("cpu"/"metal"/…),
@@ -83,7 +96,9 @@ impl AudioCppModel {
             threads,
         };
         let task = CStrPtr::new("tts");
-        let mode = CStrPtr::new("offline");
+        // Всегда streaming: OmniVoice умеет отдавать чанки, а offline-сессия
+        // заставляла бы держать вторую копию модели ради обычного синтеза.
+        let mode = CStrPtr::new("streaming");
 
         unsafe {
             let mut registry: *mut Registry = std::ptr::null_mut();
@@ -119,7 +134,7 @@ impl AudioCppModel {
             ) {
                 audiocpp_model_free(model);
                 audiocpp_registry_free(registry);
-                return Err(e.context("не поднять сессию TTS"));
+                return Err(e.context("не поднять streaming-сессию TTS"));
             }
             Ok(Self {
                 registry,
@@ -129,12 +144,8 @@ impl AudioCppModel {
         }
     }
 
-    /// Синтез по запросу → f32 (моно, частота модели 24 кГц).
-    ///
-    /// Запрос вынесен в структуру, потому что у синтеза появились параметры
-    /// скорости/шагов диффузии: набор позиционных аргументов стал
-    /// непрозрачным (шесть опций подряд — легко перепутать местами).
-    pub fn synthesize(&self, req: &SynthRequest) -> Result<Vec<f32>> {
+    /// Собрать запрос из параметров синтеза.
+    fn build_request(&self, req: &SynthRequest) -> Result<RequestGuard> {
         unsafe {
             let request = audiocpp_request_create();
             if request.is_null() {
@@ -213,48 +224,195 @@ impl AudioCppModel {
                     "audiocpp_request_set_option(speed)",
                 )?;
             }
+            if let Some(chunk) = req.chunk_seconds {
+                // Порог включаем минимальный: любой текст длиннее секунды
+                // режется на куски, а размер куска задаёт duration. Иначе
+                // OmniVoice до 30 с аудио синтезирует одним блоком, и
+                // потоковость не даёт выигрыша.
+                let chunk_s = chunk.to_string();
+                for (key, value) in [
+                    ("audio_chunk_threshold_sec", "1"),
+                    ("audio_chunk_duration_sec", chunk_s.as_str()),
+                ] {
+                    let value_c = CStrPtr::new(value);
+                    check(
+                        audiocpp_request_set_option(
+                            guard.0,
+                            CStrPtr::new(key).as_ptr(),
+                            value_c.as_ptr(),
+                        ),
+                        "audiocpp_request_set_option(chunking)",
+                    )?;
+                }
+            }
+            Ok(guard)
+        }
+    }
 
-            let mut result: *mut AbiResult = std::ptr::null_mut();
-            check(
-                audiocpp_session_run(self.session, guard.0, &mut result),
-                "audiocpp_session_run",
-            )?;
-            let result_guard = ResultGuard(result);
-
+    /// Прочитать всё аудио из результата: сначала основной выход, затем
+    /// именованные (у OmniVoice чанки приходят как `chunk_N`).
+    unsafe fn result_audio(result: *const AbiResult) -> Vec<f32> {
+        let mut out = Vec::new();
+        unsafe {
             let mut samples: *const c_float = std::ptr::null();
             let mut frames: usize = 0;
             let mut rate: c_int = 0;
             let mut channels: c_int = 0;
-            check(
-                audiocpp_result_audio(
-                    result_guard.0,
+            if audiocpp_result_audio(result, &mut samples, &mut frames, &mut rate, &mut channels)
+                == AUDIOCPP_OK
+            {
+                out.extend(copy_mono_audio(samples, frames, channels));
+            }
+            let count = audiocpp_result_named_audio_count(result);
+            for index in 0..count {
+                let mut id: *const std::os::raw::c_char = std::ptr::null();
+                let mut samples: *const c_float = std::ptr::null();
+                let mut frames: usize = 0;
+                let mut rate: c_int = 0;
+                let mut channels: c_int = 0;
+                if audiocpp_result_named_audio(
+                    result,
+                    index,
+                    &mut id,
                     &mut samples,
                     &mut frames,
                     &mut rate,
                     &mut channels,
-                ),
-                "audiocpp_result_audio",
+                ) == AUDIOCPP_OK
+                {
+                    out.extend(copy_mono_audio(samples, frames, channels));
+                }
+            }
+        }
+        out
+    }
+
+    /// Синтез по запросу → f32 (моно, частота модели 24 кГц).
+    ///
+    /// Streaming-сессия всё равно отдаёт финальное аудио через
+    /// `audiocpp_stream_finish`: для обычного синтеза чанки не нужны, поэтому
+    /// просто дожидаемся результата.
+    pub fn synthesize(&self, req: &SynthRequest) -> Result<Vec<f32>> {
+        let request = self.build_request(req)?;
+        unsafe {
+            check(
+                audiocpp_stream_start(self.session, request.0),
+                "audiocpp_stream_start",
             )?;
-            if samples.is_null() || frames == 0 {
+            let mut result: *mut AbiResult = std::ptr::null_mut();
+            if let Err(e) = check(
+                audiocpp_stream_finish(self.session, &mut result),
+                "audiocpp_stream_finish",
+            ) {
+                let _ = audiocpp_stream_reset(self.session);
+                return Err(e);
+            }
+            let result_guard = ResultGuard(result);
+            let audio = Self::result_audio(result_guard.0);
+            if audio.is_empty() {
                 bail!("Движок вернул пустое аудио");
             }
-            let mono = if channels > 1 {
-                let chunk = channels as usize;
-                (0..frames)
-                    .map(|f| {
-                        let start = f * chunk;
-                        let end = start + chunk;
-                        let slice =
-                            std::slice::from_raw_parts(samples.add(start), chunk.min(end - start));
-                        slice.iter().sum::<f32>() / chunk as f32
-                    })
-                    .collect::<Vec<f32>>()
-            } else {
-                std::slice::from_raw_parts(samples, frames).to_vec()
-            };
-            Ok(mono)
+            Ok(audio)
         }
     }
+
+    /// Потоковый синтез: каждый готовый чанк сразу уходит в `emit`.
+    ///
+    /// Чанки приходят в порядке текста; между ними добавляем короткую паузу и
+    /// фейды, чтобы стык не щёлкал (audio.cpp кроссфейдит только финальный
+    /// результат, а в потоке отдаёт сырые куски). `last=true` — пустой блок:
+    /// плееру это нужно как маркер конца фразы.
+    pub fn synthesize_streaming(
+        &self,
+        req: &SynthRequest,
+        cancel: &AtomicBool,
+        emit: &mut dyn FnMut(Vec<f32>, bool),
+    ) -> Result<()> {
+        let request = self.build_request(req)?;
+        unsafe {
+            check(
+                audiocpp_stream_start(self.session, request.0),
+                "audiocpp_stream_start",
+            )?;
+
+            let mut emitted_any = false;
+            loop {
+                if cancel.load(Ordering::SeqCst) {
+                    let _ = audiocpp_stream_reset(self.session);
+                    return Ok(());
+                }
+                let mut event: *mut Event = std::ptr::null_mut();
+                check(
+                    audiocpp_stream_next_event(self.session, &mut event),
+                    "audiocpp_stream_next_event",
+                )?;
+                if event.is_null() {
+                    break;
+                }
+                let view = audiocpp_event_as_result(event);
+                let audio = if view.is_null() {
+                    Vec::new()
+                } else {
+                    Self::result_audio(view)
+                };
+                audiocpp_event_free(event);
+
+                if cancel.load(Ordering::SeqCst) {
+                    let _ = audiocpp_stream_reset(self.session);
+                    return Ok(());
+                }
+                if audio.is_empty() {
+                    continue;
+                }
+                emitted_any = true;
+                emit(polish_chunk(audio), false);
+            }
+
+            // finish() добивает очередь (её уже нет) и финализирует результат:
+            // нужен, чтобы освободить состояние сессии.
+            let mut result: *mut AbiResult = std::ptr::null_mut();
+            if let Err(e) = check(
+                audiocpp_stream_finish(self.session, &mut result),
+                "audiocpp_stream_finish",
+            ) {
+                let _ = audiocpp_stream_reset(self.session);
+                return Err(e);
+            }
+            let result_guard = ResultGuard(result);
+            if !emitted_any {
+                let audio = Self::result_audio(result_guard.0);
+                if !audio.is_empty() {
+                    emitted_any = true;
+                    emit(polish_chunk(audio), false);
+                }
+            }
+            if emitted_any {
+                emit(Vec::new(), true);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Пауза между чанками и фейды по краям: в финальном результате audio.cpp
+/// сам делает кроссфейд, а поток отдаёт сырые куски.
+const CHUNK_FADE_SECS: f32 = 0.006;
+const CHUNK_GAP_SECS: f32 = 0.06;
+
+fn polish_chunk(mut audio: Vec<f32>) -> Vec<f32> {
+    let rate = SAMPLE_RATE as f32;
+    let fade = ((rate * CHUNK_FADE_SECS) as usize).min(audio.len() / 2);
+    if fade > 0 {
+        let last = audio.len() - 1;
+        for i in 0..fade {
+            let w = i as f32 / fade as f32;
+            audio[i] *= w;
+            audio[last - i] *= w;
+        }
+    }
+    let gap = (rate * CHUNK_GAP_SECS) as usize;
+    audio.extend(std::iter::repeat_n(0.0f32, gap));
+    audio
 }
 
 struct RequestGuard(*mut Request);

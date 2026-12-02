@@ -31,8 +31,8 @@ impl Stt {
             GigaAmAsr::load(&gguf, &backend_name(), worker_threads()).with_context(|| {
                 format!(
                     "Не поднять GigaAM-v4 (audio.cpp) из {}. Нужна библиотека audio.cpp \
-                     с поддержкой GigaAM-v4: prebuilt v0.9.6 её не умеет — \
-                     бери сборку из ветки main (см. models/audiocpp)",
+                     v0.9.7 или новее: пересобери её через tools/build_audiocpp.sh \
+                     (см. models/audiocpp)",
                     gguf.display()
                 )
             })?;

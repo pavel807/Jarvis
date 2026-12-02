@@ -18,12 +18,11 @@ use std::path::{Path, PathBuf};
 
 /// Версия audio.cpp: релизы CLI/библиотек и модели живут под одним тегом.
 ///
-/// ВНИМАНИЕ: prebuilt v0.9.6 не умеет GigaAM-v4 (поддержка приехала в
-/// ветке main, коммит d8a3344e). Если библиотека лежит в models/audiocpp/lib
-/// (собранная из исходников), всё работает; если её удалить, cargo скачает
-/// релиз v0.9.6 — и распознавание GigaAM перестанет работать. Тогда
-/// пересобери библиотеку из исходников audio.cpp (см. models/audiocpp).
-const AUDIOCPP_VERSION: &str = "v0.9.6";
+/// v0.9.7 уже умеет GigaAM-v4 (Zapformer) и отдаёт OmniVoice-стриминг через
+/// C API, поэтому prebuilt-ассет теперь полноценный: библиотеку можно не
+/// собирать из исходников. Если в models/audiocpp/lib лежит старая сборка,
+/// удали её — build.rs скачает релиз v0.9.7.
+const AUDIOCPP_VERSION: &str = "v0.9.7";
 
 /// Куда кешируется скачанная библиотека (рядом с моделями в репозитории).
 fn default_cache_dir() -> PathBuf {
@@ -61,10 +60,10 @@ fn target_os_arch() -> (&'static str, &'static str) {
 /// Релизный ассет библиотеки под целевую платформу.
 fn lib_asset() -> Option<&'static str> {
     match target_os_arch() {
-        ("macos", "aarch64") => Some("audio-v0.9.6-lib-macos-arm64-metal.tar.gz"),
-        ("macos", "x86_64") => Some("audio-v0.9.6-lib-macos-x64-metal.tar.gz"),
-        ("linux", "x86_64") => Some("audio-v0.9.6-lib-ubuntu-x64-cpu-portable.tar.gz"),
-        ("windows", "x86_64") => Some("audio-v0.9.6-lib-windows-x64-cpu-portable.zip"),
+        ("macos", "aarch64") => Some("audio-v0.9.7-lib-macos-arm64-metal.tar.gz"),
+        ("macos", "x86_64") => Some("audio-v0.9.7-lib-macos-x64-metal.tar.gz"),
+        ("linux", "x86_64") => Some("audio-v0.9.7-lib-ubuntu-x64-cpu-portable.tar.gz"),
+        ("windows", "x86_64") => Some("audio-v0.9.7-lib-windows-x64-cpu-portable.zip"),
         // Linux ARM64: библиотеку собирает Docker (стадия audiocpp-arm64).
         _ => None,
     }
@@ -232,6 +231,9 @@ fn main() {
     match target_os_arch().0 {
         "macos" => {
             println!("cargo:rustc-link-arg=-Wl,-rpath,@loader_path");
+            // Упакованное приложение: библиотека лежит в Contents/Resources
+            // рядом с payload — без этого rpath загрузчик её не найдёт.
+            println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../Resources");
         }
         "linux" => {
             println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");

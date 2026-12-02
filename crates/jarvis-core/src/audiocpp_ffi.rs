@@ -43,6 +43,10 @@ pub struct AbiResult {
 pub struct Options {
     _private: [u8; 0],
 }
+#[repr(C)]
+pub struct Event {
+    _private: [u8; 0],
+}
 
 /// `audiocpp_model_config`: family_hint, config_id, weight_id,
 /// model_spec_override — все поля могут быть NULL.
@@ -148,6 +152,32 @@ unsafe extern "C" {
         out_language: *mut *const c_char,
     ) -> Status;
 
+    /// Именованные аудиовыходы (у OmniVoice-стриминга — chunk_N).
+    pub fn audiocpp_result_named_audio_count(result: *const AbiResult) -> usize;
+    pub fn audiocpp_result_named_audio(
+        result: *const AbiResult,
+        index: usize,
+        out_id: *mut *const c_char,
+        out_samples: *mut *const c_float,
+        out_frames: *mut usize,
+        out_sample_rate: *mut c_int,
+        out_channels: *mut c_int,
+    ) -> Status;
+
+    // -- Стриминг (pull-модель, без колбэков через FFI) --------------------
+    pub fn audiocpp_stream_start(session: *mut Session, request: *const Request) -> Status;
+    pub fn audiocpp_stream_next_event(
+        session: *mut Session,
+        out_event: *mut *mut Event,
+    ) -> Status;
+    pub fn audiocpp_stream_finish(
+        session: *mut Session,
+        out_result: *mut *mut AbiResult,
+    ) -> Status;
+    pub fn audiocpp_stream_reset(session: *mut Session) -> Status;
+    pub fn audiocpp_event_free(event: *mut Event);
+    pub fn audiocpp_event_as_result(event: *const Event) -> *const AbiResult;
+
     pub fn audiocpp_options_create() -> *mut Options;
     pub fn audiocpp_options_set(
         options: *mut Options,
@@ -178,6 +208,29 @@ pub fn check(status: Status, context: &str) -> Result<()> {
     } else {
         Err(last_error(context))
     }
+}
+
+/// Скопировать аудио из результата/события в моно f32.
+///
+/// `samples` заимствован у владельца (результат/событие): копируем сразу,
+/// пока хендл жив. Многоканальное аудио сводим в моно.
+pub unsafe fn copy_mono_audio(
+    samples: *const c_float,
+    frames: usize,
+    channels: c_int,
+) -> Vec<f32> {
+    if samples.is_null() || frames == 0 {
+        return Vec::new();
+    }
+    if channels <= 1 {
+        return unsafe { std::slice::from_raw_parts(samples, frames) }.to_vec();
+    }
+    let ch = channels as usize;
+    let interleaved = unsafe { std::slice::from_raw_parts(samples, frames * ch) };
+    interleaved
+        .chunks_exact(ch)
+        .map(|frame| frame.iter().sum::<f32>() / ch as f32)
+        .collect()
 }
 
 /// Владеет C-строкой: держит буфер живым до конца вызова.

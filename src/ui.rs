@@ -79,6 +79,92 @@ impl Stage {
         matches!(self, Self::Bloom | Self::Ready)
     }
 }
+/// Шаг стартовой настройки: мастер первого запуска.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SetupStep {
+    /// Как называть ассистента.
+    Name,
+    /// Облачный провайдер: адрес, ключ, модель.
+    Api,
+    /// Голос: OmniVoice.
+    Voice,
+    /// Распознавание речи: GigaAM-v4.
+    Speech,
+    /// Всё настроено — можно начинать.
+    Ready,
+}
+
+impl SetupStep {
+    /// Шаги по порядку — для индикатора под заголовком.
+    const ALL: [SetupStep; 5] = [
+        SetupStep::Name,
+        SetupStep::Api,
+        SetupStep::Voice,
+        SetupStep::Speech,
+        SetupStep::Ready,
+    ];
+
+    /// Заголовок шага.
+    fn title(self) -> &'static str {
+        match self {
+            SetupStep::Name => "КАК ТЕБЯ ЗОВУТ",
+            SetupStep::Api => "ОБЛАКО ДЛЯ МОЗГА",
+            SetupStep::Voice => "ГОЛОС",
+            SetupStep::Speech => "РАСПОЗНАВАНИЕ РЕЧИ",
+            SetupStep::Ready => "ВСЁ ГОТОВО",
+        }
+    }
+
+    /// Подсказка под заголовком.
+    fn hint(self) -> &'static str {
+        match self {
+            SetupStep::Name => {
+                "Имя, по которому к тебе будут обращаться. Поменять можно потом, в настройках."
+            }
+            SetupStep::Api => {
+                "Не обязательно: без облака Джарвис думает локальной моделью на своём железе."
+            }
+            SetupStep::Voice => "OmniVoice 0.6B — синтез речи на своей машине, ~1,3 ГБ.",
+            SetupStep::Speech => {
+                "GigaAM-v4 (Zapformer + RNN-T) — распознавание речи на своей машине, ~490 МБ."
+            }
+            SetupStep::Ready => {
+                "Модели можно докачать позже, в разделе «Модели». Загрузка идёт в фоне."
+            }
+        }
+    }
+
+    /// Номер шага, начиная с единицы.
+    fn number(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|step| *step == self)
+            .unwrap_or(0)
+            + 1
+    }
+
+    /// Следующий шаг.
+    fn next(self) -> SetupStep {
+        match self {
+            SetupStep::Name => SetupStep::Api,
+            SetupStep::Api => SetupStep::Voice,
+            SetupStep::Voice => SetupStep::Speech,
+            SetupStep::Speech | SetupStep::Ready => SetupStep::Ready,
+        }
+    }
+
+    /// Предыдущий шаг: у первого шага остаёмся на нём.
+    fn prev(self) -> SetupStep {
+        match self {
+            SetupStep::Name => SetupStep::Name,
+            SetupStep::Api => SetupStep::Name,
+            SetupStep::Voice => SetupStep::Api,
+            SetupStep::Speech => SetupStep::Voice,
+            SetupStep::Ready => SetupStep::Speech,
+        }
+    }
+}
+
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Sheet {
@@ -443,8 +529,12 @@ pub struct JarvisView {
     clock: String,
     /// Нажатие на зоне перетаскивания: окно поедет, когда мышь двинется.
     drag_pending: bool,
-    /// Первый запуск: поверх всего показано приветственное меню.
+    /// Первый запуск: вместо приложения показан стартовый экран.
     first_run: bool,
+    /// Шаг стартовой настройки (мастер первого запуска).
+    setup_step: SetupStep,
+    /// Поле имени ассистента на стартовом экране.
+    name_state: Entity<InputState>,
     _boot: Task<()>,
     _pump: Task<()>,
     _micro: Task<()>,
@@ -515,6 +605,13 @@ impl JarvisView {
             InputState::new(&mut *window, cx)
                 .placeholder("Ключ провайдера")
                 .default_value(key)
+        });
+        // Имя ассистента — на стартовом экране: по умолчанию «Джарвис».
+        let assistant_name = logic.read_with(cx, |l, _| l.assistant_name());
+        let name_state = cx.new(|cx| {
+            InputState::new(&mut *window, cx)
+                .placeholder("Джарвис")
+                .default_value(assistant_name)
         });
         // Модель — из списка провайдера: список приходит ответом /models,
         // а пока он не пришёл, выбор пустой (имя из настроек показываем
@@ -726,6 +823,8 @@ impl JarvisView {
             clock: String::new(),
             drag_pending: false,
             first_run,
+            setup_step: SetupStep::Name,
+            name_state,
             _boot: boot,
             _pump: pump,
             _micro: Task::ready(()),
@@ -2884,6 +2983,22 @@ impl JarvisView {
                     .child(self.api_preset.clone()),
             );
 
+        let form = self.render_api_form(cx);
+
+        Collapsible::new()
+            .motion_id("jarvis-api-group")
+            .open(open)
+            .child(header)
+            .content(form)
+            .into_any_element()
+    }
+
+    /// Форма облачного провайдера: пресет, адрес, ключ, модель.
+    ///
+    /// Один и тот же блок нужен и в листе настроек, и на стартовом экране:
+    /// в двух местах он иначе разъезжается.
+    fn render_api_form(&self, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.skin(cx);
         let mut presets = h_flex().gap(px(6.));
         for (id, label, base) in Self::API_PRESETS {
             let selected = self.api_preset == id;
@@ -2967,7 +3082,7 @@ impl JarvisView {
                 cx.notify();
             }));
 
-        let form = v_flex()
+        v_flex()
             .w_full()
             .gap(px(10.))
             .px(px(10.))
@@ -2976,13 +3091,7 @@ impl JarvisView {
             .child(self.render_api_field("Адрес API", &self.api_base_state, cx))
             .child(self.render_api_field("Ключ", &self.api_key_state, cx))
             .child(self.render_api_models(cx))
-            .child(h_flex().gap(px(8.)).child(save).child(check).child(refresh));
-
-        Collapsible::new()
-            .motion_id("jarvis-api-group")
-            .open(open)
-            .child(header)
-            .content(form)
+            .child(h_flex().gap(px(8.)).child(save).child(check).child(refresh))
             .into_any_element()
     }
 
@@ -3404,90 +3513,20 @@ impl JarvisView {
 
     // ── Первый запуск ───────────────────────────────────────────────────
 
-    /// Приветственное меню первого запуска: что скачать и как начать.
-    /// Показывается поверх всего, пока не записан маркер первого запуска.
-    fn render_first_run(&self, snap: &VoiceSnapshot, cx: &mut Context<Self>) -> AnyElement {
+    /// Стартовый экран: мастер первого запуска.
+    ///
+    /// Пока пользователь его не закончил, вместо приложения — экран
+    /// настройки: имя ассистента, облако для мозга, голос и распознавание
+    /// речи. Модели качаются в фоне, любой шаг можно пропустить.
+    fn render_start_screen(
+        &self,
+        snap: &VoiceSnapshot,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let s = self.skin(cx);
+        let step = self.setup_step;
 
-        let headline = div()
-            .font_family(Tokens::MONO)
-            .text_size(px(22.))
-            .line_height(relative(1.1))
-            .font_weight(FontWeight::BOLD)
-            .text_color(s.accent)
-            .text_center()
-            .child("ДОБРО ПОЖАЛОВАТЬ");
-
-        let subtitle = div()
-            .font_family(Tokens::MONO)
-            .text_size(px(11.))
-            .line_height(relative(1.5))
-            .text_center()
-            .text_color(s.muted)
-            .max_w(px(360.))
-            .child(
-                "Я — Джарвис. Голос и распознавание речи работают на локальных                  моделях: скачай их сейчас или позже в разделе «Модели».",
-            );
-
-        let download = |id: &'static str, label: &'static str| -> KeyButton {
-            accent_button(id, &s).small().label(label)
-        };
-
-        let tts_btn = download("fr-download-tts", "ОЗВУЧКА · 1,3 ГБ")
-            .icon(AppIcon::Signal.view(14., s.bg))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.logic
-                    .update(cx, |l, _| l.download_speech_model("omnivoice"));
-                cx.notify();
-            }));
-
-        let asr_btn = download("fr-download-asr", "РАСПОЗНАВАНИЕ · 490 МБ")
-            .icon(AppIcon::Waveform.view(14., s.bg))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.logic
-                    .update(cx, |l, _| l.download_speech_model("gigaam"));
-                cx.notify();
-            }));
-
-        let (progress_row, downloads_running) = match &snap.download {
-            Some((what, pct)) => {
-                let row = v_flex()
-                    .w_full()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .font_family(Tokens::MONO)
-                            .text_size(px(10.))
-                            .text_color(s.accent)
-                            .child(format!("{what} · {pct}%")),
-                    )
-                    .child(pixel_progress(*pct as f32 / 100., &s));
-                (Some(row), true)
-            }
-            None => (None, false),
-        };
-
-        // «Начать» активна всегда: модели можно докачать и позже.
-        let start = accent_button("fr-start", &s)
-            .label(if downloads_running {
-                "ПРОДОЛЖИТЬ В ФОНЕ"
-            } else {
-                "НАЧАТЬ"
-            })
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.logic.update(cx, |l, _| l.complete_first_run());
-                this.first_run = false;
-                cx.notify();
-            }));
-
-        let hint = div()
-            .font_family(Tokens::MONO)
-            .text_size(px(9.))
-            .text_color(s.faint)
-            .text_center()
-            .child("[ГОЛОС: OMNIVOICE 0.6B · РЕЧЬ: GIGAAM-V4 RNN-T]");
-
-        let boot_line = h_flex()
+        let head = h_flex()
             .w_full()
             .justify_between()
             .child(
@@ -3496,7 +3535,7 @@ impl JarvisView {
                     .text_size(px(9.))
                     .font_weight(FontWeight::BOLD)
                     .text_color(s.accent.opacity(0.75))
-                    .child("// BOOTSTRAP"),
+                    .child("// START"),
             )
             .child(
                 div()
@@ -3506,46 +3545,240 @@ impl JarvisView {
                     .child("root@jarvis:~$"),
             );
 
-        let frame = v_flex()
+        let title = div()
+            .font_family(Tokens::MONO)
+            .text_size(px(20.))
+            .font_weight(FontWeight::BOLD)
+            .text_color(s.accent)
+            .text_center()
+            .child(step.title());
+
+        let hint = div()
+            .font_family(Tokens::MONO)
+            .text_size(px(10.))
+            .line_height(relative(1.4))
+            .text_color(s.muted)
+            .text_center()
+            .max_w(px(380.))
+            .child(step.hint());
+
+        let body = match step {
+            SetupStep::Name => self.render_setup_name(cx),
+            SetupStep::Api => self.render_api_form(cx),
+            SetupStep::Voice => {
+                self.render_setup_model("setup-dl-voice", "omnivoice", AppIcon::Signal, "ОЗВУЧКА · 1,3 ГБ", snap, cx)
+            }
+            SetupStep::Speech => {
+                self.render_setup_model("setup-dl-speech", "gigaam", AppIcon::Waveform, "РЕЧЬ · 490 МБ", snap, cx)
+            }
+            SetupStep::Ready => self.render_setup_ready(cx),
+        };
+
+        // Индикатор шагов: пройденные — тусклые, текущий — яркий.
+        let dots = h_flex().gap(px(5.)).children(SetupStep::ALL.iter().enumerate().map(
+            |(index, item)| {
+                let current = *item == step;
+                let passed = index + 1 < step.number();
+                div()
+                    .h(px(3.))
+                    .w(px(30.))
+                    .bg(if current {
+                        s.accent
+                    } else if passed {
+                        s.accent.opacity(0.32)
+                    } else {
+                        s.fg.opacity(0.12)
+                    })
+            },
+        ));
+
+        let back = ghost_button("setup-back", &s)
+            .small()
+            .label("← НАЗАД")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.setup_step = this.setup_step.prev();
+                cx.notify();
+            }));
+
+        let next = if step == SetupStep::Ready {
+            accent_button("setup-start", &s)
+                .label("НАЧАТЬ")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let name = this.name_state.read(cx).value().to_string();
+                    this.logic.update(cx, |l, _| l.set_assistant_name(&name));
+                    this.logic.update(cx, |l, _| l.complete_first_run());
+                    this.first_run = false;
+                    cx.notify();
+                }))
+        } else {
+            accent_button("setup-next", &s)
+                .label("ДАЛЕЕ →")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    // Имя сохраняем сразу: пользователь может вернуться
+                    // назад и поменять.
+                    if this.setup_step == SetupStep::Name {
+                        let name = this.name_state.read(cx).value().to_string();
+                        this.logic.update(cx, |l, _| l.set_assistant_name(&name));
+                    }
+                    this.setup_step = this.setup_step.next();
+                    cx.notify();
+                }))
+        };
+
+        let panel = v_flex()
             .w(px(470.))
             .max_w(relative(0.94))
             .items_center()
-            .gap(px(16.))
-            .px(px(26.))
-            .py(px(22.))
-            .bg(s.bg)
-            .border_2()
-            .border_color(s.accent.opacity(0.55))
-            .shadow(Tokens::pixel_shadow(0.85))
-            .child(boot_line)
+            .gap(px(12.))
+            .px(px(24.))
+            .py(px(20.))
+            .child(head)
             .child(div().h(px(1.)).w_full().bg(s.accent.opacity(0.22)))
             .child(div().child(AppIcon::Core.view(44., s.accent)))
-            .child(headline)
-            .child(subtitle)
-            .child(
-                h_flex()
-                    .gap(px(8.))
-                    .flex_wrap()
-                    .justify_center()
-                    .child(tts_btn)
-                    .child(asr_btn),
-            )
-            .children(progress_row)
-            .child(start)
-            .child(hint);
+            .child(title)
+            .child(hint)
+            .child(body)
+            .child(dots)
+            .child(h_flex().gap(px(8.)).child(back).child(next));
 
-        v_flex()
+        // Мастер лежит поверх сцены: реактор и небо видны сквозь
+        // затемнение — экран Джарвиса не пропадает даже на загрузке.
+        div()
             .absolute()
             .inset_0()
-            .bg(s.bg.opacity(0.96))
-            .items_center()
-            .justify_center()
-            .px(px(20.))
-            .child(frame)
+            .child(div().absolute().inset_0().bg(s.bg.opacity(0.82)))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px(px(20.))
+                    .child(panel),
+            )
             .into_any_element()
     }
 
-    // ── Root ────────────────────────────────────────────────────────────
+    /// Шаг «Как тебя зовут»: поле имени ассистента.
+    fn render_setup_name(&self, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.skin(cx);
+        v_flex()
+            .w_full()
+            .gap(px(6.))
+            .child(
+                Input::new(&self.name_state)
+                    .w_full()
+                    .aria_label("Имя ассистента"),
+            )
+            .child(
+                div()
+                    .font_family(Tokens::MONO)
+                    .text_size(px(9.))
+                    .text_color(s.faint)
+                    .text_center()
+                    .child("ПУСТОЕ ИМЯ — ДЖАРВИС"),
+            )
+            .into_any_element()
+    }
+
+    /// Шаг речевой модели: кнопка скачивания и прогресс загрузки.
+    fn render_setup_model(
+        &self,
+        id: &'static str,
+        model: &'static str,
+        icon: AppIcon,
+        label: &'static str,
+        snap: &VoiceSnapshot,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let s = self.skin(cx);
+        // Прогресс показываем только у той модели, что качается сейчас:
+        // чужая загрузка в соседнем шаге сбивала бы с толку.
+        let mine = snap
+            .download
+            .as_ref()
+            .filter(|(what, _)| {
+                (model == "omnivoice" && what.contains("OmniVoice"))
+                    || (model == "gigaam" && what.contains("Распознавание"))
+            })
+            .map(|(_, pct)| *pct);
+
+        let button = accent_button(id, &s)
+            .icon(icon.view(14., s.bg))
+            .label(label)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.logic
+                    .update(cx, |l, _| l.download_speech_model(model));
+                cx.notify();
+            }));
+
+        let progress = mine.map(|pct| {
+            v_flex()
+                .w_full()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .font_family(Tokens::MONO)
+                        .text_size(px(10.))
+                        .text_color(s.accent)
+                        .child(format!("{pct}%")),
+                )
+                .child(pixel_progress(pct as f32 / 100., &s))
+        });
+
+        v_flex()
+            .w_full()
+            .gap(px(10.))
+            .items_center()
+            .child(button)
+            .when_some(progress, |el, item| el.child(item))
+            .into_any_element()
+    }
+
+    /// Шаг «Всё готово»: сводка настроек перед запуском.
+    fn render_setup_ready(&self, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.skin(cx);
+        let name = self.name_state.read(cx).value().to_string();
+        let name = if name.trim().is_empty() {
+            "Джарвис".to_string()
+        } else {
+            name
+        };
+        let cloud = if self.api_preset.trim().is_empty() {
+            "ЛОКАЛЬНО".to_string()
+        } else {
+            self.api_preset.clone()
+        };
+        let row = |label: &'static str, value: String| {
+            h_flex()
+                .w_full()
+                .justify_between()
+                .child(
+                    div()
+                        .font_family(Tokens::MONO)
+                        .text_size(px(10.))
+                        .text_color(s.muted)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .font_family(Tokens::MONO)
+                        .text_size(px(10.))
+                        .text_color(s.fg)
+                        .child(value),
+                )
+        };
+        v_flex()
+            .w_full()
+            .gap(px(6.))
+            .child(row("АССИСТЕНТ", name))
+            .child(row("ОБЛАКО", cloud))
+            .child(row("ГОЛОС", "OMNIVOICE 0.6B".to_string()))
+            .child(row("РЕЧЬ", "GIGAAM-V4 RNN-T".to_string()))
+            .into_any_element()
+    }
+
 
     fn root(&self, window: &mut Window, cx: &mut Context<Self>, content: AnyElement) -> AnyElement {
         let s = self.skin(cx);
@@ -3630,6 +3863,24 @@ impl Render for JarvisView {
             self.warm_at = Some(std::time::Instant::now());
             warm_background(w, h, self.warm_dpr);
         }
+        // Фон печём под текущий размер окна: при ресайзе старая картинка
+        // растягивается (небо это переносит спокойно), а новая печётся сама.
+        // Пауза между выпечками бережёт очередь при перетаскивании границы.
+        let viewport = window.viewport_size();
+        let w = viewport.width.as_f32().max(1.);
+        let h = viewport.height.as_f32().max(1.);
+        let changed = (w - self.warm_w).abs() > 1. || (h - self.warm_h).abs() > 1.;
+        let cooled = self
+            .warm_at
+            .map(|at| at.elapsed() > Duration::from_millis(250))
+            .unwrap_or(true);
+        if changed && cooled {
+            self.warm_w = w;
+            self.warm_h = h;
+            self.warm_dpr = window.scale_factor();
+            self.warm_at = Some(std::time::Instant::now());
+            warm_background(w, h, self.warm_dpr);
+        }
         let s = self.skin(cx);
         let viewport = window.viewport_size();
         let layout = Layout::for_window(
@@ -3641,8 +3892,11 @@ impl Render for JarvisView {
 
         let mut page = div().relative().size_full().overflow_hidden().bg(s.bg);
 
+        // Сцена рисуется всегда: пока грузятся модели, пользователь видит
+        // экран Джарвиса (небо, реактор, дек), а не пустоту.
+        page = page.child(self.render_scene(window, cx));
+
         if self.stage.shows_app() {
-            let scene = self.render_scene(window, cx);
             let voice = self.render_voice_stage(layout, &snap, cx);
 
             let column = if layout.phone {
@@ -3669,7 +3923,7 @@ impl Render for JarvisView {
                     .child(voice)
             };
 
-            page = page.child(scene).child(column);
+            page = page.child(column);
 
             let sheet = self.render_sheet(window, &snap, cx);
             page = page.child(sheet);
@@ -3702,9 +3956,11 @@ impl Render for JarvisView {
 
         // Приветствие первого запуска — поверх всего: и над сценой, и над
         // листами, чтобы ничего нельзя было нажать мимо него.
+        // Стартовый экран: пока первый запуск не завершён, вместо
+        // приложения — мастер настройки.
         if self.first_run {
-            let first_run = self.render_first_run(&snap, cx);
-            page = page.child(first_run);
+            let start = self.render_start_screen(&snap, cx);
+            page = page.child(start);
         }
 
         let content = page.into_any_element();

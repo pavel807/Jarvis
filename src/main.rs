@@ -29,7 +29,6 @@ use jarvis_core::settings::Settings;
 use jarvis_core::tts::{self, SharedTtsState};
 use jarvis_core::{init_tuning, paths, warm_startup};
 use std::borrow::Cow;
-use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 
@@ -118,28 +117,6 @@ fn register_actions(cx: &mut App) {
 // Bootstrap окружения — порт Tauri `run()`
 // ===========================================================================
 
-/// JARVIS_HOME: корень репозитория (рядом с commands.toml) или системная
-/// папка данных. Для локальной копии paths::app_data_dir знает USERPROFILE.
-fn bootstrap_jarvis_home() {
-    if std::env::var_os("JARVIS_HOME").is_some() {
-        return;
-    }
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let root = if manifest.join("commands.toml").exists() {
-        manifest
-    } else {
-        manifest
-            .parent()
-            .and_then(|p| p.parent())
-            .filter(|repo| repo.join("commands.toml").exists())
-            .map(|repo| repo.to_path_buf())
-            .unwrap_or_else(paths::app_data_dir)
-    };
-    unsafe {
-        std::env::set_var("JARVIS_HOME", root);
-    }
-}
-
 /// Рабочая директория агента — домашний каталог пользователя. Без этого
 /// относительные пути файловых инструментов смотрели в каталог запуска
 /// приложения. На Windows HOME не задан — берём USERPROFILE.
@@ -160,8 +137,10 @@ fn main() {
     init_tuning();
     // Логи audio.cpp (в том числе Metal-бэкенд) — в нашу консоль, а не в stderr.
     jarvis_core::audiocpp_log::install();
+    // Корень данных выбираем до прогрева и чтения конфигов: запуск из
+    // репозитория, портативной папки и системной установки работает одинаково.
+    paths::bootstrap_home();
     warm_startup();
-    bootstrap_jarvis_home();
     logic::provision_default_commands();
     set_agent_cwd();
 

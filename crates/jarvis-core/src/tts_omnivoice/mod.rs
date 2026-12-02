@@ -244,13 +244,13 @@ mod engine {
             self.warm_up_engine();
         }
 
-        /// Потоковая озвучка: фраза за фразой.
+        /// Потоковая озвучка: audio.cpp сам режет текст на куски и отдаёт
+        /// их по мере генерации, а мы сразу отправляем каждый кусок в плеер.
         ///
-        /// Раньше синтез шёл одним прогоном на весь текст, и звук появлялся
-        /// только через 5–9 секунд (для ответа на 19 секунд речи — 9 с
-        /// тишины). Теперь первая фраза синтезируется и уходит в плеер
-        /// сразу: первый звук — через ~1 с, остальное догоняет по мере
-        /// готовности.
+        /// Сессия всегда создана в режиме `streaming`; здесь задаём размер
+        /// куска (4 с аудио), чтобы речь начиналась, не дожидаясь всей
+        /// фразы. Первый кусок звучит через ~1–2 с, остальные доигрывают,
+        /// пока предыдущие уже в колонках.
         fn speak_streaming(
             &self,
             text: &str,
@@ -261,26 +261,22 @@ mod engine {
             if cancel.load(Ordering::SeqCst) {
                 return Ok(());
             }
-            // Куски по 90 символов: режём по предложениям, поэтому первая
-            // фраза уходит отдельным коротким куском.
-            let pieces = crate::tts::split_speech(text, 90);
-            // Первый кусок — ещё короче: первый звук появляется почти сразу,
-            // дальше текст догоняет по мере готовности.
-            let pieces = crate::tts::first_piece_short(pieces, 45);
-            let last = pieces.len().saturating_sub(1);
-            for (i, piece) in pieces.iter().enumerate() {
-                if cancel.load(Ordering::SeqCst) {
-                    return Ok(());
-                }
-                let audio = self.speak(piece, speed)?;
-                if cancel.load(Ordering::SeqCst) {
-                    return Ok(());
-                }
-                if !audio.is_empty() {
-                    emit(audio, i == last);
-                }
-            }
-            Ok(())
+            let (ref_path, transcript) = self.ensure_voice_ref(&self.default_voice)?;
+            let ref_samples = self.voice_ref_samples(&ref_path)?;
+            let core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+            core.synthesize_streaming(
+                &ffi::SynthRequest {
+                    text,
+                    voice: Some((&ref_samples, SAMPLE_RATE as i32)),
+                    reference_text: transcript.as_deref(),
+                    steps: steps_opt(),
+                    speed: speed_opt(speed),
+                    chunk_seconds: Some(4.0),
+                    ..Default::default()
+                },
+                cancel,
+                emit,
+            )
         }
     }
 }

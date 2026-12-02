@@ -3,14 +3,14 @@
 # Сборка audio.cpp для продакшна и установка в models/audiocpp/.
 #
 # Зачем именно так, а не prebuilt-релиз:
-#   * GigaAM-v4 поддерживается только в ветке main (релиз v0.9.6 его не умеет);
+#   * нужны GigaAM-v4 (Zapformer) и стриминг OmniVoice — оба есть в v0.9.7;
 #   * AUDIOCPP_DEPLOYMENT_BUILD=ON вшивает каталог model_specs в библиотеку —
 #     без него приложение падает с "model spec not found for family 'omnivoice'";
 #   * AUDIOCPP_MODEL_SET=custom собирает только нужные семейства (gigaam_asr +
 #     omnivoice) — заметно меньше время сборки и размер библиотеки.
 #
 # Использование:
-#   tools/build_audiocpp.sh                        # хост (macOS/Linux), из main
+#   tools/build_audiocpp.sh                        # хост (macOS/Linux), v0.9.7
 #   AUDIOCPP_REF=<commit> tools/build_audiocpp.sh  # зафиксировать коммит
 #   AUDIOCPP_PLATFORM=linux tools/build_audiocpp.sh # контейнер/Linux
 #   TOOLS_OUT=/opt/audiocpp tools/build_audiocpp.sh # другой каталог установки
@@ -20,8 +20,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-# Ветка/тег/коммит audio.cpp: main нужен ради GigaAM-v4.
-AUDIOCPP_REF="${AUDIOCPP_REF:-main}"
+# Ветка/тег/коммит audio.cpp: v0.9.7 — GigaAM-v4 и стриминг OmniVoice.
+AUDIOCPP_REF="${AUDIOCPP_REF:-v0.9.7}"
 # Куда ставить библиотеку.
 TOOLS_OUT="${TOOLS_OUT:-$REPO_ROOT/models/audiocpp}"
 # Платформа сборки: auto | macos | linux.

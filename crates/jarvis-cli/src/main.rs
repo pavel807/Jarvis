@@ -15,6 +15,10 @@ use std::sync::{Arc, Mutex, RwLock};
 
 fn main() -> Result<()> {
     jarvis_core::init_tuning();
+    // Корень данных выбираем до прогрева и чтения конфигов: от каталога
+    // запуска он больше не зависит (dev-репозиторий, портативная папка или
+    // системная папка Jarvis).
+    paths::bootstrap_home();
     // База приложений и плагины прогреваются в фоне, не блокируя запуск.
     jarvis_core::warm_startup();
 
@@ -31,7 +35,10 @@ fn main() -> Result<()> {
     let settings = Arc::new(RwLock::new(Settings::load(&settings_path)?));
     settings.read().unwrap_or_else(|e| e.into_inner()).apply();
 
+    // commands.toml нужен для правок руками, но запуск от него не зависит:
+    // нет файла — создаём встроенный дефолт, нечитаемый — ошибка ниже.
     let config_path = paths::commands_file();
+    jarvis_core::commands::provision_default_config();
     let initial_commands = CommandsConfig::load(&config_path)?;
     initial_commands.apply_ringtones();
 

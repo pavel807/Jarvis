@@ -28,11 +28,11 @@ on:
 env:
   # Готовая библиотека audio.cpp — только для Windows: там исходники под
   # MSVC не собрать.
-  AUDIOCPP_VERSION: v0.9.6
-  # Коммит audio.cpp с поддержкой GigaAM-v4. В готовом релизе v0.9.6 её нет,
-  # а на ней держится всё распознавание речи — поэтому библиотеку собираем
-  # из исходников.
-  AUDIOCPP_COMMIT: d8a3344e0877fab3b652f6a871ff4aca7cf9f45c
+  AUDIOCPP_VERSION: v0.9.7
+  # Коммит релиза v0.9.7: GigaAM-v4 и стриминг OmniVoice уже внутри, но
+  # библиотеку для macOS/Linux всё равно собираем из исходников — так
+  # состав моделей ограничен gigaam_asr и omnivoice.
+  AUDIOCPP_COMMIT: b913f2e4cfc731eb97712af5545d80f3dbd68cad
   # Модели audio.cpp, которые нужны Джарвису: распознавание речи (gigaam_asr)
   # и синтез голоса (omnivoice). Полный набор из 130+ моделей компилируется
   # в разы дольше, а в приложении не используется.
@@ -111,7 +111,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
-      - name: Build audio.cpp (GigaAM support)
+      - name: Build audio.cpp (GigaAM-v4 + streaming)
         shell: pwsh
         run: |
           git clone --quiet https://github.com/0xShug0/audio.cpp audio.cpp
@@ -152,9 +152,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build audio.cpp (GigaAM support)
-        # Готовый релиз audio.cpp не умеет GigaAM-v4, а на нём всё
-        # распознавание речи — библиотеку собираем из исходников.
+      - name: Build audio.cpp (GigaAM-v4 + streaming)
+        # v0.9.7 умеет GigaAM-v4 и стриминг OmniVoice; собираем из исходников,
+        # чтобы в библиотеку попали только нужные семейства моделей.
         run: |
           git clone --quiet https://github.com/0xShug0/audio.cpp /tmp/audio.cpp
           cd /tmp/audio.cpp

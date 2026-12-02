@@ -17,11 +17,11 @@
 #   docker buildx build --target linux-x64-artifacts -o out/ -f docker/Dockerfile .
 #   docker buildx build --platform linux/arm64 --target linux-arm64-artifacts -o out/ -f docker/Dockerfile .
 
-ARG AUDIOCPP_VERSION=v0.9.6
-# Коммит audio.cpp с поддержкой GigaAM-v4 (Zapformer). В готовом релизе
-# v0.9.6 её нет, а на ней держится всё распознавание речи: библиотеку
-# собираем из исходников.
-ARG AUDIOCPP_COMMIT=d8a3344e0877fab3b652f6a871ff4aca7cf9f45c
+ARG AUDIOCPP_VERSION=v0.9.7
+# Коммит релиза v0.9.7: в нём есть GigaAM-v4 (Zapformer) и стриминг
+# OmniVoice через C API. Библиотеку собираем из исходников для Linux, чтобы
+# не зависеть от платформенного ассета.
+ARG AUDIOCPP_COMMIT=b913f2e4cfc731eb97712af5545d80f3dbd68cad
 # База переопределяется, если Docker Hub недоступен: в CI/локально можно
 # подтянуть образ через зеркало и передать RUST_IMAGE=mirror.gcr.io/library/rust:1-slim-bookworm
 ARG RUST_IMAGE=rust:1-slim-bookworm
@@ -40,7 +40,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /src
 
 # Библиотека audio.cpp (C API) под linux-x64: собираем из исходников
-# коммита с GigaAM-v4 — готовый релиз v0.9.6 распознавание не тянет.
+# v0.9.7 — в релизе есть и GigaAM-v4, и стриминг OmniVoice.
 FROM builder-base AS audiocpp-lib-linux-x64
 ARG AUDIOCPP_COMMIT
 # Собираем только те модели, которые реально использует Джарвис:

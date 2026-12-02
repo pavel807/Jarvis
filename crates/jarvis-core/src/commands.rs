@@ -100,8 +100,17 @@ impl CommandsConfig {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        let content =
-            fs::read_to_string(path).with_context(|| format!("Не удалось прочитать {:?}", path))?;
+        let content = match fs::read_to_string(path) {
+            Ok(content) => content,
+            // Файла нет — это не ошибка: первый запуск, CLI из любого
+            // каталога и портативная сборка живут на встроенных настройках.
+            // Битым считается только существующий, но нечитаемый/невалидный
+            // конфиг — его не прячем.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => {
+                return Err(e).with_context(|| format!("Не удалось прочитать {:?}", path));
+            }
+        };
 
         // Пустой файл — валидный «нет команд»: не шумим варнингом на каждый
         // запуск, просто возвращаем дефолт.
@@ -305,6 +314,32 @@ impl CommandsConfig {
     }
 }
 
+/// Встроенный конфиг команд: попадает в бинарник на этапе сборки, поэтому
+/// первый запуск не зависит от файла рядом с исполняемым файлом.
+pub const DEFAULT_COMMANDS_TOML: &str = include_str!("../../../commands.toml");
+
+/// Первый запуск без данных: создать `commands.toml` рядом с настройками,
+/// чтобы файл можно было править руками и он попадал в hot-reload.
+/// Существующий файл (в т.ч. пустой — пользователь сам его очистил) не
+/// перезаписываем.
+pub fn provision_default_config() -> PathBuf {
+    let file = paths::commands_file();
+    if file.exists() {
+        return file;
+    }
+    if let Some(parent) = file.parent()
+        && let Err(e) = fs::create_dir_all(parent)
+    {
+        eprintln!("⚠️ Не создал каталог данных {}: {e:#}", parent.display());
+        return file;
+    }
+    match fs::write(&file, DEFAULT_COMMANDS_TOML) {
+        Ok(()) => println!("📜 Команды по умолчанию записаны: {}", file.display()),
+        Err(e) => eprintln!("⚠️ Не записал {}: {e:#}", file.display()),
+    }
+    file
+}
+
 /// Мягкое равенство слов: с учётом русских окончаний.
 ///
 /// «музыка» ≈ «музыку», «папка» ≈ «папку» — триггеры в commands.toml стоят
@@ -482,11 +517,10 @@ fn wants_close(text: &str) -> bool {
     is_stop_request(text)
 }
 
-/// Что удалось сделать с приложением по запросу «закрой».
+// Что удалось сделать с приложением по запросу «закрой».
 // Закрытие приложений — единый путь через tools::execute(QuitApp) с честным
 // поллингом; дублирующий оптимистичный quit удалён (аудит: «два quit»).
 
-#[allow(clippy::too_many_arguments)]
 /// Исполняет команду пользователя. Возвращает успех: звук-подтверждение
 /// играется ТОЛЬКО после фактического исполнения и только при успехе —
 /// раньше он стоял до execute_command, и ошибка «url/path» звучала
@@ -987,6 +1021,26 @@ pub fn matches_user_command(prompt: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_commands_file_is_not_an_error() {
+        let path = std::env::temp_dir()
+            .join(format!("jarvis-commands-{}", std::process::id()))
+            .join("commands.toml");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        // Первый запуск и CLI из чужого каталога: файла нет — работаем на
+        // встроенных настройках, а не падаем.
+        let cfg = CommandsConfig::load(&path).expect("отсутствующий файл — не ошибка");
+        assert!(cfg.commands.is_empty());
+
+        // Существующий, но битый файл по-прежнему ошибка — его не прячем.
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "не toml").unwrap();
+        assert!(CommandsConfig::load(&path).is_err());
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
 
     #[test]
     fn просьба_замолчать_узнаётся() {

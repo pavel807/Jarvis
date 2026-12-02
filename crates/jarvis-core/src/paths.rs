@@ -2,8 +2,9 @@
 //!
 //! Два корня:
 //! - **Данные** (`base_dir`): settings.toml, команды, задачник, образцы
-//!   голоса. По умолчанию — каталог запуска; `JARVIS_HOME` переопределяет
-//!   (нужно, когда процесс запущен не из корня репозитория).
+//!   голоса. Корень выбирает [`bootstrap_home`] при старте бинарника:
+//!   `JARVIS_HOME`, каталог запуска с данными Jarvis либо системная папка
+//!   программы. Без bootstrap (тесты) — текущий каталог.
 //! - **Модели** (`models_dir`): системная папка программы по правилам ОС —
 //!   macOS `~/Library/Application Support/Jarvis`, Linux
 //!   `~/.local/share/Jarvis` (XDG), Windows `%APPDATA%\Jarvis`,
@@ -12,12 +13,57 @@
 //!   переопределяет целиком.
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub fn base_dir() -> PathBuf {
     env::var_os("JARVIS_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Выбирает корень данных и фиксирует его в `JARVIS_HOME`.
+///
+/// Вызывается первой строкой `main` у каждого бинарника (GUI и CLI), чтобы
+/// программа не зависела от каталога запуска: `commands.toml`, настройки,
+/// память и задачник всегда лежат в одном месте — и на следующий запуск
+/// находятся там же, откуда бы пользователь ни стартовал.
+///
+/// Порядок:
+/// 1. `JARVIS_HOME` задан явно — уважаем его;
+/// 2. текущий каталог содержит данные Jarvis (`commands.toml` или
+///    `settings.toml`) — запуск из репозитория или портативной папки;
+/// 3. каталог самого исполняемого файла содержит данные — портативная
+///    сборка, запущенная двойным щелчком;
+/// 4. системная папка программы (`app_data_dir`).
+pub fn bootstrap_home() -> PathBuf {
+    if let Some(dir) = env::var_os("JARVIS_HOME") {
+        let dir = PathBuf::from(dir);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            eprintln!("⚠️ Не создал каталог данных {}: {e:#}", dir.display());
+        }
+        return dir;
+    }
+
+    let has_data =
+        |dir: &Path| dir.join("commands.toml").is_file() || dir.join("settings.toml").is_file();
+    let root = env::current_dir()
+        .ok()
+        .filter(|dir| has_data(dir))
+        .or_else(|| {
+            env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(Path::to_path_buf))
+                .filter(|dir| has_data(dir))
+        })
+        .unwrap_or_else(app_data_dir);
+
+    if let Err(e) = std::fs::create_dir_all(&root) {
+        eprintln!("⚠️ Не создал каталог данных {}: {e:#}", root.display());
+    }
+    // Безопасно: bootstrap вызывается до запуска рабочих потоков и до
+    // первого чтения путей — других записей окружения в этот момент нет.
+    unsafe { env::set_var("JARVIS_HOME", &root) };
+    root
 }
 
 /// Домашний каталог пользователя (для системных папок программы).
@@ -36,14 +82,14 @@ pub fn app_data_dir() -> PathBuf {
     {
         home_dir()
             .map(|h| h.join("Library/Application Support/Jarvis"))
-            .unwrap_or_else(|| base_dir())
+            .unwrap_or_else(base_dir)
     }
     #[cfg(target_os = "linux")]
     {
         let data_home = env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
             .or_else(|| home_dir().map(|h| h.join(".local/share")))
-            .unwrap_or_else(|| base_dir());
+            .unwrap_or_else(base_dir);
         data_home.join("Jarvis")
     }
     #[cfg(target_os = "windows")]
@@ -52,7 +98,7 @@ pub fn app_data_dir() -> PathBuf {
             .map(PathBuf::from)
             .or_else(|| home_dir().map(|h| h.join("AppData/Roaming")))
             .map(|d| d.join("Jarvis"))
-            .unwrap_or_else(|| base_dir())
+            .unwrap_or_else(base_dir)
     }
     // iOS: сэндбокс приложения; Documents доступен пользователю через
     // «Файлы» — модели в отдельной папке видны и управляемы, как на десктопе.
@@ -60,7 +106,7 @@ pub fn app_data_dir() -> PathBuf {
     {
         home_dir()
             .map(|h| h.join("Documents/Jarvis"))
-            .unwrap_or_else(|| base_dir())
+            .unwrap_or_else(base_dir)
     }
     #[cfg(not(any(
         target_os = "macos",

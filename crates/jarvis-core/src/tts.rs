@@ -868,96 +868,64 @@ fn synthesize_chunk(
     };
     let device_rate = player.device_sample_rate();
 
-    let streaming = std::env::var("JARVIS_TTS_STREAM")
-        .map(|v| v != "0")
-        .unwrap_or(true);
-    if streaming {
-        // Потоковая озвучка — по умолчанию: блоки аудио воспроизводятся по
-        // мере генерации, речь начинается через ~0.6 с вместо всей фразы.
-        // Первый блок прогоняется через ASR до начала звука — при мусоре
-        // попытка пересинтезируется до воспроизведения. Классический путь
-        // целиком: JARVIS_TTS_STREAM=0.
-        let mut accepted: Vec<f32> = Vec::new();
-        let pacer = LevelPacer::new(events.clone(), device_rate, Arc::clone(stop_audio_flag));
-        // Ресемплер держит состояние между блоками: без этого каждый блок
-        // ресемплился с нуля, и на стыках фразы слышны щелчки, а темп
-        // «уплывал» (фильтр начинался заново с нулевой фазой).
-        let stream_resampler = std::cell::RefCell::new(
-            crate::resample::Resampler::new(engine.sample_rate() as usize, device_rate).ok(),
-        );
-        let result = engine.speak_streaming(text, speed, stop_audio_flag, &mut |block, last| {
-            if can_cache {
-                accepted.extend_from_slice(&block);
+    // Потоковый режим — всегда: audio.cpp 0.9.7 сам режет текст на куски
+    // и отдаёт их по мере генерации, речь начинается через ~0.6 с вместо
+    // всей фразы. Первый кусок прогоняется через ASR до начала звука —
+    // при мусоре попытка пересинтезируется до воспроизведения. Классический
+    // путь «синтезировать целиком» удалён: он молчал 5–9 секунд.
+    // Потоковая озвучка — по умолчанию: блоки аудио воспроизводятся по
+    // мере генерации, речь начинается через ~0.6 с вместо всей фразы.
+    // Первый блок прогоняется через ASR до начала звука — при мусоре
+    // попытка пересинтезируется до воспроизведения. Классический путь
+    // целиком: JARVIS_TTS_STREAM=0.
+    let mut accepted: Vec<f32> = Vec::new();
+    let pacer = LevelPacer::new(events.clone(), device_rate, Arc::clone(stop_audio_flag));
+    // Ресемплер держит состояние между блоками: без этого каждый блок
+    // ресемплился с нуля, и на стыках фразы слышны щелчки, а темп
+    // «уплывал» (фильтр начинался заново с нулевой фазой).
+    let stream_resampler = std::cell::RefCell::new(
+        crate::resample::Resampler::new(engine.sample_rate() as usize, device_rate).ok(),
+    );
+    let result = engine.speak_streaming(text, speed, stop_audio_flag, &mut |block, last| {
+        if can_cache {
+            accepted.extend_from_slice(&block);
+        }
+        let src_rate = (engine.sample_rate() as f32 * speed).round() as usize;
+        let out = if src_rate != device_rate {
+            let mut r = stream_resampler.borrow_mut();
+            let mut buf = Vec::with_capacity(block.len() * device_rate / src_rate + 64);
+            match r.as_mut() {
+                Some(res) => res.process(&block, &mut buf),
+                None => buf = crate::audio::resample_audio(&block, src_rate, device_rate),
             }
-            let src_rate = (engine.sample_rate() as f32 * speed).round() as usize;
-            let out = if src_rate != device_rate {
-                let mut r = stream_resampler.borrow_mut();
-                let mut buf = Vec::with_capacity(block.len() * device_rate / src_rate + 64);
-                match r.as_mut() {
-                    Some(res) => res.process(&block, &mut buf),
-                    None => buf = crate::audio::resample_audio(&block, src_rate, device_rate),
-                }
-                buf
+            buf
+        } else {
+            block
+        };
+        pacer.push(&out);
+        player.enqueue(&out);
+        if last {
+            let pause_ms = if text.ends_with(['.', '!', '?']) {
+                140
+            } else if text.ends_with([',', ';', ':']) {
+                80
             } else {
-                block
+                40
             };
-            pacer.push(&out);
-            player.enqueue(&out);
-            if last {
-                let pause_ms = if text.ends_with(['.', '!', '?']) {
-                    140
-                } else if text.ends_with([',', ';', ':']) {
-                    80
-                } else {
-                    40
-                };
-                let tail = (device_rate as f32 * pause_ms as f32 / 1000.0) as usize;
-                player.enqueue(&vec![0.0f32; tail]);
-                // Запас тишины — только на последнем куске фразы: в
-                // середине он звучал как запинка.
-                if is_last {
-                    let grace = (device_rate as f32 * 0.080) as usize;
-                    player.enqueue(&vec![0.0f32; grace]);
-                }
-            }
-        });
-        pacer.finish();
-        match result {
-            Ok(()) => {
-                if can_cache && !accepted.is_empty() {
-                    if let Err(e) = fs::create_dir_all(paths::tts_cache_dir()) {
-                        logging::warn(format!("⚠️ Не удалось создать папку кэша речи: {e}"));
-                    }
-                    let spec = WavSpec {
-                        channels: 1,
-                        sample_rate: (engine.sample_rate() as f32 * speed).round() as u32,
-                        bits_per_sample: 16,
-                        sample_format: SampleFormat::Int,
-                    };
-                    if let Err(e) = write_wav_i16(&cache_path, spec, &accepted) {
-                        logging::warn(format!("⚠️ Не удалось сохранить кэш речи: {e}"));
-                    }
-                }
-            }
-            Err(e) => {
-                logging::warn(format!("⚠️ Ошибка синтеза речи: {e:#}"));
-                if can_cache {
-                    let _ = fs::remove_file(&cache_path);
-                }
+            let tail = (device_rate as f32 * pause_ms as f32 / 1000.0) as usize;
+            player.enqueue(&vec![0.0f32; tail]);
+            // Запас тишины — только на последнем куске фразы: в
+            // середине он звучал как запинка.
+            if is_last {
+                let grace = (device_rate as f32 * 0.080) as usize;
+                player.enqueue(&vec![0.0f32; grace]);
             }
         }
-        if drain {
-            player.wait_drain(stop_audio_flag);
-        }
-        if stop_audio_flag.load(Ordering::SeqCst) && can_cache {
-            let _ = fs::remove_file(&cache_path);
-        }
-        return;
-    }
-
-    match engine.speak(text, speed) {
-        Ok(samples) if !samples.is_empty() => {
-            if can_cache {
+    });
+    pacer.finish();
+    match result {
+        Ok(()) => {
+            if can_cache && !accepted.is_empty() {
                 if let Err(e) = fs::create_dir_all(paths::tts_cache_dir()) {
                     logging::warn(format!("⚠️ Не удалось создать папку кэша речи: {e}"));
                 }
@@ -967,24 +935,11 @@ fn synthesize_chunk(
                     bits_per_sample: 16,
                     sample_format: SampleFormat::Int,
                 };
-                if let Err(e) = write_wav_i16(&cache_path, spec, &samples) {
+                if let Err(e) = write_wav_i16(&cache_path, spec, &accepted) {
                     logging::warn(format!("⚠️ Не удалось сохранить кэш речи: {e}"));
                 }
             }
-
-            enqueue_playback(
-                events,
-                player,
-                stop_audio_flag,
-                device_rate,
-                samples,
-                speed,
-                text,
-                engine.sample_rate(),
-                drain,
-            );
         }
-        Ok(_) => logging::warn("⚠️ Движок вернул пустое аудио"),
         Err(e) => {
             logging::warn(format!("⚠️ Ошибка синтеза речи: {e:#}"));
             if can_cache {
@@ -992,6 +947,13 @@ fn synthesize_chunk(
             }
         }
     }
+    if drain {
+        player.wait_drain(stop_audio_flag);
+    }
+    if stop_audio_flag.load(Ordering::SeqCst) && can_cache {
+        let _ = fs::remove_file(&cache_path);
+    }
+
 }
 
 pub fn spawn_audio_player(

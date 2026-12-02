@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "7.0.1"
+version = "7.0.2"
 edition = "2024"
 
 [workspace.dependencies]
@@ -62,7 +62,14 @@ icons = [
     "resources/icons/128x128.png",
     "resources/icons/128x128@2x.png",
 ]
-resources = ["payload"]
+# payload — данные для первого запуска, библиотека audio.cpp — рядом с
+# бинарником: на macOS она попадает в Contents/Resources, на Windows —
+# в каталог установки (там загрузчик ищет DLL рядом с exe).
+resources = [
+    "payload",
+    "payload/libaudiocpp*",
+    "payload/audiocpp.dll",
+]
 before-packaging-command = "bash scripts/package_prepare.sh"
 
 [package.metadata.packager.dmg]

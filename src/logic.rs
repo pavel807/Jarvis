@@ -971,6 +971,40 @@ impl Logic {
         out
     }
 
+    /// Имя ассистента: как к нему обращаться.
+    ///
+    /// Пустое имя — значит «Джарвис»: так выглядит приложение из коробки.
+    pub fn assistant_name(&self) -> String {
+        let s = self
+            .shared
+            .settings
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let name = s.assistant_name.trim();
+        if name.is_empty() {
+            "Джарвис".to_string()
+        } else {
+            name.to_string()
+        }
+    }
+
+    /// Сохранить имя ассистента.
+    pub fn set_assistant_name(&mut self, name: &str) {
+        let mut s = self
+            .shared
+            .settings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let name = name.trim();
+        s.assistant_name = if name.is_empty() {
+            "Джарвис".to_string()
+        } else {
+            name.to_string()
+        };
+        self.save_settings(s);
+    }
+
     /// Параметры облачного провайдера: (пресет, адрес, ключ, модель).
     pub fn api_config(&self) -> (String, String, String, String) {
         let s = self
@@ -1733,29 +1767,12 @@ fn open_mic_pane() {
 // Распаковка ресурсов и запуск движка (порт Tauri setup + spawn_engine)
 // ===========================================================================
 
-/// Дефолтные команды из корня репозитория. На macOS их приносит payload
-/// установщика, а в Windows-сборке (zip с голым exe) ресурса нет — без
-/// встраивания пользователь получает «пустой список команд».
-pub const DEFAULT_COMMANDS_TOML: &str = include_str!("../commands.toml");
-
 /// Первый запуск без данных: положить дефолтные команды рядом с настройками,
 /// чтобы голосовые команды работали сразу после установки. Существующий файл
 /// (в т.ч. пустой — пользователь сам его очистил) не перезаписываем.
+/// Сам конфиг встроен в jarvis-core — CLI и GUI берут один и тот же дефолт.
 pub fn provision_default_commands() {
-    let file = jarvis_core::paths::commands_file();
-    if file.exists() {
-        return;
-    }
-    if let Some(parent) = file.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            eprintln!("⚠️ Не создал каталог данных {}: {e:#}", parent.display());
-            return;
-        }
-    }
-    match std::fs::write(&file, DEFAULT_COMMANDS_TOML) {
-        Ok(()) => println!("📜 Команды по умолчанию записаны: {}", file.display()),
-        Err(e) => eprintln!("⚠️ Не записал {}: {e:#}", file.display()),
-    }
+    jarvis_core::commands::provision_default_config();
 }
 
 /// Распаковывает подготовленный архив из ресурсов приложения в каталог данных
