@@ -33,17 +33,7 @@ const ENGINE_INIT_TIMEOUT: Duration = Duration::from_secs(120);
 /// `mirai-l` — 8-бит. Старое имя `qwen3.5-0.8b` (каталог candle) отображается
 /// на 4-битную uzu-версию той же модели.
 pub fn registry_id(model_name: &str) -> Option<&'static str> {
-    match model_name {
-        "qwen3.5-0.8b" | "qwen3.5-0.8b-mirai-m" => Some("alibaba:qwen3.5:0.8b:mirai:mirai-m:4"),
-        "qwen3.5-0.8b-mirai-l" => Some("alibaba:qwen3.5:0.8b:mirai:mirai-l:8"),
-        "qwen3.5-2b-mirai-m" => Some("alibaba:qwen3.5:2b:mirai:mirai-m:4"),
-        "qwen3.5-2b-mirai-l" => Some("alibaba:qwen3.5:2b:mirai:mirai-l:8"),
-        "qwen3.5-4b-mirai-m" => Some("alibaba:qwen3.5:4b:mirai:mirai-m:4"),
-        "qwen3.5-4b-mirai-l" => Some("alibaba:qwen3.5:4b:mirai:mirai-l:8"),
-        "qwen3.5-9b-mirai-m" => Some("alibaba:qwen3.5:9b:mirai:mirai-m:4"),
-        "qwen3.5-9b-mirai-l" => Some("alibaba:qwen3.5:9b:mirai:mirai-l:8"),
-        _ => None,
-    }
+    super::catalog::registry_id(model_name)
 }
 
 pub struct UzuEngine {
@@ -163,6 +153,74 @@ pub fn mirai_model_remove(name: &str) -> anyhow::Result<bool> {
         }
     }
     Ok(removed)
+}
+
+/// Скачать модель каталога Mirai с отчётом о прогрессе (0..=100).
+///
+/// Отдельного URL у моделей нет: веса отдаёт каталог Mirai, а движок
+/// кладёт их в кэш (~/.cache/mirai). Функция нужна менеджеру моделей:
+/// кнопка «Скачать» зовёт её, не поднимая сессию ответа.
+pub fn download_mirai_model(name: &str, progress: &mut dyn FnMut(u8)) -> Result<()> {
+    let uz_id = registry_id(name)
+        .with_context(|| format!("Модель «{name}» не из каталога Mirai"))?
+        .to_string();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .context("Не удалось поднять tokio runtime для uzu")?;
+
+    let engine = rt
+        .block_on(async {
+            tokio::time::timeout(
+                ENGINE_INIT_TIMEOUT,
+                Engine::new(EngineConfig {
+                    allow_ollama_usage: false,
+                    allow_lmstudio_usage: false,
+                    ..Default::default()
+                }),
+            )
+            .await
+        })
+        .map_err(|_| anyhow!("Uzu: движок не инициализировался за {ENGINE_INIT_TIMEOUT:?}"))?
+        .context("Uzu: не удалось инициализировать движок (каталог Mirai недоступен?)")?;
+
+    let model = rt
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(120), engine.model(uz_id.clone())).await
+        })
+        .map_err(|_| anyhow!("Uzu: каталог не ответил за 120 с"))?
+        .context("Uzu: ошибка запроса каталога")?
+        .with_context(|| format!("Uzu: модель {uz_id} не найдена в каталоге Mirai"))?;
+
+    // Уже скачана — ничего не качаем.
+    if rt.block_on(engine.model_path(&model)).is_some() {
+        progress(100);
+        return Ok(());
+    }
+
+    let stream = rt
+        .block_on(engine.download(&model))
+        .context("Uzu: не удалось начать скачивание модели")?;
+    let mut last = 0u8;
+    while let Some(state) = rt.block_on(stream.next()) {
+        match &state.phase {
+            DownloadPhase::Error { message } => {
+                bail!("Uzu: ошибка скачивания модели: {message}")
+            }
+            DownloadPhase::Downloaded {} => break,
+            phase if phase.is_in_progress() => {
+                let pct = (state.progress() * 100.0) as u8;
+                if pct >= last + 2 {
+                    last = pct;
+                    progress(pct);
+                }
+            }
+            _ => {}
+        }
+    }
+    progress(100);
+    Ok(())
 }
 
 impl UzuEngine {

@@ -14,6 +14,8 @@
 pub mod api_backend;
 pub mod api_models;
 pub mod candle_backend;
+/// Каталог локальных моделей: что приложение умеет ставить и считать.
+pub mod catalog;
 pub mod config;
 pub mod endpoints;
 pub mod model;
@@ -201,7 +203,8 @@ impl LlmEngine {
             }
         }
         if config::backend() == "uzu" {
-            #[cfg(target_os = "macos")]
+            // uzu работает на всех платформах: Metal на macOS, CPU/Vulkan
+            // на Windows и Linux.
             match uzu_backend::UzuEngine::load(models_dir, events) {
                 Ok(engine) => {
                     return Ok(Self {
@@ -214,10 +217,6 @@ impl LlmEngine {
                         message: format!("Uzu недоступен, включаю candle: {e}"),
                     });
                 }
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                eprintln!("⚠️ llm_backend = \"uzu\" работает только на macOS — использую candle");
             }
         }
         Ok(Self {

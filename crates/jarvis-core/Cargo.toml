@@ -31,6 +31,9 @@ redb.workspace = true
 minimp3 = "0.6.1"
 # Потоковый ресемплинг с антиалиасингом (см. crates/jarvis-core/src/resample.rs).
 rubato.workspace = true
+# tokio нужен uzu_backend на всех платформах: свой multi-thread runtime
+# (Engine uzu требует tokio-контекст) и таймауты на сетевые операции.
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "time"] }
 
 # spark (плагины с десктопной автоматизацией) и wake-слово (RustPotter) —
 # только не-iOS: на телефоне нет окон/клавиатуры/мыши, а слушание включается
@@ -72,13 +75,19 @@ objc2-foundation = { version = "0.3", features = [
 # версия ветки main (наследник релиза 0.7.5): в ней снят жёсткий пин
 # wasm-bindgen =0.2.129, из-за которого не собирался вместе с web-sys 0.3.107.
 # Точный коммит зафиксирован в Cargo.lock — сборка воспроизводима.
+#
+# Metal — только macOS. На Windows и Linux тот же движок считает на CPU
+# (Vulkan-бэкенд включается самой библиотекой, когда есть драйвер): так
+# на Windows можно выбрать uzu под CPU, а candle — под GPU.
 uzu = { git = "https://github.com/trymirai/uzu", rev = "9b7528e964d1452fbe8a3f3021521120ee3672e3", default-features = false, features = [
     "cpu",
     "metal",
 ] }
-# Прямая зависимость для обёртки uzu_backend: свой multi-thread runtime
-# (Engine uzu требует tokio-контекст) и таймауты на сетевые операции.
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "time"] }
+
+[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
+uzu = { git = "https://github.com/trymirai/uzu", rev = "9b7528e964d1452fbe8a3f3021521120ee3672e3", default-features = false, features = [
+    "cpu",
+] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 speakrs = { workspace = true, features = ["cpu"] }

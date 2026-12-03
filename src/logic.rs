@@ -866,8 +866,12 @@ impl Logic {
             let mut out = Vec::new();
             for m in llm {
                 let name = m.name;
+                // Рантайм в подписи: каждая модель считается своим движком.
+                let runtime = jarvis_core::llm::catalog::model_by_name(&name)
+                    .map(|model| model.runtime.note())
+                    .unwrap_or_default();
                 out.push(ModelCard {
-                    title: format!("Мозг (LLM) — {name}"),
+                    title: format!("Мозг (LLM) — {name} · {runtime}"),
                     kind: "llm".into(),
                     name,
                     installed: m.installed,
@@ -909,37 +913,28 @@ impl Logic {
         let models_dir = paths::models_dir();
         let mut out = Vec::new();
 
-        let qwen_dir = models_dir.join("qwen3.5-0.8b");
-        let qwen_installed = jarvis_core::model_fetch::qwen35_ready(&qwen_dir);
-        out.push(LlmModelInfo {
-            name: "qwen3.5-0.8b".into(),
-            installed: qwen_installed,
-            size_mb: qwen_installed.then(|| dir_size_mb(&qwen_dir)),
-            downloadable: true,
-            removable: true,
-        });
-
-        // Модели каталога Mirai (uzu, macOS): кэш ~/.cache/mirai. Качаются
-        // сами при выборе модели — из UI удаляются кнопкой (освобождение
-        // места). Точный порт mirai-блока из Tauri-команды llm_models_status.
-        #[cfg(target_os = "macos")]
-        for name in [
-            "qwen3.5-0.8b-mirai-m",
-            "qwen3.5-0.8b-mirai-l",
-            "qwen3.5-2b-mirai-m",
-            "qwen3.5-2b-mirai-l",
-            "qwen3.5-4b-mirai-m",
-            "qwen3.5-4b-mirai-l",
-            "qwen3.5-9b-mirai-m",
-            "qwen3.5-9b-mirai-l",
-        ] {
-            let dir = jarvis_core::llm::uzu_backend::mirai_model_dir_by_name(name);
-            let installed = dir.is_some();
+        // Все модели из каталога — их видно в меню и можно скачать:
+        // candle (safetensors в models/) и uzu (веса в кэше Mirai).
+        // Список один для всех платформ: различается лишь то, на чём
+        // считает выбранный рантайм.
+        for model in jarvis_core::llm::catalog::MODELS {
+            let (installed, size_mb) = match model.runtime {
+                jarvis_core::llm::catalog::Runtime::Candle => {
+                    let dir = models_dir.join(model.name);
+                    let ready = jarvis_core::model_fetch::qwen35_ready(&dir);
+                    (ready, ready.then(|| dir_size_mb(&dir)))
+                }
+                jarvis_core::llm::catalog::Runtime::Uzu => {
+                    // Кэш Mirai: ~/.cache/mirai
+                    let dir = jarvis_core::llm::uzu_backend::mirai_model_dir_by_name(model.name);
+                    (dir.is_some(), dir.as_deref().map(dir_size_mb))
+                }
+            };
             out.push(LlmModelInfo {
-                name: name.into(),
+                name: model.name.to_string(),
                 installed,
-                size_mb: dir.as_deref().map(dir_size_mb),
-                downloadable: false,
+                size_mb,
+                downloadable: true,
                 removable: true,
             });
         }
@@ -1110,7 +1105,9 @@ impl Logic {
     /// Явная загрузка модели по решению пользователя. Прогресс уходит в
     /// интерфейс событиями DownloadProgress (порт `llm_download_model`).
     pub fn download_llm_model(&mut self, name: &str) {
-        if name != "qwen3.5-0.8b" {
+        // Скачиваются все модели каталога: candle-веса из релиза
+        // jarvis-models и uzu-модели из каталога Mirai.
+        let Some(model) = jarvis_core::llm::catalog::model_by_name(name) else {
             self.push_log(
                 true,
                 format!(
@@ -1119,7 +1116,8 @@ impl Logic {
                 ),
             );
             return;
-        }
+        };
+        let runtime = model.runtime;
         if LLM_DOWNLOADING.swap(true, Ordering::SeqCst) {
             self.push_log(true, "Загрузка уже идёт — дождись окончания");
             return;
@@ -1132,18 +1130,28 @@ impl Logic {
         std::thread::spawn(move || {
             let name = name2;
             let mut last: u8 = 0;
-            let result = jarvis_core::model_fetch::ensure_qwen35_with_progress(
-                &paths::models_dir().join(&name),
-                &mut |pct: u8| {
-                    if pct >= last + 2 || pct >= 100 {
-                        last = pct;
-                        let _ = tx.send(JarvisEvent::DownloadProgress {
-                            what: format!("Модель {name}"),
-                            percent: pct,
-                        });
-                    }
-                },
-            );
+            let mut report = |pct: u8| {
+                if pct >= last + 2 || pct >= 100 {
+                    last = pct;
+                    let _ = tx.send(JarvisEvent::DownloadProgress {
+                        what: format!("Модель {name}"),
+                        percent: pct,
+                    });
+                }
+            };
+            let result = match runtime {
+                jarvis_core::llm::catalog::Runtime::Candle => {
+                    jarvis_core::model_fetch::ensure_candle_model_with_progress(
+                        &paths::models_dir().join(&name),
+                        &name,
+                        &mut report,
+                    )
+                }
+                // uzu: веса отдаёт каталог Mirai, движок кладёт их в кэш.
+                jarvis_core::llm::catalog::Runtime::Uzu => {
+                    jarvis_core::llm::uzu_backend::download_mirai_model(&name, &mut report)
+                }
+            };
             let _ = tx.send(JarvisEvent::DownloadProgress {
                 what: format!("Модель {name}"),
                 percent: 100,

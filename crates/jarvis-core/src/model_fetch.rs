@@ -73,6 +73,50 @@ pub fn ensure_qwen35_with_progress(dir: &Path, progress: &mut dyn FnMut(u8)) -> 
     }
 }
 
+/// Имя архива модели candle в релизе jarvis-models: `qwen3.5-0.8b.tar.gz`.
+///
+/// У каждой модели каталога свой архив; в релизе выложен не весь набор —
+/// и приложение говорит об этом прямо, вместо тихой ошибки загрузки.
+pub fn candle_archive(name: &str) -> String {
+    format!("{name}.tar.gz")
+}
+
+/// Есть ли ассет в релизе: Some(true) — есть, Some(false) — нет (404),
+/// None — сервер не ответил (сеть).
+fn remote_asset_exists(asset: &str) -> Option<bool> {
+    let url = format!("{}/{}", base_url(), asset);
+    match agent_download().head(url).call() {
+        Ok(response) => Some(response.status().as_u16() == 200),
+        Err(_) => None,
+    }
+}
+
+/// Гарантирует наличие candle-модели в `dir` (каталог модели в models/).
+pub fn ensure_candle_model_with_progress(
+    dir: &Path,
+    name: &str,
+    progress: &mut dyn FnMut(u8),
+) -> Result<()> {
+    if qwen35_ready(dir) {
+        progress(100);
+        return Ok(());
+    }
+    let asset = candle_archive(name);
+    if remote_asset_exists(&asset) == Some(false) {
+        bail!(
+            "Весов модели «{name}» в релизе пока нет ({}): {}",
+            base_url(),
+            asset
+        );
+    }
+    ensure_archive(&asset, progress)?;
+    if qwen35_ready(dir) {
+        Ok(())
+    } else {
+        bail!("После загрузки {name} в {:?} не хватает файлов модели", dir)
+    }
+}
+
 /// Репозиторий GigaAM-v4 RNN-T на HuggingFace (MIT).
 const GIGAAM_OWNER: &str = "ai-sage";
 const GIGAAM_REPO: &str = "GigaAM-v4";

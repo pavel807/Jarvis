@@ -3315,14 +3315,23 @@ impl JarvisView {
                     move |content, _window, cx| {
                     let s = skin(cx.theme());
                     let mut list = v_flex().w_full().gap(px(8.));
-                    list = list.child(download_row(
-                        "Qwen3.5 0.8B",
-                        "Мозг (LLM) · ~1,1 ГБ",
-                        "qwen3.5-0.8b",
-                        "llm",
-                        &logic,
-                        &s,
-                    ));
+                    // Все модели мозга из каталога — и uzu (Metal на macOS,
+                    // CPU/Vulkan на Windows и Linux), и candle.
+                    for model in jarvis_core::llm::catalog::MODELS {
+                        let note = format!(
+                            "Мозг (LLM) · {} · ~{}",
+                            model.runtime.note(),
+                            size_text(model.size_mb)
+                        );
+                        list = list.child(download_row(
+                            model.title,
+                            &note,
+                            model.name,
+                            "llm",
+                            &logic,
+                            &s,
+                        ));
+                    }
                     list = list.child(download_row(
                         "GigaAM-v4 RNN-T",
                         "Распознавание речи · ~490 МБ",
@@ -4162,7 +4171,7 @@ fn is_qwen_family(name: &str) -> bool {
 /// Строка каталога загрузки: название, пояснение и действие.
 fn download_row(
     title: &'static str,
-    note: &'static str,
+    note: &str,
     key: &'static str,
     kind: &'static str,
     logic: &Entity<Logic>,
@@ -4203,11 +4212,20 @@ fn download_row(
                         .font_family(Tokens::MONO)
                         .text_size(px(9.))
                         .text_color(s.muted)
-                        .child(note),
+                        .child(SharedString::from(note)),
                 ),
         )
         .child(button)
         .into_any_element()
+}
+
+/// Размер модели человеческим текстом: 520 МБ, 1,3 ГБ.
+fn size_text(mb: u64) -> String {
+    if mb >= 1024 {
+        format!("{:.1} ГБ", mb as f64 / 1024.0)
+    } else {
+        format!("{mb} МБ")
+    }
 }
 
 fn llm_pill(status: &str, s: &Skin) -> (String, Hsla) {
