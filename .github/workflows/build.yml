@@ -116,6 +116,12 @@ jobs:
     # упирается в STL из Windows SDK — она требует Clang 19+, а в образе
     # Debian его нет. Родной MSVC-компилятор раннера проблему снимает.
     runs-on: windows-latest
+    env:
+      # uzu на Windows тянет vk-mem (C++, собирается cc с /MD) и esaxx-rs
+      # (жёстко /MT): при линковке uzu.dll получаем LNK2038 «RuntimeLibrary
+      # mismatch». CI самого uzu собирает Windows со статическим CRT — так же
+      # делает и весь cc-код в графе, включая bindgen-зависимости.
+      RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
