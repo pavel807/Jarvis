@@ -186,7 +186,12 @@ jobs:
         shell: pwsh
         env:
           AUDIOCPP_LIB_DIR: ${{ github.workspace }}\out\audiocpp
-        run: cargo test -p jarvis-core --test audiocpp_compat -- --nocapture
+        run: |
+          # Тестовый exe линкуется с audiocpp.dll через .lib, а сам DLL и его
+          # зависимости (ggml-*.dll, рантайм MSVC) лежат в libs. Загрузчик
+          # Windows ищет их в PATH — без этого тест падает с STATUS_DLL_NOT_FOUND.
+          $env:PATH = "$env:GITHUB_WORKSPACE\out\audiocpp\libs;$env:PATH"
+          cargo test -p jarvis-core --test audiocpp_compat -- --nocapture
       - name: Bundle
         shell: pwsh
         run: |

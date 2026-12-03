@@ -3,6 +3,8 @@
 /build
 /dist
 /payload
+# Артефакты CI (docker buildx outputs, скачанные из Actions)
+/out
 
 # Модели и кеши (скачиваются/создаются при запуске)
 /models
