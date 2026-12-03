@@ -1126,10 +1126,24 @@ impl JarvisView {
     /// голос и распознавание включатся, как только модели скачаны.
     fn render_missing_models(&self, snap: &VoiceSnapshot, cx: &mut Context<Self>) -> AnyElement {
         let s = self.skin(cx);
-        let missing = self.logic.read_with(cx, |l, _| l.missing.clone());
-        if missing.is_empty() {
+        let (missing, hidden) = self
+            .logic
+            .read_with(cx, |l, _| (l.missing.clone(), l.missing_hidden));
+        if missing.is_empty() || hidden {
             return div().into_any_element();
         }
+
+        // Крестик в углу блока: убирает его с экрана, чтобы не мешал сцене.
+        // Блок вернётся сам, если появится новая недостающая модель; вручную
+        // открыть его можно всегда — лист «Модели» или мастер первого запуска.
+        let close = ghost_button("close-missing", &s)
+            .small()
+            .icon(AppIcon::Close.view(12., s.muted))
+            .accessibility_label("Закрыть список недостающих моделей")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.logic.update(cx, |l, _| l.hide_missing());
+                cx.notify();
+            }));
 
         let rows = missing.iter().map(|m| {
             let name = m.name.clone();
@@ -1210,12 +1224,20 @@ impl JarvisView {
                     .border_color(s.hairline_strong)
                     .shadow(Tokens::pixel_shadow(0.72))
                     .child(
-                        div()
-                            .font_family(Tokens::MONO)
-                            .text_size(px(10.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(s.accent)
-                            .child("НАДО СКАЧАТЬ"),
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .font_family(Tokens::MONO)
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(s.accent)
+                                    .child("НАДО СКАЧАТЬ"),
+                            )
+                            .child(div().flex_1())
+                            .child(close),
                     )
                     .child(
                         div()

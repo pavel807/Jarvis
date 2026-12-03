@@ -291,6 +291,9 @@ pub struct Logic {
     /// Чего не хватает для работы: показывается в главном окне списком
     /// с кнопками «Скачать».
     pub missing: Vec<MissingModel>,
+    /// Пользователь закрыл блок «НАДО СКАЧАТЬ» крестиком. Он вернётся,
+    /// если появится новая недостающая модель.
+    pub missing_hidden: bool,
     pub voices: Vec<(String, String)>,
     /// Модели текущего облачного провайдера (из его /models).
     pub api_models: Vec<String>,
@@ -350,6 +353,7 @@ impl Logic {
             tasks: Vec::new(),
             models: Vec::new(),
             missing: Vec::new(),
+            missing_hidden: false,
             voices: Vec::new(),
             api_models: Vec::new(),
             api_models_preset: String::new(),
@@ -996,8 +1000,21 @@ impl Logic {
         if fresh == self.missing {
             return false;
         }
+        // Появилась новая недостающая модель — блок показываем снова: его
+        // закрывали, когда не хватало прежнего набора.
+        if fresh
+            .iter()
+            .any(|m| !self.missing.iter().any(|old| old.name == m.name))
+        {
+            self.missing_hidden = false;
+        }
         self.missing = fresh;
         true
+    }
+
+    /// Закрыть блок «НАДО СКАЧАТЬ» — крестик в его углу.
+    pub fn hide_missing(&mut self) {
+        self.missing_hidden = true;
     }
 
     /// Мгновенный снимок LLM-моделей (лёгкий: без обхода размеров каталогов).
