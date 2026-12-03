@@ -29,12 +29,19 @@ impl Stt {
         }
         let model =
             GigaAmAsr::load(&gguf, &backend_name(), worker_threads()).with_context(|| {
-                format!(
-                    "Не поднять GigaAM-v4 (audio.cpp) из {}. Нужна библиотека audio.cpp \
-                     v0.9.7 или новее: пересобери её через tools/build_audiocpp.sh \
-                     (см. models/audiocpp)",
-                    gguf.display()
-                )
+                if gguf.exists() {
+                    format!(
+                        "Не поднять GigaAM-v4 (audio.cpp) из {}: файл повреждён. Удали его — \
+                         приложение скачает заново.",
+                        gguf.display()
+                    )
+                } else {
+                    format!(
+                        "Нет файла модели GigaAM-v4: {}. Скачай его в приложении \
+                         (Настройки → Модели → «Скачать») — и распознавание заработает.",
+                        gguf.display()
+                    )
+                }
             })?;
         Ok(Self { model })
     }

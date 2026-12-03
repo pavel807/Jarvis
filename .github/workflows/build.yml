@@ -128,21 +128,18 @@ jobs:
           if (-not $ref) { throw "Не удалось определить версию audio.cpp" }
           Write-Host "audio.cpp: $ref"
           "AUDIOCPP_REF=$ref" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-      - name: Build audio.cpp (GigaAM-v4 + streaming)
+      - name: Готовая библиотека audio.cpp
+        # Готовая сборка из релиза audio.cpp: компиляция C++ на Windows
+        # занимает полчаса. В ассете есть и audiocpp.lib для линковки.
         shell: pwsh
         run: |
-          git clone --quiet https://github.com/0xShug0/audio.cpp audio.cpp
-          cd audio.cpp
-          git checkout --quiet $env:AUDIOCPP_REF
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DAUDIOCPP_BUILD_C_API=ON -DENGINE_ENABLE_OPENMP=OFF -DAUDIOCPP_MODEL_SET=custom -DAUDIOCPP_MODELS="$env:AUDIOCPP_MODELS"
-          cmake --build build --target audiocpp --config Release
-          # Шаг выполняется из audio.cpp: абсолютный путь от workspace, а не
-          # относительный out\audiocpp (он оказался бы внутри audio.cpp).
+          $asset = "audio-$env:AUDIOCPP_REF-lib-windows-x64-cpu-portable.zip"
           $libDir = Join-Path $env:GITHUB_WORKSPACE "out\audiocpp"
-          New-Item -ItemType Directory -Force -Path "$libDir\libs", "$libDir\include" | Out-Null
-          Copy-Item (Get-ChildItem build -Recurse -Filter audiocpp.dll) "$libDir\libs\"
-          Copy-Item (Get-ChildItem build -Recurse -Filter audiocpp.lib) "$libDir\libs\"
-          Copy-Item include\audiocpp.h "$libDir\include\"
+          New-Item -ItemType Directory -Force -Path $libDir | Out-Null
+          $zip = Join-Path $env:GITHUB_WORKSPACE "audiocpp.zip"
+          Invoke-WebRequest -Uri "https://github.com/0xShug0/audio.cpp/releases/download/$env:AUDIOCPP_REF/$asset" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $libDir -Force
+          Get-ChildItem "$libDir\libs" | Select-Object -ExpandProperty Name
       - name: Build (native, MSVC)
         env:
           AUDIOCPP_LIB_DIR: ${{ github.workspace }}\out\audiocpp
@@ -157,7 +154,9 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path out\windows-x64 | Out-Null
           Copy-Item target\x86_64-pc-windows-msvc\release\jarvis-cli.exe out\windows-x64\
-          Copy-Item out\audiocpp\libs\audiocpp.dll out\windows-x64\
+          # Библиотека audio.cpp и её зависимости (ggml-*.dll, рантайм MSVC) —
+          # рядом с exe: загрузчик ищет их в каталоге приложения.
+          Copy-Item out\audiocpp\libs\*.dll out\windows-x64\
       - uses: actions/upload-artifact@v4
         with:
           name: jarvis-windows-x64
@@ -181,22 +180,17 @@ jobs:
           REF="$(bash tools/audiocpp_version.sh --min "$AUDIOCPP_MIN_VERSION")"
           echo "audio.cpp: $REF"
           echo "AUDIOCPP_REF=$REF" >> "$GITHUB_ENV"
-      - name: Build audio.cpp (GigaAM-v4 + streaming)
-        # Собираем из исходников: в библиотеку попадают только нужные
-        # семейства моделей (gigaam_asr + omnivoice).
+      - name: Готовая библиотека audio.cpp
+        # Берём готовую сборку из релиза audio.cpp: компиляция C++ в CI
+        # занимает полчаса, prebuilt-ассет — минуту. Совместимость
+        # (символы C API и вшитые спеки моделей) проверяет build.rs.
         run: |
-          git clone --quiet https://github.com/0xShug0/audio.cpp /tmp/audio.cpp
-          cd /tmp/audio.cpp
-          git checkout --quiet "$AUDIOCPP_REF"
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-            -DAUDIOCPP_BUILD_C_API=ON -DENGINE_ENABLE_OPENMP=OFF \
-            -DAUDIOCPP_MODEL_SET=custom -DAUDIOCPP_MODELS=$AUDIOCPP_MODELS
-          cmake --build build --target audiocpp -j "$(sysctl -n hw.ncpu)"
-          # $HOME в env: шага GitHub Actions не раскрывает — передаём
-          # абсолютный путь через $GITHUB_WORKSPACE и его же пишем в env.
-          mkdir -p "$GITHUB_WORKSPACE/out/audiocpp/libs" "$GITHUB_WORKSPACE/out/audiocpp/include"
-          find build -name 'libaudiocpp*.dylib*' -exec cp {} "$GITHUB_WORKSPACE/out/audiocpp/libs/" \;
-          cp include/audiocpp.h "$GITHUB_WORKSPACE/out/audiocpp/include/"
+          ASSET="audio-$AUDIOCPP_REF-lib-macos-arm64-metal.tar.gz"
+          mkdir -p "$GITHUB_WORKSPACE/out/audiocpp"
+          curl -sL -o /tmp/audiocpp.tar.gz \
+            "https://github.com/0xShug0/audio.cpp/releases/download/$AUDIOCPP_REF/$ASSET"
+          tar -xzf /tmp/audiocpp.tar.gz -C "$GITHUB_WORKSPACE/out/audiocpp"
+          ls -R "$GITHUB_WORKSPACE/out/audiocpp"
       - name: Build (native, Metal)
         # -p, а не --bin: jarvis-cli — отдельный пакет воркспейса, и --bin
         # его в текущем (корневом) пакете не находит.

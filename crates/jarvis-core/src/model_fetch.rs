@@ -163,7 +163,15 @@ pub fn ensure_gigaam_with_progress(progress: &mut dyn FnMut(u8)) -> Result<()> {
     }
     DOWNLOAD_CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
     progress(0);
-    // 1. Готовый пакет с HuggingFace: качать нечего конвертировать, движок
+    // Хвосты прерванной загрузки: место занимают и путают проверку.
+    cleanup_partials(&dir);
+    // 1. Готовый GGUF из нашего релиза моделей: один файл, одинаково
+    //    работает на всех платформах. На Windows конвертера audio.cpp нет,
+    //    поэтому без этого шага модель там не появлялась.
+    if download_release_gigaam(&gguf, progress) {
+        return Ok(());
+    }
+    // 2. Готовый пакет с HuggingFace: качать нечего конвертировать, движок
     //    ест его как есть.
     let mut gguf_progress = |pct: u8| {
         progress((5 + (pct.min(99) as usize) * 65 / 100) as u8);
@@ -218,6 +226,57 @@ pub fn ensure_gigaam_with_progress(progress: &mut dyn FnMut(u8)) -> Result<()> {
         Ok(())
     } else {
         bail!("После конвертации GigaAM в {:?} нет файла модели", dir)
+    }
+}
+
+/// Готовый GGUF GigaAM-v4 в нашем релизе моделей.
+///
+/// Файл один и одинаковый для всех платформ: на Windows конвертера
+/// audio.cpp (audiocpp_gguf) нет, и без готового пакета модель там
+/// не появлялась вовсе.
+const GIGAAM_GGUF_ASSET: &str = "gigaam-v4-rnnt-f16.gguf";
+
+/// Похож ли файл на модель: GGUF GigaAM-v4 — около 490 МБ.
+fn gguf_looks_like_model(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.len() > 100 * 1_048_576)
+        .unwrap_or(false)
+}
+
+/// Скачать готовый GGUF из нашего релиза моделей. true — файл на месте.
+fn download_release_gigaam(gguf: &Path, progress: &mut dyn FnMut(u8)) -> bool {
+    let url = format!("{}/{}", base_url(), GIGAAM_GGUF_ASSET);
+    let mut pct = |p: u8| progress(((p.min(99) as usize) * 60 / 100) as u8);
+    match download(&url, gguf, 0, &mut pct) {
+        Ok(()) if gguf_looks_like_model(gguf) => {
+            progress(100);
+            true
+        }
+        Ok(()) => {
+            let _ = std::fs::remove_file(gguf);
+            false
+        }
+        Err(e) => {
+            crate::logging::warn(format!(
+                "GigaAM-v4 из релиза моделей не скачался ({e:#}) — пробую другие источники"
+            ));
+            let _ = std::fs::remove_file(gguf);
+            false
+        }
+    }
+}
+
+/// Убрать хвосты прерванных загрузки (.part-файлы).
+fn cleanup_partials(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if name.contains(".part") {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }
 

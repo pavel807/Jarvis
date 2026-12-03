@@ -44,25 +44,19 @@ WORKDIR /src
 FROM builder-base AS audiocpp-lib-linux-x64
 ARG AUDIOCPP_REF
 ARG AUDIOCPP_MIN_VERSION
-# Собираем только те модели, которые реально использует Джарвис:
-# gigaam_asr — распознавание речи, omnivoice — синтез голоса.
-# Полный набор (130+ моделей) компилируется в разы дольше.
-ARG AUDIOCPP_MODELS=gigaam_asr,omnivoice
-RUN git clone --quiet https://github.com/0xShug0/audio.cpp /src/audio.cpp \
-    && cd /src/audio.cpp \
+# Готовая библиотека из релиза audio.cpp: компиляция C++ в образе
+# занимает полчаса, prebuilt-ассет — минуту. В ассете вшиты и спеки
+# нужных семейств моделей (gigaam_asr, omnivoice).
+RUN mkdir -p /opt/audiocpp \
     && REF="${AUDIOCPP_REF}" \
     && if [ "$REF" = "latest" ]; then \
-         REF="$(git ls-remote --tags --refs origin | awk -F/ '{print $NF}' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)"; \
+         REF="$(git ls-remote --tags --refs https://github.com/0xShug0/audio.cpp | awk -F/ '{print $NF}' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)"; \
        fi \
     && echo "audio.cpp: $REF" \
-    && git checkout --quiet "$REF" \
-    && CC=clang CXX=clang++ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-        -DAUDIOCPP_BUILD_C_API=ON -DENGINE_ENABLE_OPENMP=OFF -DGGML_NATIVE=OFF \
-        -DAUDIOCPP_MODEL_SET=custom -DAUDIOCPP_MODELS=${AUDIOCPP_MODELS} \
-    && cmake --build build --target audiocpp -j "$(nproc)" \
-    && mkdir -p /opt/audiocpp/libs /opt/audiocpp/include \
-    && find build -name 'libaudiocpp.so*' -exec cp {} /opt/audiocpp/libs/ \; \
-    && cp include/audiocpp.h /opt/audiocpp/include/
+    && curl -sL -o /tmp/audiocpp.tar.gz \
+         "https://github.com/0xShug0/audio.cpp/releases/download/${REF}/audio-${REF}-lib-ubuntu-x64-cpu-portable.tar.gz" \
+    && tar -xzf /tmp/audiocpp.tar.gz -C /opt/audiocpp \
+    && ls -R /opt/audiocpp
 
 # Prebuilt-библиотека audio.cpp под windows-x64 (zip с audiocpp.dll+.lib).
 FROM builder-base AS audiocpp-lib-windows-x64

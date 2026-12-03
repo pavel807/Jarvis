@@ -86,6 +86,8 @@ enum SetupStep {
     Name,
     /// Облачный провайдер: адрес, ключ, модель.
     Api,
+    /// Мозг: локальная модель Qwen3.5 (без облака отвечать нечем).
+    Brain,
     /// Голос: OmniVoice.
     Voice,
     /// Распознавание речи: GigaAM-v4.
@@ -96,9 +98,10 @@ enum SetupStep {
 
 impl SetupStep {
     /// Шаги по порядку — для индикатора под заголовком.
-    const ALL: [SetupStep; 5] = [
+    const ALL: [SetupStep; 6] = [
         SetupStep::Name,
         SetupStep::Api,
+        SetupStep::Brain,
         SetupStep::Voice,
         SetupStep::Speech,
         SetupStep::Ready,
@@ -109,6 +112,7 @@ impl SetupStep {
         match self {
             SetupStep::Name => "КАК ТЕБЯ ЗОВУТ",
             SetupStep::Api => "ОБЛАКО ДЛЯ МОЗГА",
+            SetupStep::Brain => "МОЗГ ДЛЯ ОТВЕТОВ",
             SetupStep::Voice => "ГОЛОС",
             SetupStep::Speech => "РАСПОЗНАВАНИЕ РЕЧИ",
             SetupStep::Ready => "ВСЁ ГОТОВО",
@@ -123,6 +127,10 @@ impl SetupStep {
             }
             SetupStep::Api => {
                 "Не обязательно: без облака Джарвис думает локальной моделью на своём железе."
+            }
+            SetupStep::Brain => {
+                "Локальная модель Qwen3.5 — ответы без облака. 0.8B (~1,3 ГБ) отвечает \
+                 быстро, 2B–9B — точнее, но тяжелее. Все размеры — в разделе «Модели»."
             }
             SetupStep::Voice => "OmniVoice 0.6B — синтез речи на своей машине, ~1,3 ГБ.",
             SetupStep::Speech => {
@@ -147,7 +155,8 @@ impl SetupStep {
     fn next(self) -> SetupStep {
         match self {
             SetupStep::Name => SetupStep::Api,
-            SetupStep::Api => SetupStep::Voice,
+            SetupStep::Api => SetupStep::Brain,
+            SetupStep::Brain => SetupStep::Voice,
             SetupStep::Voice => SetupStep::Speech,
             SetupStep::Speech | SetupStep::Ready => SetupStep::Ready,
         }
@@ -158,7 +167,8 @@ impl SetupStep {
         match self {
             SetupStep::Name => SetupStep::Name,
             SetupStep::Api => SetupStep::Name,
-            SetupStep::Voice => SetupStep::Api,
+            SetupStep::Brain => SetupStep::Api,
+            SetupStep::Voice => SetupStep::Brain,
             SetupStep::Speech => SetupStep::Voice,
             SetupStep::Ready => SetupStep::Speech,
         }
@@ -3574,6 +3584,7 @@ impl JarvisView {
         let body = match step {
             SetupStep::Name => self.render_setup_name(cx),
             SetupStep::Api => self.render_api_form(cx),
+            SetupStep::Brain => self.render_setup_brain(snap, cx),
             SetupStep::Voice => {
                 self.render_setup_model("setup-dl-voice", "omnivoice", AppIcon::Signal, "ОЗВУЧКА · 1,3 ГБ", snap, cx)
             }
@@ -3742,6 +3753,61 @@ impl JarvisView {
             .items_center()
             .child(button)
             .when_some(progress, |el, item| el.child(item))
+            .into_any_element()
+    }
+
+    /// Шаг «Мозг»: локальная модель Qwen3.5. Без неё (и без облака)
+    /// отвечать нечем — поэтому модель здесь и предлагается скачать.
+    /// Основная кнопка — самая лёгкая модель; остальные размеры и uzu
+    /// — в разделе «Модели».
+    fn render_setup_brain(&self, snap: &VoiceSnapshot, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.skin(cx);
+        let model = "qwen3.5-0.8b";
+        // Прогресс — только у этой модели: чужая загрузка в соседнем шаге
+        // сбивала бы с толку.
+        let mine = snap
+            .download
+            .as_ref()
+            .filter(|(what, _)| what.contains("qwen3.5-0.8b"))
+            .map(|(_, pct)| *pct);
+
+        let button = accent_button("setup-dl-brain", &s)
+            .icon(AppIcon::NeuralCore.view(14., s.bg))
+            .label("СКАЧАТЬ МОЗГ · 1,3 ГБ")
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.logic
+                    .update(cx, |l, _| l.download_llm_model(model));
+                cx.notify();
+            }));
+
+        let progress = mine.map(|pct| {
+            v_flex()
+                .w_full()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .font_family(Tokens::MONO)
+                        .text_size(px(10.))
+                        .text_color(s.accent)
+                        .child(format!("{pct}%")),
+                )
+                .child(pixel_progress(pct as f32 / 100., &s))
+        });
+
+        let note = div()
+            .font_family(Tokens::MONO)
+            .text_size(px(9.))
+            .text_color(s.faint)
+            .text_center()
+            .child("Другие размеры (2B, 4B, 9B) и движок uzu — в разделе «Модели»");
+
+        v_flex()
+            .w_full()
+            .gap(px(10.))
+            .items_center()
+            .child(button)
+            .when_some(progress, |el, item| el.child(item))
+            .child(note)
             .into_any_element()
     }
 
