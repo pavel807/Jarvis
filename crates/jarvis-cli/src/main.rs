@@ -198,8 +198,10 @@ fn main() -> Result<()> {
     let model = if say_mode {
         None
     } else {
+        // CLI запускают руками и намеренно: модель распознавания здесь
+        // качается (в приложении — только по кнопке «Скачать»).
         println!("📥 Загрузка GigaAM-v4 (ASR)...");
-        match Stt::load(&models_dir) {
+        match Stt::load_or_download(&models_dir) {
             Ok(m) => Some(m),
             Err(e) => {
                 // Не падаем с «ошибкой загрузки»: модель можно докачать из

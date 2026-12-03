@@ -205,7 +205,7 @@ impl LlmEngine {
         if config::backend() == "uzu" {
             // uzu работает на всех платформах: Metal на macOS, CPU/Vulkan
             // на Windows и Linux.
-            match uzu_backend::UzuEngine::load(models_dir, events) {
+            match uzu_backend::UzuEngine::load(models_dir) {
                 Ok(engine) => {
                     return Ok(Self {
                         backend: Backend::Uzu(Box::new(engine)),

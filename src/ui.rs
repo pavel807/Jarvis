@@ -1118,6 +1118,119 @@ impl JarvisView {
             .into_any_element()
     }
 
+    /// Блок «НАДО СКАЧАТЬ»: чего не хватает для работы и кнопка
+    /// «Скачать» у каждой позиции.
+    ///
+    /// Показывается поверх сцены, когда моделей на диске нет. Приложение
+    /// при этом работает: текстовый ввод, чат и задачи доступны сразу, а
+    /// голос и распознавание включатся, как только модели скачаны.
+    fn render_missing_models(&self, snap: &VoiceSnapshot, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.skin(cx);
+        let missing = self.logic.read_with(cx, |l, _| l.missing.clone());
+        if missing.is_empty() {
+            return div().into_any_element();
+        }
+
+        let rows = missing.iter().map(|m| {
+            let name = m.name.clone();
+            let kind = m.kind.clone();
+            let button = accent_button(SharedString::from(format!("miss-{}", m.name)), &s)
+                .small()
+                .label("Скачать")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.logic.update(cx, |l, _| {
+                        if kind == "llm" {
+                            l.download_llm_model(&name);
+                        } else {
+                            l.download_speech_model(&name);
+                        }
+                    });
+                    cx.notify();
+                }));
+
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap(px(1.))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(s.fg)
+                                .child(m.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .font_family(Tokens::MONO)
+                                .text_size(px(9.))
+                                .text_color(s.muted)
+                                .child(format!("{} МБ", m.size_mb)),
+                        ),
+                )
+                .child(button)
+        });
+
+        // Общий прогресс — под списком, чтобы не спорить с кнопкой.
+        let progress = snap.download.as_ref().map(|(what, pct)| {
+            v_flex()
+                .w_full()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .font_family(Tokens::MONO)
+                        .text_size(px(9.))
+                        .text_color(s.accent)
+                        .child(format!("{what} — {pct}%")),
+                )
+                .child(pixel_progress(*pct as f32 / 100., &s))
+        });
+
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .px(px(16.))
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(380.))
+                    .gap(px(9.))
+                    .px(px(14.))
+                    .py(px(13.))
+                    .rounded(px(Tokens::RADIUS_MD))
+                    .bg(s.glass)
+                    .border_1()
+                    .border_color(s.hairline_strong)
+                    .shadow(Tokens::pixel_shadow(0.72))
+                    .child(
+                        div()
+                            .font_family(Tokens::MONO)
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(s.accent)
+                            .child("НАДО СКАЧАТЬ"),
+                    )
+                    .child(
+                        div()
+                            .font_family(Tokens::MONO)
+                            .text_size(px(9.))
+                            .line_height(relative(1.35))
+                            .text_color(s.muted)
+                            .child("Без этого Джарвис работает частично. Скачай нужное — и всё включится."),
+                    )
+                    .children(rows)
+                    .when_some(progress, |el, item| el.child(item)),
+            )
+            .into_any_element()
+    }
+
     // ── Голосовая сцена ─────────────────────────────────────────────────
 
     fn render_voice_stage(
@@ -3999,6 +4112,11 @@ impl Render for JarvisView {
             };
 
             page = page.child(column);
+
+            // Нехватка моделей — поверх сцены, но под листами: пока
+            // пользователь не разобрался с моделями, лист открывать не
+            // обязательно, скачать можно прямо отсюда.
+            page = page.child(self.render_missing_models(&snap, cx));
 
             let sheet = self.render_sheet(window, &snap, cx);
             page = page.child(sheet);

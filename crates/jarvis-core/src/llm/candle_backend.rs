@@ -148,8 +148,18 @@ fn load_model_dir(
             template::QWEN_ASSISTANT_PREFIX,
         ))
     } else {
+        // Не qwen3.5: остаётся старый MiniCPM5-1B. Если и его на диске
+        // нет, говорим про выбранную модель и кнопку «Скачать»: веса
+        // тянуть руками не нужно, приложение качает их само.
+        let files = match config::ensure_model_downloaded(models_dir) {
+            Ok(files) => files,
+            Err(_) => bail!(
+                "Модель «{}» не скачана (в каталоге {} её нет) — открой Настройки → Модели и нажми «Скачать»",
+                config::model_name(),
+                dir.display()
+            ),
+        };
         let started = Instant::now();
-        let files = config::ensure_model_downloaded(models_dir)?;
         let cfg = ModelConfig::load(&files.config)?;
         let eos_ids = cfg.eos_ids();
         let bos_id = cfg.bos_id();

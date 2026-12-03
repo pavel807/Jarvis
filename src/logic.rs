@@ -157,6 +157,23 @@ pub struct ModelCard {
     pub removable: bool,
 }
 
+/// Чего приложению не хватает для полной работы.
+///
+/// Показывается в главном окне: «вот это надо скачать» — с кнопкой
+/// «Скачать» у каждой позиции. Скачивание запускает только сам
+/// пользователь, при старте ничего не тянется молча.
+#[derive(Clone, PartialEq)]
+pub struct MissingModel {
+    /// Имя для скачивания: "gigaam" | "omnivoice" | имя LLM-модели.
+    pub name: String,
+    /// Что это: «Распознавание речи — GigaAM-v4».
+    pub title: String,
+    /// Роль: "llm" | "asr" | "tts".
+    pub kind: String,
+    /// Примерный размер, МБ.
+    pub size_mb: u64,
+}
+
 #[derive(Clone)]
 pub struct TaskRow {
     pub id: usize,
@@ -271,6 +288,9 @@ pub struct Logic {
     pub pending_choice: Option<PendingChoice>,
     pub tasks: Vec<TaskRow>,
     pub models: Vec<ModelCard>,
+    /// Чего не хватает для работы: показывается в главном окне списком
+    /// с кнопками «Скачать».
+    pub missing: Vec<MissingModel>,
     pub voices: Vec<(String, String)>,
     /// Модели текущего облачного провайдера (из его /models).
     pub api_models: Vec<String>,
@@ -329,6 +349,7 @@ impl Logic {
             pending_choice: None,
             tasks: Vec::new(),
             models: Vec::new(),
+            missing: Vec::new(),
             voices: Vec::new(),
             api_models: Vec::new(),
             api_models_preset: String::new(),
@@ -437,6 +458,12 @@ impl Logic {
             let fresh = read_status(&self.shared);
             if fresh != self.status {
                 self.status = fresh;
+                changed = true;
+            }
+            // Список недостающих моделей: он же и кнопки «Скачать» в
+            // главном окне. Пересчитываем редко — проверки лёгкие, но
+            // список меняется только по действию пользователя.
+            if self.refresh_missing() {
                 changed = true;
             }
         }
@@ -908,6 +935,71 @@ impl Logic {
         });
     }
 
+    /// Чего не хватает приложению для полной работы.
+    ///
+    /// Проверки лёгкие (существование файлов и каталогов), без обхода
+    /// размеров: список нужен интерфейсу каждый тик. Мозг считается
+    /// достаточным, когда отвечает облако — тогда качать ничего не нужно.
+    pub fn missing_models(&self) -> Vec<MissingModel> {
+        let mut out = Vec::new();
+
+        if !jarvis_core::model_fetch::gigaam_ready() {
+            out.push(MissingModel {
+                name: "gigaam".into(),
+                title: "Распознавание речи — GigaAM-v4".into(),
+                kind: "asr".into(),
+                size_mb: 486,
+            });
+        }
+
+        if !jarvis_core::model_fetch::omnivoice_ready() {
+            out.push(MissingModel {
+                name: "omnivoice".into(),
+                title: "Озвучка — OmniVoice 0.6B".into(),
+                kind: "tts".into(),
+                size_mb: 1330,
+            });
+        }
+
+        // Мозг: если отвечает облако — локальные веса не нужны.
+        let (backend, model) = self.llm_source();
+        if backend != "api" {
+            let name = model.trim();
+            if !name.is_empty() {
+                let ready = match backend.as_str() {
+                    "uzu" => jarvis_core::llm::uzu_backend::mirai_model_dir_by_name(name)
+                        .is_some(),
+                    _ => jarvis_core::model_fetch::qwen35_ready(&paths::models_dir().join(name)),
+                };
+                if !ready {
+                    let (title, size_mb) =
+                        match jarvis_core::llm::catalog::model_by_name(name) {
+                            Some(model) => (model.title.to_string(), model.size_mb),
+                            None => (name.to_string(), 0),
+                        };
+                    out.push(MissingModel {
+                        name: name.to_string(),
+                        title: format!("Мозг — {title}"),
+                        kind: "llm".into(),
+                        size_mb,
+                    });
+                }
+            }
+        }
+
+        out
+    }
+
+    /// Пересчитать список недостающего и сообщить, если он изменился.
+    fn refresh_missing(&mut self) -> bool {
+        let fresh = self.missing_models();
+        if fresh == self.missing {
+            return false;
+        }
+        self.missing = fresh;
+        true
+    }
+
     /// Мгновенный снимок LLM-моделей (лёгкий: без обхода размеров каталогов).
     fn refresh_llm_models_snapshot(&self) -> Vec<LlmModelInfo> {
         let models_dir = paths::models_dir();
@@ -1125,6 +1217,7 @@ impl Logic {
 
         let (tx, rx) = channel::<JarvisEvent>();
         let llm = Arc::clone(&self.shared.shared_llm);
+        let settings = Arc::clone(&self.shared.settings);
         let name2 = name.to_string();
         let events = self.shared.events_tx.clone();
         std::thread::spawn(move || {
@@ -1161,8 +1254,37 @@ impl Logic {
                     let _ = tx.send(JarvisEvent::Log {
                         message: format!("Модель {name} скачана, загружаю движок"),
                     });
+                    // Скачанная модель становится активной: иначе движок
+                    // продолжил бы грузить прежнюю (которой нет) и падал
+                    // с «не скачана». Рантайм — по каталогу: uzu-модель
+                    // считается движком Mirai, candle — своими весами.
+                    let runtime_id = jarvis_core::llm::catalog::model_by_name(&name)
+                        .map(|m| m.runtime.id())
+                        .unwrap_or_else(|| jarvis_core::llm::config::local_backend());
+                    let _ = tx.send(JarvisEvent::Log {
+                        message: format!("Активная модель: {name} ({runtime_id})"),
+                    });
+                    // Настройки обновляем здесь же, в потоке загрузки: глобальный
+                    // конфиг движка (бэкенд и имя модели) читается при старте
+                    // загрузчика, и обновление из потока интерфейса пришло бы
+                    // слишком поздно.
+                    {
+                        let mut cur = settings
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        cur.llm_model = name.clone();
+                        cur.llm_backend = runtime_id.to_string();
+                        cur.apply();
+                        if let Err(e) = cur.save(&paths::settings_file()) {
+                            let _ = tx.send(JarvisEvent::Error {
+                                message: format!("Не сохранил настройки: {e:#}"),
+                            });
+                        }
+                        *settings.write().unwrap_or_else(|e| e.into_inner()) = cur;
+                    }
                     // Движок перечитает модель без перезапуска приложения.
-                    spawn_llm_loader(&llm, &tx);
+                    jarvis_core::llm::reload_llm(&llm, &events);
                     for ev in rx {
                         let _ = events.send(ev);
                     }
@@ -1241,7 +1363,7 @@ impl Logic {
                         message: if name == "omnivoice" {
                             "Модель OmniVoice скачана — перезагружаю озвучку".into()
                         } else {
-                            "Распознавание скачано — подхватится при следующем запуске".into()
+                            "Распознавание скачано — перезагружаю движок".into()
                         },
                     });
                     // ZONOS3 живёт в отдельном движке: перезагружаем сразу.
@@ -1877,6 +1999,11 @@ pub fn spawn_engine(shared: &Arc<Shared>) {
     std::thread::spawn(move || {
         provision_data(&shared_engine.events_tx, resource_dir().as_deref());
 
+        // Сообщения о недостающей/битой модели распознавания — по одному
+        // разу: иначе журнал засоряется одинаковыми строками.
+        let stt_wait_logged = AtomicBool::new(false);
+        let stt_broken_logged = AtomicBool::new(false);
+
         // Конфиги могли появиться только что из архива — перечитываем их.
         if let Ok(cfg) = CommandsConfig::load(&paths::commands_file()) {
             cfg.apply_ringtones();
@@ -1939,17 +2066,40 @@ pub fn spawn_engine(shared: &Arc<Shared>) {
         // настройками) переносятся туда один раз.
         paths::migrate_models();
         let models_dir = paths::models_dir();
-        let model = match Stt::load(&models_dir) {
-            Ok(model) => model,
-            Err(e) => {
-                shared_engine.engine_running.store(false, Ordering::SeqCst);
-                // Причина обязана дойти до журнала: без неё «не удалось
-                // загрузить» не отличить битых весов от отсутствующих.
-                eprintln!("❌ STT: {e:#}");
-                let _ = shared_engine.events_tx.send(JarvisEvent::Error {
-                    message: format!("Не удалось загрузить STT-модель: {e:#}"),
-                });
-                return;
+
+        // Модели распознавания может ещё не быть на диске: тогда ждём её,
+        // а не падаем. Пользователь нажимает «Скачать» в Настройках →
+        // Модели — и движок оживает сам, без перезапуска приложения.
+        // Пока модели нет, работает текстовый путь (чат, Telegram, задачи).
+        let model = loop {
+            match Stt::load(&models_dir) {
+                Ok(model) => break model,
+                Err(e) => {
+                    let gguf = jarvis_core::asr::audiocpp::gguf_path(&models_dir);
+                    if !gguf.exists() {
+                        // Файла нет — ждём, пока пользователь скачает.
+                        if !stt_wait_logged.swap(true, Ordering::SeqCst) {
+                            eprintln!("⏳ STT: ждём модель распознавания ({e:#})");
+                            let _ = shared_engine.events_tx.send(JarvisEvent::Log {
+                                message: "Жду модель распознавания — скачай её в Настройках → Модели"
+                                    .into(),
+                            });
+                        }
+                        std::thread::sleep(Duration::from_secs(3));
+                        continue;
+                    }
+                    // Файл есть, но движок его не берёт — вес повреждён.
+                    // Объясняем это и ждём, пока пользователь удалит файл
+                    // и скачает заново.
+                    shared_engine.engine_running.store(false, Ordering::SeqCst);
+                    eprintln!("❌ STT: {e:#}");
+                    if !stt_broken_logged.swap(true, Ordering::SeqCst) {
+                        let _ = shared_engine.events_tx.send(JarvisEvent::Error {
+                            message: format!("Распознавание не работает: {e:#}"),
+                        });
+                    }
+                    std::thread::sleep(Duration::from_secs(5));
+                }
             }
         };
 

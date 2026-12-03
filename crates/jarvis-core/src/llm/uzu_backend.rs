@@ -224,8 +224,11 @@ pub fn download_mirai_model(name: &str, progress: &mut dyn FnMut(u8)) -> Result<
 }
 
 impl UzuEngine {
-    /// Инициализация движка, скачивание модели (если нужно) и открытие сессии.
-    pub fn load(models_dir: &std::path::Path, events: &crate::events::EventTx) -> Result<Self> {
+    /// Инициализация движка и открытие сессии по уже скачанной модели.
+    ///
+    /// Модель не скачивается: файла нет — понятная ошибка с указанием,
+    /// где взять (Настройки → Модели → «Скачать»).
+    pub fn load(models_dir: &std::path::Path) -> Result<Self> {
         let model_name = config::model_name();
         let registry_id_opt = registry_id(&model_name);
 
@@ -317,7 +320,7 @@ impl UzuEngine {
             }
         };
 
-        let mut model = match model {
+        let model = match model {
             Some(m) => m,
             None => {
                 let uz_id = registry_id_opt
@@ -352,51 +355,16 @@ impl UzuEngine {
         // is_on_device() у uzu значит «локальная, а не облачная», а не «файлы
         // на диске»: каталогные модели помечены OnDevice{Registry} ещё ДО
         // скачивания. Наличие файлов проверяем через model_path().
-        let mut model_path = rt.block_on(engine.model_path(&model));
+        //
+        // Файлов нет — НЕ качаем сами: что качать, решает пользователь
+        // (Настройки → Модели → «Скачать»). Старт приложения не должен
+        // молча тянуть гигабайты.
+        let model_path = rt.block_on(engine.model_path(&model));
         if model_path.is_none() {
             let total_gb = model_size_gb(&model);
-            println!("⬇️  Uzu: скачивание модели {uz_id} (~{total_gb:.1} ГБ)…");
-            let _ = events.send(crate::events::JarvisEvent::Log {
-                message: format!("Скачивание модели Uzu ({total_gb:.1} ГБ)"),
-            });
-            let dl_started = Instant::now();
-            let mut last_pct = 0u32;
-            let stream = rt
-                .block_on(engine.download(&model))
-                .context("Uzu: не удалось начать скачивание модели")?;
-            while let Some(state) = rt.block_on(stream.next()) {
-                match &state.phase {
-                    DownloadPhase::Error { message } => {
-                        bail!("Uzu: ошибка скачивания модели: {message}")
-                    }
-                    DownloadPhase::Downloaded {} => break,
-                    phase if phase.is_in_progress() => {
-                        let pct = (state.progress() * 100.0) as u32;
-                        if pct >= last_pct + 5 {
-                            last_pct = pct;
-                            println!(
-                                "⬇️  Uzu: {:.0}% ({:.2} / {total_gb:.2} ГБ)",
-                                pct,
-                                state.downloaded_bytes as f64 / 1e9
-                            );
-                            let _ = events.send(crate::events::JarvisEvent::Log {
-                                message: format!("Скачивание модели Uzu: {pct}%"),
-                            });
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            println!("✅ Uzu: модель скачана за {:.1?}", dl_started.elapsed());
-            // accessibility мог закэшироваться как Remote — перечитываем модель.
-            model = rt
-                .block_on(engine.model(uz_id.clone()))
-                .context("Uzu: ошибка перечитывания каталога")?
-                .with_context(|| format!("Uzu: модель {uz_id} пропала из каталога"))?;
-            model_path = rt.block_on(engine.model_path(&model));
-            if model_path.is_none() {
-                bail!("Uzu: модель скачана, но путь к файлам не появился");
-            }
+            bail!(
+                "Модель «{uz_id}» не скачана (~{total_gb:.1} ГБ): открой Настройки → Модели и нажми «Скачать»"
+            );
         }
 
         if let Some(p) = &model_path {

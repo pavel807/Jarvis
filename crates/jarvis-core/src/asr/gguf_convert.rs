@@ -320,6 +320,99 @@ fn convert_tensors(src: &BTreeMap<String, Tensor>) -> Result<BTreeMap<String, Te
 /// `snapshot` — каталог с model.safetensors, config.json и двумя
 /// SentencePiece-токенизаторами; `out_gguf` — файл пакета;
 /// `converter` — бинарник audiocpp_gguf; `spec` — JSON спека модели.
+/// Параметры энкодера Zapformer, которые движок ждёт массивами целых.
+const ZAPFORMER_STACK_KEYS: &[&str] = &[
+    "encoder_dim",
+    "num_encoder_layers",
+    "num_heads",
+    "query_head_dim",
+    "value_head_dim",
+    "feedforward_multiple",
+    "conv_params",
+];
+
+/// Значения параметра энкодера: в чекпойнте это "a,b,c" (строка), одно
+/// число или список. Движок (audio.cpp 0.9.7+) ждёт массив целых — по
+/// одному значению на стек.
+fn zapformer_values(encoder: &Map<String, Value>, key: &str, count: Option<usize>) -> Result<Vec<i64>> {
+    let value = encoder
+        .get(key)
+        .with_context(|| format!("в конфиге энкодера нет {key}"))?;
+    let mut values: Vec<i64> = match value {
+        Value::String(text) => text
+            .split(',')
+            .map(|part| {
+                part.trim()
+                    .parse::<i64>()
+                    .with_context(|| format!("{key}: «{part}» не число"))
+            })
+            .collect::<Result<Vec<i64>>>()?,
+        Value::Number(number) => vec![number.as_i64().context("не целое число")?],
+        Value::Array(items) => items
+            .iter()
+            .map(|item| {
+                item.as_i64()
+                    .with_context(|| format!("{key}: не целое число в списке"))
+            })
+            .collect::<Result<Vec<i64>>>()?,
+        _ => bail!("{key}: неожиданный тип значения"),
+    };
+    if let Some(count) = count {
+        if values.len() == 1 {
+            values = values.repeat(count);
+        }
+        if values.len() != count {
+            bail!("{key}: {} значений вместо {count}", values.len());
+        }
+    }
+    Ok(values)
+}
+
+/// Переписать настройки энкодера Zapformer массивами целых — так их ждёт
+/// audio.cpp. Без этого движок отвергает модель: «frontend_channels must
+/// be an integer array of the expected length».
+fn normalize_zapformer_encoder(cfg: &mut Value) -> Result<()> {
+    let Some(encoder) = cfg.get_mut("encoder").and_then(Value::as_object_mut) else {
+        // Не Zapformer (v3 и старше) — трогать нечего.
+        return Ok(());
+    };
+    let stacks = zapformer_values(encoder, "downsampling_factor", None)?;
+    let count = stacks.len();
+    encoder.insert(
+        "downsampling_factor".to_string(),
+        Value::Array(stacks.iter().map(|v| Value::from(*v)).collect()),
+    );
+    let frontend = zapformer_values(encoder, "frontend_channels", Some(3))?;
+    encoder.insert(
+        "frontend_channels".to_string(),
+        Value::Array(frontend.iter().map(|v| Value::from(*v)).collect()),
+    );
+    for key in ZAPFORMER_STACK_KEYS {
+        if *key == "query_head_dim" && encoder.get(*key).is_none() {
+            continue;
+        }
+        let values = zapformer_values(encoder, key, Some(count))?;
+        encoder.insert(
+            (*key).to_string(),
+            Value::Array(values.iter().map(|v| Value::from(*v)).collect()),
+        );
+    }
+    if !encoder.contains_key("query_head_dim") {
+        let dims = zapformer_values(encoder, "encoder_dim", Some(count))?;
+        let heads = zapformer_values(encoder, "num_heads", Some(count))?;
+        let derived: Vec<i64> = dims
+            .iter()
+            .zip(heads.iter())
+            .map(|(d, h)| d / h)
+            .collect();
+        encoder.insert(
+            "query_head_dim".to_string(),
+            Value::Array(derived.iter().map(|v| Value::from(*v)).collect()),
+        );
+    }
+    Ok(())
+}
+
 pub fn convert_v4_to_gguf(
     snapshot: &Path,
     out_gguf: &Path,
@@ -342,7 +435,8 @@ pub fn convert_v4_to_gguf(
         &std::fs::read_to_string(snapshot.join("config.json")).context("прочитать config.json")?,
     )
     .context("разобрать config.json")?;
-    let cfg = raw_config.get("cfg").cloned().unwrap_or(raw_config.clone());
+    let mut cfg = raw_config.get("cfg").cloned().unwrap_or(raw_config.clone());
+    normalize_zapformer_encoder(&mut cfg)?;
     let config_path = staging.join("config.json");
     std::fs::write(&config_path, serde_json::to_string_pretty(&cfg)?)
         .context("записать config.json")?;

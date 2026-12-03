@@ -299,8 +299,15 @@ fn convert_gigaam_to_gguf(dir: &Path, gguf: &Path) -> Result<()> {
         .context("Не сконвертировать GigaAM-v4 в GGUF")
 }
 
+/// Спека модели GigaAM для конвертера: она меняется вместе с версией
+/// audio.cpp, поэтому GGUF, собранный под старую спеку, новый движок
+/// не принимает.
+pub fn gigaam_converter_spec() -> &'static str {
+    CONVERTER_SPEC
+}
+
 /// Найти бинарник audiocpp_gguf: он умеет собирать GGUF из safetensors.
-fn find_gguf_converter() -> Result<PathBuf> {
+pub fn find_gguf_converter() -> Result<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     candidates.push(crate::paths::models_dir().join("audiocpp/audiocpp_gguf"));
     if let Ok(exe) = std::env::current_exe()

@@ -53,13 +53,27 @@ mod engine {
         /// Поднять движок: модель должна быть на месте (скачать —
         /// `model_fetch::ensure_omnivoice`), библиотека линкована сборкой.
         pub fn load(voice: &str) -> Result<Self> {
+            Self::load_local(voice)
+        }
+
+        /// Поднять движок, предварительно скачав модель, если её нет.
+        ///
+        /// Явный путь «скачать и поднять»: приложение стартует без
+        /// скачивания (что качать — решает пользователь), а утилиты и CLI,
+        /// где модели нужны заведомо, могут позвать этот вариант.
+        pub fn load_or_download(voice: &str) -> Result<Self> {
+            model_fetch::ensure_omnivoice().context("Не удалось скачать модель OmniVoice")?;
+            Self::load_local(voice)
+        }
+
+        /// Поднять движок из уже скачанной модели: файла нет — понятная
+        /// ошибка с указанием, где его взять.
+        fn load_local(voice: &str) -> Result<Self> {
             // Логи библиотеки (Metal-компиляция ядер) — в нашу консоль.
             crate::audiocpp_log::install();
-            // Движок поднимается в фоновом потоке загрузчика: недостающие
-            // веса докачиваем прямо здесь (GGUF из релиза или пакет k2-fsa).
-            model_fetch::ensure_omnivoice().context("Не удалось скачать модель OmniVoice")?;
-            let model_path = model_fetch::omnivoice_model_path()
-                .context("Модель OmniVoice не найдена даже после загрузки")?;
+            let model_path = model_fetch::omnivoice_model_path().context(
+                "Модель OmniVoice не скачана: открой Настройки → Модели и нажми «Скачать»",
+            )?;
             let voices_dir = model_fetch::omnivoice_voices_dir();
             std::fs::create_dir_all(&voices_dir)
                 .with_context(|| format!("не создать {}", voices_dir.display()))?;
