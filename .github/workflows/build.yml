@@ -26,13 +26,13 @@ on:
       - "v*"
 
 env:
-  # Готовая библиотека audio.cpp — только для Windows: там исходники под
-  # MSVC не собрать.
-  AUDIOCPP_VERSION: v0.9.7
-  # Коммит релиза v0.9.7: GigaAM-v4 и стриминг OmniVoice уже внутри, но
-  # библиотеку для macOS/Linux всё равно собираем из исходников — так
-  # состав моделей ограничен gigaam_asr и omnivoice.
-  AUDIOCPP_COMMIT: b913f2e4cfc731eb97712af5545d80f3dbd68cad
+  # Минимальная версия audio.cpp: GigaAM-v4 и стриминг OmniVoice нужны
+  # с v0.9.7. Саму версию каждый job определяет сам (tools/audiocpp_version.sh
+  # берёт последний релизный тег) — версия в коде не зашита, новый релиз
+  # audio.cpp подхватывается автоматически.
+  AUDIOCPP_MIN_VERSION: v0.9.7
+  # Библиотеку для macOS/Linux собираем из исходников — так состав моделей
+  # ограничен gigaam_asr и omnivoice.
   # Модели audio.cpp, которые нужны Джарвису: распознавание речи (gigaam_asr)
   # и синтез голоса (omnivoice). Полный набор из 130+ моделей компилируется
   # в разы дольше, а в приложении не используется.
@@ -47,6 +47,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
+      - name: Версия audio.cpp
+        run: |
+          REF="$(bash tools/audiocpp_version.sh --min "$AUDIOCPP_MIN_VERSION")"
+          echo "audio.cpp: $REF"
+          echo "AUDIOCPP_REF=$REF" >> "$GITHUB_ENV"
       - name: Build jarvis-cli + jarvis GUI (linux x64)
         uses: docker/build-push-action@v6
         with:
@@ -54,7 +59,7 @@ jobs:
           file: docker/Dockerfile
           target: linux-x64-gui
           build-args: |
-            AUDIOCPP_COMMIT=${{ env.AUDIOCPP_COMMIT }}
+            AUDIOCPP_REF=${{ env.AUDIOCPP_REF }}
             AUDIOCPP_MODELS=${{ env.AUDIOCPP_MODELS }}
       - name: Export artifacts
         uses: docker/build-push-action@v6
@@ -64,7 +69,7 @@ jobs:
           target: linux-x64-artifacts
           outputs: type=local,dest=out/linux-x64
           build-args: |
-            AUDIOCPP_COMMIT=${{ env.AUDIOCPP_COMMIT }}
+            AUDIOCPP_REF=${{ env.AUDIOCPP_REF }}
             AUDIOCPP_MODELS=${{ env.AUDIOCPP_MODELS }}
       - uses: actions/upload-artifact@v4
         with:
@@ -83,6 +88,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
+      - name: Версия audio.cpp
+        run: |
+          REF="$(bash tools/audiocpp_version.sh --min "$AUDIOCPP_MIN_VERSION")"
+          echo "audio.cpp: $REF"
+          echo "AUDIOCPP_REF=$REF" >> "$GITHUB_ENV"
       - name: Export artifacts (cargo-zigbuild + audiocpp из исходников)
         uses: docker/build-push-action@v6
         with:
@@ -91,7 +101,7 @@ jobs:
           target: linux-arm64-artifacts
           outputs: type=local,dest=out/linux-arm64
           build-args: |
-            AUDIOCPP_COMMIT=${{ env.AUDIOCPP_COMMIT }}
+            AUDIOCPP_REF=${{ env.AUDIOCPP_REF }}
             AUDIOCPP_MODELS=${{ env.AUDIOCPP_MODELS }}
       - uses: actions/upload-artifact@v4
         with:
@@ -111,12 +121,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+      - name: Версия audio.cpp
+        shell: pwsh
+        run: |
+          $ref = bash tools/audiocpp_version.sh --min $env:AUDIOCPP_MIN_VERSION
+          if (-not $ref) { throw "Не удалось определить версию audio.cpp" }
+          Write-Host "audio.cpp: $ref"
+          "AUDIOCPP_REF=$ref" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Build audio.cpp (GigaAM-v4 + streaming)
         shell: pwsh
         run: |
           git clone --quiet https://github.com/0xShug0/audio.cpp audio.cpp
           cd audio.cpp
-          git checkout --quiet $env:AUDIOCPP_COMMIT
+          git checkout --quiet $env:AUDIOCPP_REF
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DAUDIOCPP_BUILD_C_API=ON -DENGINE_ENABLE_OPENMP=OFF -DAUDIOCPP_MODEL_SET=custom -DAUDIOCPP_MODELS="$env:AUDIOCPP_MODELS"
           cmake --build build --target audiocpp --config Release
           # Шаг выполняется из audio.cpp: абсолютный путь от workspace, а не
@@ -130,6 +147,11 @@ jobs:
         env:
           AUDIOCPP_LIB_DIR: ${{ github.workspace }}\out\audiocpp
         run: cargo build --release --target x86_64-pc-windows-msvc -p jarvis-cli
+      - name: Проверка совместимости audio.cpp
+        shell: pwsh
+        env:
+          AUDIOCPP_LIB_DIR: ${{ github.workspace }}\out\audiocpp
+        run: cargo test -p jarvis-core --test audiocpp_compat -- --nocapture
       - name: Bundle
         shell: pwsh
         run: |
@@ -152,13 +174,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Версия audio.cpp
+        # Последний релизный тег: версия в коде не зашита, новый релиз
+        # audio.cpp подхватывается автоматически.
+        run: |
+          REF="$(bash tools/audiocpp_version.sh --min "$AUDIOCPP_MIN_VERSION")"
+          echo "audio.cpp: $REF"
+          echo "AUDIOCPP_REF=$REF" >> "$GITHUB_ENV"
       - name: Build audio.cpp (GigaAM-v4 + streaming)
-        # v0.9.7 умеет GigaAM-v4 и стриминг OmniVoice; собираем из исходников,
-        # чтобы в библиотеку попали только нужные семейства моделей.
+        # Собираем из исходников: в библиотеку попадают только нужные
+        # семейства моделей (gigaam_asr + omnivoice).
         run: |
           git clone --quiet https://github.com/0xShug0/audio.cpp /tmp/audio.cpp
           cd /tmp/audio.cpp
-          git checkout --quiet "$AUDIOCPP_COMMIT"
+          git checkout --quiet "$AUDIOCPP_REF"
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
             -DAUDIOCPP_BUILD_C_API=ON -DENGINE_ENABLE_OPENMP=OFF \
             -DAUDIOCPP_MODEL_SET=custom -DAUDIOCPP_MODELS=$AUDIOCPP_MODELS
@@ -175,6 +204,12 @@ jobs:
           AUDIOCPP_LIB_DIR: ${{ github.workspace }}/out/audiocpp
         run: cargo build --release -p jarvis -p jarvis-cli
         # build.rs сам скачает prebuilt-библиотеку audio.cpp (macos-arm64-metal).
+      - name: Проверка совместимости audio.cpp
+        # Библиотека загружается и отдаёт тот ABI, на котором написан FFI.
+        # Несовместимая сборка audio.cpp падает здесь, а не у пользователя.
+        env:
+          AUDIOCPP_LIB_DIR: ${{ github.workspace }}/out/audiocpp
+        run: cargo test -p jarvis-core --test audiocpp_compat -- --nocapture
       - name: Bundle
         run: |
           mkdir -p out/macos-arm64

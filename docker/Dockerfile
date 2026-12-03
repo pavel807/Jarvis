@@ -17,11 +17,11 @@
 #   docker buildx build --target linux-x64-artifacts -o out/ -f docker/Dockerfile .
 #   docker buildx build --platform linux/arm64 --target linux-arm64-artifacts -o out/ -f docker/Dockerfile .
 
-ARG AUDIOCPP_VERSION=v0.9.7
-# Коммит релиза v0.9.7: в нём есть GigaAM-v4 (Zapformer) и стриминг
-# OmniVoice через C API. Библиотеку собираем из исходников для Linux, чтобы
-# не зависеть от платформенного ассета.
-ARG AUDIOCPP_COMMIT=b913f2e4cfc731eb97712af5545d80f3dbd68cad
+# Версия audio.cpp: по умолчанию — последний релизный тег (CI передаёт
+# явный AUDIOCPP_REF). Минимум — v0.9.7: там появились GigaAM-v4 (Zapformer)
+# и стриминг OmniVoice через C API. Версия в коде не зашита.
+ARG AUDIOCPP_REF=latest
+ARG AUDIOCPP_MIN_VERSION=v0.9.7
 # База переопределяется, если Docker Hub недоступен: в CI/локально можно
 # подтянуть образ через зеркало и передать RUST_IMAGE=mirror.gcr.io/library/rust:1-slim-bookworm
 ARG RUST_IMAGE=rust:1-slim-bookworm
@@ -42,14 +42,20 @@ WORKDIR /src
 # Библиотека audio.cpp (C API) под linux-x64: собираем из исходников
 # v0.9.7 — в релизе есть и GigaAM-v4, и стриминг OmniVoice.
 FROM builder-base AS audiocpp-lib-linux-x64
-ARG AUDIOCPP_COMMIT
+ARG AUDIOCPP_REF
+ARG AUDIOCPP_MIN_VERSION
 # Собираем только те модели, которые реально использует Джарвис:
 # gigaam_asr — распознавание речи, omnivoice — синтез голоса.
 # Полный набор (130+ моделей) компилируется в разы дольше.
 ARG AUDIOCPP_MODELS=gigaam_asr,omnivoice
 RUN git clone --quiet https://github.com/0xShug0/audio.cpp /src/audio.cpp \
     && cd /src/audio.cpp \
-    && git checkout --quiet "${AUDIOCPP_COMMIT}" \
+    && REF="${AUDIOCPP_REF}" \
+    && if [ "$REF" = "latest" ]; then \
+         REF="$(git ls-remote --tags --refs origin | awk -F/ '{print $NF}' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)"; \
+       fi \
+    && echo "audio.cpp: $REF" \
+    && git checkout --quiet "$REF" \
     && CC=clang CXX=clang++ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
         -DAUDIOCPP_BUILD_C_API=ON -DENGINE_ENABLE_OPENMP=OFF -DGGML_NATIVE=OFF \
         -DAUDIOCPP_MODEL_SET=custom -DAUDIOCPP_MODELS=${AUDIOCPP_MODELS} \
@@ -60,24 +66,35 @@ RUN git clone --quiet https://github.com/0xShug0/audio.cpp /src/audio.cpp \
 
 # Prebuilt-библиотека audio.cpp под windows-x64 (zip с audiocpp.dll+.lib).
 FROM builder-base AS audiocpp-lib-windows-x64
-ARG AUDIOCPP_VERSION
-RUN mkdir -p /opt/audiocpp \
+ARG AUDIOCPP_REF
+ARG AUDIOCPP_MIN_VERSION
+RUN REF="${AUDIOCPP_REF}" \
+    && if [ "$REF" = "latest" ]; then \
+         REF="$(git ls-remote --tags --refs https://github.com/0xShug0/audio.cpp | awk -F/ '{print $NF}' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)"; \
+       fi \
+    && echo "audio.cpp: $REF" \
+    && mkdir -p /opt/audiocpp \
     && curl -sL -o /tmp/lib.zip \
-        "https://github.com/0xShug0/audio.cpp/releases/download/${AUDIOCPP_VERSION}/audio-${AUDIOCPP_VERSION}-lib-windows-x64-cpu-portable.zip" \
+        "https://github.com/0xShug0/audio.cpp/releases/download/${REF}/audio-${REF}-lib-windows-x64-cpu-portable.zip" \
     && unzip -o /tmp/lib.zip -d /opt/audiocpp \
     && rm /tmp/lib.zip
 
 # Библиотека audio.cpp под ARM64: готового релиза нет — собираем из исходников.
 # GGML_NATIVE=OFF: generic-ядро, совместимое с любым ARM64.
 FROM --platform=linux/arm64 debian:bookworm-slim AS audiocpp-arm64
-ARG AUDIOCPP_COMMIT
+ARG AUDIOCPP_REF
 ARG AUDIOCPP_MODELS=gigaam_asr,omnivoice
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential cmake curl ca-certificates git perl clang \
     && rm -rf /var/lib/apt/lists/*
 RUN git clone --quiet https://github.com/0xShug0/audio.cpp /src/audio.cpp \
     && cd /src/audio.cpp \
-    && git checkout --quiet "${AUDIOCPP_COMMIT}"
+    && REF="${AUDIOCPP_REF}" \
+    && if [ "$REF" = "latest" ]; then \
+         REF="$(git ls-remote --tags --refs origin | awk -F/ '{print $NF}' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)"; \
+       fi \
+    && echo "audio.cpp: $REF" \
+    && git checkout --quiet "$REF"
 RUN CC=clang CXX=clang++ cmake -S /src/audio.cpp -B /src/audio.cpp/build -DCMAKE_BUILD_TYPE=Release \
         -DAUDIOCPP_BUILD_C_API=ON -DENGINE_ENABLE_OPENMP=OFF -DGGML_NATIVE=OFF \
         -DAUDIOCPP_MODEL_SET=custom -DAUDIOCPP_MODELS=${AUDIOCPP_MODELS} \

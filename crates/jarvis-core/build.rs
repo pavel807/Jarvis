@@ -16,13 +16,127 @@
 
 use std::path::{Path, PathBuf};
 
-/// Версия audio.cpp: релизы CLI/библиотек и модели живут под одним тегом.
+/// Минимальная версия audio.cpp, совместимая с нашим C API.
 ///
-/// v0.9.7 уже умеет GigaAM-v4 (Zapformer) и отдаёт OmniVoice-стриминг через
-/// C API, поэтому prebuilt-ассет теперь полноценный: библиотеку можно не
-/// собирать из исходников. Если в models/audiocpp/lib лежит старая сборка,
-/// удали её — build.rs скачает релиз v0.9.7.
-const AUDIOCPP_VERSION: &str = "v0.9.7";
+/// GigaAM-v4 (Zapformer) и потоковый OmniVoice появились в v0.9.7: на более
+/// старых нет ни `audiocpp_stream_*`, ни семейства моделей gigaam_asr —
+/// приложение собралось бы, но озвучка и распознавание не работали бы.
+const MIN_VERSION: (u32, u32, u32) = (0, 9, 7);
+
+/// Фолбэк на случай, когда сеть недоступна (сборка офлайн): последняя
+/// заведомо рабочая версия.
+const FALLBACK_VERSION: &str = "v0.9.7";
+
+/// Версия audio.cpp для сборки.
+///
+/// Порядок: явное переопределение `AUDIOCPP_VERSION` → последний релиз на
+/// GitHub → фолбэк (сеть недоступна). Версия из репозитория больше не
+/// зашита: релиз audio.cpp выходит, и сборка подхватывает его сама.
+fn resolve_version() -> String {
+    if let Ok(v) = std::env::var("AUDIOCPP_VERSION") {
+        let v = v.trim().to_string();
+        if !v.is_empty() {
+            println!("cargo:rerun-if-env-changed=AUDIOCPP_VERSION");
+            return v;
+        }
+    }
+    match latest_release() {
+        Ok(tag) => tag,
+        Err(e) => {
+            println!(
+                "cargo:warning=jarvis-core: не удалось узнать последний релиз audio.cpp ({e}); \
+                 беру {FALLBACK_VERSION}"
+            );
+            FALLBACK_VERSION.to_string()
+        }
+    }
+}
+
+/// Тег последнего релиза audio.cpp через GitHub API.
+fn latest_release() -> Result<String, String> {
+    let url = "https://api.github.com/repos/0xShug0/audio.cpp/releases/latest";
+    let resp = ureq::get(url)
+        .call()
+        .map_err(|e| format!("GET {url}: {e}"))?;
+    if resp.status().as_u16() != 200 {
+        return Err(format!("GET {url}: HTTP {}", resp.status()));
+    }
+    let body = resp
+        .into_body()
+        .read_to_string()
+        .map_err(|e| format!("прочитать ответ: {e}"))?;
+    json_string_field(&body, "tag_name").ok_or_else(|| "в ответе нет tag_name".to_string())
+}
+
+/// Значение строкового поля JSON без serde: ищем "поле": "значение".
+fn json_string_field(json: &str, field: &str) -> Option<String> {
+    let needle = format!("\"{field}\"");
+    let start = json.find(&needle)? + needle.len();
+    let rest = json[start..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+/// Разбор тега "v0.9.7" в (major, minor, patch).
+fn parse_version(tag: &str) -> Option<(u32, u32, u32)> {
+    let t = tag.trim().trim_start_matches('v');
+    let mut parts = t.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    Some((major, minor, patch))
+}
+
+/// Функции C API, без которых приложение не запустится (линкер не найдёт
+/// символ) или не заработает озвучка с распознаванием.
+const REQUIRED_SYMBOLS: &[&str] = &[
+    "audiocpp_abi_version",
+    "audiocpp_build_version",
+    "audiocpp_registry_create",
+    "audiocpp_model_load",
+    "audiocpp_session_run",
+    "audiocpp_stream_start",
+    "audiocpp_stream_next_event",
+    "audiocpp_stream_finish",
+    "audiocpp_result_text",
+    "audiocpp_result_audio",
+    "audiocpp_result_named_audio",
+];
+
+/// Семейства моделей, без которых голос не работает: их спеки должны быть
+/// вшиты в библиотеку (AUDIOCPP_DEPLOYMENT_BUILD=ON), иначе рантайм падает
+/// с "model spec not found for family 'omnivoice'".
+const REQUIRED_FAMILIES: &[&str] = &["gigaam_asr", "omnivoice"];
+
+/// Проверка совместимости библиотеки: нужные символы C API на месте и спеки
+/// моделей вшиты. Сборка падает здесь — с понятным текстом, а не позже в
+/// рантайме у пользователя.
+fn check_compatible(lib: &Path) -> Result<(), String> {
+    let bytes = std::fs::read(lib).map_err(|e| format!("прочитать {}: {e}", lib.display()))?;
+    let hay = String::from_utf8_lossy(&bytes);
+    let missing: Vec<&str> = REQUIRED_SYMBOLS
+        .iter()
+        .copied()
+        .filter(|sym| !hay.contains(sym))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!("нет функций C API: {}", missing.join(", ")));
+    }
+    let no_specs: Vec<&str> = REQUIRED_FAMILIES
+        .iter()
+        .copied()
+        .filter(|family| !hay.contains(family))
+        .collect();
+    if !no_specs.is_empty() {
+        return Err(format!(
+            "в библиотеку не вшиты спеки моделей: {} (собери с AUDIOCPP_DEPLOYMENT_BUILD=ON)",
+            no_specs.join(", ")
+        ));
+    }
+    Ok(())
+}
 
 /// Куда кешируется скачанная библиотека (рядом с моделями в репозитории).
 fn default_cache_dir() -> PathBuf {
@@ -57,16 +171,27 @@ fn target_os_arch() -> (&'static str, &'static str) {
     (os, arch)
 }
 
-/// Релизный ассет библиотеки под целевую платформу.
-fn lib_asset() -> Option<&'static str> {
+/// Платформенная часть имени релизного ассета библиотеки.
+fn asset_platform() -> Option<&'static str> {
     match target_os_arch() {
-        ("macos", "aarch64") => Some("audio-v0.9.7-lib-macos-arm64-metal.tar.gz"),
-        ("macos", "x86_64") => Some("audio-v0.9.7-lib-macos-x64-metal.tar.gz"),
-        ("linux", "x86_64") => Some("audio-v0.9.7-lib-ubuntu-x64-cpu-portable.tar.gz"),
-        ("windows", "x86_64") => Some("audio-v0.9.7-lib-windows-x64-cpu-portable.zip"),
+        ("macos", "aarch64") => Some("macos-arm64-metal"),
+        ("macos", "x86_64") => Some("macos-x64-metal"),
+        ("linux", "x86_64") => Some("ubuntu-x64-cpu-portable"),
+        ("windows", "x86_64") => Some("windows-x64-cpu-portable"),
         // Linux ARM64: библиотеку собирает Docker (стадия audiocpp-arm64).
         _ => None,
     }
+}
+
+/// Имя ассета библиотеки заданной версии:
+/// audio-v0.9.7-lib-macos-arm64-metal.tar.gz (на Windows — .zip).
+fn asset_name(version: &str, platform: &str) -> String {
+    let ext = if platform.starts_with("windows") {
+        "zip"
+    } else {
+        "tar.gz"
+    };
+    format!("audio-{version}-lib-{platform}.{ext}")
 }
 
 /// Имя разделяемой библиотеки и (на Windows) импорт-библиотеки.
@@ -177,46 +302,100 @@ fn main() {
         Err(_) => default_cache_dir(),
     };
 
+    // Версия библиотеки: последний релиз audio.cpp (или переопределение
+    // переменной окружения). Старше минимума не берём — API не совпадёт.
+    let version = resolve_version();
+    if let Some(v) = parse_version(&version) {
+        if v < MIN_VERSION {
+            panic!(
+                "audio.cpp {version} старее нужной v{}.{}.{}: в ней нет GigaAM-v4 и \
+                 потокового OmniVoice. Возьми последний релиз.",
+                MIN_VERSION.0, MIN_VERSION.1, MIN_VERSION.2
+            );
+        }
+    } else {
+        println!("cargo:warning=jarvis-core: не разобрал версию audio.cpp «{version}»");
+    }
+    println!("cargo:warning=jarvis-core: audio.cpp {version}");
+
     let lib_path = find_file(&lib_dir, lib_file);
     let lib_path = match lib_path {
         Some(p) => p,
         None => {
-            let Some(asset) = lib_asset() else {
+            let Some(platform) = asset_platform() else {
                 // Нет готового ассета и нет AUDIOCPP_LIB_DIR: оставляем
                 // сборку без TTS (крейт компилируется, tts_omnivoice
                 // становится заглушкой, но CLI/GUI/ASR работают).
                 return;
             };
-            let url = format!(
-                "https://github.com/0xShug0/audio.cpp/releases/download/{AUDIOCPP_VERSION}/{asset}"
-            );
-            println!("cargo:warning=jarvis-core: скачиваю {asset} (библиотека audio.cpp)...");
             if let Err(e) = std::fs::create_dir_all(&lib_dir) {
                 panic!("не создать {}: {e}", lib_dir.display());
             }
-            let archive = lib_dir.join("download.bin");
-            if let Err(e) = download_archive(&url, &archive) {
-                panic!(
-                    "Не скачать библиотеку audio.cpp: {e}\n\
-                     Скачай {asset} из релизов audio.cpp {AUDIOCPP_VERSION} и укажи \
-                     AUDIOCPP_LIB_DIR (или AUDIOCPP_SKIP_LINK=1 для сборки без TTS)"
-                );
+            // Сначала ассет последней версии; если его нет (релиз вышел без
+            // прекомпилированной библиотеки) — откат на заведомо рабочую.
+            let mut versions = vec![version.as_str()];
+            if version != FALLBACK_VERSION {
+                versions.push(FALLBACK_VERSION);
             }
-            let extract_result = if asset.ends_with(".zip") {
-                extract_zip(&archive, &lib_dir)
-            } else {
-                extract_tar_gz(&archive, &lib_dir)
-            };
-            let _ = std::fs::remove_file(&archive);
-            let found = extract_result
-                .ok()
-                .and_then(|_| find_file(&lib_dir, lib_file));
+            let mut tried: Vec<String> = Vec::new();
+            let mut found = None;
+            for ver in versions {
+                let asset = asset_name(ver, platform);
+                let url = format!(
+                    "https://github.com/0xShug0/audio.cpp/releases/download/{ver}/{asset}"
+                );
+                println!("cargo:warning=jarvis-core: скачиваю {asset} (библиотека audio.cpp)...");
+                let archive = lib_dir.join("download.bin");
+                match download_archive(&url, &archive) {
+                    Ok(()) => {
+                        let extract_result = if asset.ends_with(".zip") {
+                            extract_zip(&archive, &lib_dir)
+                        } else {
+                            extract_tar_gz(&archive, &lib_dir)
+                        };
+                        let _ = std::fs::remove_file(&archive);
+                        let path = extract_result
+                            .ok()
+                            .and_then(|_| find_file(&lib_dir, lib_file));
+                        match path {
+                            Some(path) => {
+                                found = Some(path);
+                                break;
+                            }
+                            None => tried.push(format!("{asset}: библиотеки в архиве нет")),
+                        }
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&archive);
+                        tried.push(format!("{asset}: {e}"));
+                    }
+                }
+            }
             let Some(found) = found else {
-                panic!("Библиотека {lib_file} не найдена в архиве {asset}");
+                panic!(
+                    "Не скачать библиотеку audio.cpp: {}\n\
+                     Собери её из исходников: tools/build_audiocpp.sh (или укажи \
+                     AUDIOCPP_LIB_DIR с каталогом библиотеки; AUDIOCPP_SKIP_LINK=1 — сборка без TTS)",
+                    tried.join("; ")
+                );
             };
             found
         }
     };
+
+    // Совместимость: нужные символы C API и вшитые спеки моделей. Сборка
+    // падает здесь, с понятным текстом, а не у пользователя в рантайме.
+    if let Err(e) = check_compatible(&lib_path) {
+        panic!(
+            "Библиотека audio.cpp несовместима ({}): {e}\n\
+             Нужна версия >= v{}.{}.{} с C API (стриминг + GigaAM-v4). \
+             Пересобери: tools/build_audiocpp.sh",
+            lib_path.display(),
+            MIN_VERSION.0,
+            MIN_VERSION.1,
+            MIN_VERSION.2
+        );
+    }
 
     let lib_parent = lib_path.parent().unwrap_or(Path::new(".")).to_path_buf();
     println!("cargo:rustc-link-search=native={}", lib_parent.display());

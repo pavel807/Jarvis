@@ -20,8 +20,12 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-# Ветка/тег/коммит audio.cpp: v0.9.7 — GigaAM-v4 и стриминг OmniVoice.
-AUDIOCPP_REF="${AUDIOCPP_REF:-v0.9.7}"
+# Ветка/тег/коммит audio.cpp. По умолчанию — последний релизный тег:
+# GigaAM-v4 и стриминг OmniVoice нужны с v0.9.7, а новее — лучше.
+# Задать конкретную версию: AUDIOCPP_REF=v0.9.7 tools/build_audiocpp.sh
+if [[ -z "${AUDIOCPP_REF:-}" ]]; then
+  AUDIOCPP_REF="$("$SCRIPT_DIR/audiocpp_version.sh" --min v0.9.7)"
+fi
 # Куда ставить библиотеку.
 TOOLS_OUT="${TOOLS_OUT:-$REPO_ROOT/models/audiocpp}"
 # Платформа сборки: auto | macos | linux.
@@ -111,8 +115,11 @@ if [[ "$AUDIOCPP_PLATFORM" == "macos" ]]; then
   cp "$BUILD_DIR/bin/libaudiocpp.0.dylib" "$TOOLS_OUT/lib/libs/"
   cp "$BUILD_DIR/bin/libaudiocpp.dylib" "$TOOLS_OUT/lib/libs/"
   cp "$AUDIOCPP_SRC/include/audiocpp.h" "$TOOLS_OUT/lib/include/"
-  cp "$BUILD_DIR/bin/audiocpp_cli" "$TOOLS_OUT/"
-  cp "$BUILD_DIR/bin/audiocpp_gguf" "$TOOLS_OUT/"
+  # CLI audio.cpp — имя цели менялось между версиями; приложению он не
+  # нужен, копируем что есть.
+  for cli in "$BUILD_DIR"/bin/audiocpp_cli "$BUILD_DIR"/bin/audio-cli "$BUILD_DIR"/bin/audiocpp_gguf; do
+    [ -f "$cli" ] && cp "$cli" "$TOOLS_OUT/" || true
+  done
 else
   mkdir -p "$TOOLS_OUT/libs" "$TOOLS_OUT/include"
   cp "$BUILD_DIR/bin/libaudiocpp.0.1.0.so" "$TOOLS_OUT/libs/"

@@ -9,6 +9,8 @@ fn main() {
     let target = std::env::var("TARGET").unwrap_or_default();
     if target.contains("apple") {
         println!("cargo:rustc-link-arg=-Wl,-rpath,@loader_path");
+        // Упакованное приложение: библиотека в Contents/Resources.
+        println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../Resources");
     } else if target.contains("linux") {
         println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");
     }

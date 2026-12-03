@@ -28,6 +28,30 @@ pub(crate) mod test_support {
     pub(crate) static FS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 }
 
+/// Версия библиотеки audio.cpp: (ABI, версия сборки).
+///
+/// None — библиотека не подключена (сборка без TTS: AUDIOCPP_SKIP_LINK=1
+/// или платформа без готового ассета). Используется в проверке совместимости
+/// и в диагностике: какая библиотека реально лежит рядом с бинарником.
+pub fn audiocpp_version() -> Option<(u32, String)> {
+    #[cfg(audiocpp_linked)]
+    {
+        use std::ffi::CStr;
+        let abi = unsafe { audiocpp_ffi::audiocpp_abi_version() };
+        let build = unsafe {
+            let ptr = audiocpp_ffi::audiocpp_build_version();
+            if ptr.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(ptr).to_string_lossy().into_owned()
+            }
+        };
+        Some((abi, build))
+    }
+    #[cfg(not(audiocpp_linked))]
+    None
+}
+
 pub mod agent;
 pub mod applescript;
 pub mod asr;

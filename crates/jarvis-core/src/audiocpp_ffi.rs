@@ -77,6 +77,9 @@ pub type LogCallback = extern "C" fn(level: LogLevel, text: *const c_char, user_
 unsafe extern "C" {
     pub fn audiocpp_abi_version() -> u32;
 
+    /// Версия сборки самой библиотеки (напр. "0.9.7"). Статическая строка.
+    pub fn audiocpp_build_version() -> *const c_char;
+
     /// Направить логи библиотеки в колбэк вместо stderr.
     pub fn audiocpp_log_set(log_callback: Option<LogCallback>, user_data: *mut c_void);
 
