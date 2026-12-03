@@ -1,5 +1,5 @@
 //! Uzu-бэкенд LLM (движок Mirai, github.com/trymirai/uzu, MIT):
-//! только Apple Silicon, Metal из коробки, модели из каталога Mirai
+//! Metal на macOS, Vulkan/CPU на Windows и Linux, модели из каталога Mirai
 //! (свой формат, не GGUF). Подключается как cargo-зависимость — принцип
 //! «чистый Rust» не нарушается.
 //!
@@ -50,11 +50,19 @@ pub struct UzuEngine {
     model_id: String,
 }
 
+/// Домашний каталог так же, как его понимает uzu (`dirs::home_dir`):
+/// на Windows это `USERPROFILE` — переменной `HOME` там обычно нет.
+fn home_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
+}
+
 /// Каталог скачанной модели в кэше Mirai: ~/.cache/mirai/models/mirai/
 /// <имя-с-дефисами>/<hash>/config.json. Имя каталога — идентификатор
 /// модели с «:» → «-». Резолв по этому пути не ходит в сеть.
 fn mirai_cache_model_dir(uz_id: &str) -> Option<std::path::PathBuf> {
-    let home = std::env::var_os("HOME")?;
+    let home = home_dir()?;
     let dash_id = uz_id.replace(':', "-");
     let root = std::path::PathBuf::from(home)
         .join(".cache")
@@ -131,7 +139,7 @@ pub fn mirai_model_remove(name: &str) -> anyhow::Result<bool> {
     };
     let dash = uz_id.replace(':', "-");
     let mut removed = false;
-    if let Some(home) = std::env::var_os("HOME") {
+    if let Some(home) = home_dir() {
         let root = std::path::PathBuf::from(home)
             .join(".cache")
             .join("mirai")

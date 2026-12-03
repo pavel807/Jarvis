@@ -55,8 +55,9 @@ static GENERATION_PARAMS: std::sync::OnceLock<std::sync::RwLock<GenerationParams
 /// до старта загрузчика).
 static MODEL_NAME: std::sync::OnceLock<std::sync::RwLock<String>> = std::sync::OnceLock::new();
 
-/// Бэкенд LLM: "candle" (реализации на candle) или "uzu" (движок Mirai,
-/// только macOS). Обновляется из `settings.toml` до старта загрузчика.
+/// Бэкенд LLM: "candle" (реализации на candle) или "uzu" (движок Mirai:
+/// Metal на macOS, Vulkan/CPU на Windows и Linux). Обновляется из
+/// `settings.toml` до старта загрузчика.
 static BACKEND: std::sync::OnceLock<std::sync::RwLock<String>> = std::sync::OnceLock::new();
 
 fn default_backend() -> String {

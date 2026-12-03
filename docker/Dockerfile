@@ -25,18 +25,34 @@ ARG AUDIOCPP_MIN_VERSION=v0.9.7
 # База переопределяется, если Docker Hub недоступен: в CI/локально можно
 # подтянуть образ через зеркало и передать RUST_IMAGE=mirror.gcr.io/library/rust:1-slim-bookworm
 ARG RUST_IMAGE=rust:1-slim-bookworm
+# Slang SDK: uzu-engine на Linux/Windows включает Vulkan-бэкенд и компилирует
+# шейдеры Slang прямо в build.rs. Без SDK сборка падает с «SLANG_INCLUDE_DIR,
+# SLANG_DIR, or VULKAN_SDK must be set». Версия — как в CI самого uzu.
+ARG SLANG_VERSION=2026.22.1
 
 # ============================================================
 # Общий строительный образ: rust + минимум системных библиотек
 # ============================================================
 FROM ${RUST_IMAGE} AS builder-base
+ARG SLANG_VERSION
 RUN apt-get update && apt-get install -y --no-install-recommends \
         pkg-config build-essential file curl ca-certificates unzip cmake perl git \
         libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev \
         libfontconfig-dev libasound2-dev \
         libssl-dev \
-        clang llvm lld \
+        clang llvm lld libclang-dev \
     && rm -rf /var/lib/apt/lists/*
+# Slang SDK (компилятор шейдеров) — build-зависимость uzu-engine для Vulkan.
+# Готовый glibc-2.28-ассет совместим с Debian bookworm (glibc 2.36).
+RUN mkdir -p /opt/slang \
+    && curl -fsSL "https://github.com/shader-slang/slang/releases/download/v${SLANG_VERSION}/slang-${SLANG_VERSION}-linux-x86_64-glibc-2.28.tar.gz" \
+       | tar -xz -C /opt/slang \
+    && test -f /opt/slang/include/slang.h \
+    && test -f /opt/slang/lib/libslang.so
+ENV SLANG_DIR=/opt/slang
+# libslang.so нужна самому build-скрипту uzu-engine во время cargo build:
+# cargo запускает его как обычный бинарник и ищет .so через LD_LIBRARY_PATH.
+ENV LD_LIBRARY_PATH=/opt/slang/lib
 WORKDIR /src
 
 # Библиотека audio.cpp (C API) под linux-x64: собираем из исходников

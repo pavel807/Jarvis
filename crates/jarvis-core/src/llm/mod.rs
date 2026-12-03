@@ -4,8 +4,8 @@
 //! Два бэкенда за общим интерфейсом [`LlmEngine`]:
 //! - [`candle_backend`] — чистый candle (MiniCPM5-1B-ru, Qwen3.5-0.8B),
 //!   реализации архитектур свои, работает на любой платформе;
-//! - [`uzu_backend`] — движок Uzu (Mirai) на Metal, только macOS, модели
-//!   из каталога Mirai (Qwen3.5 0.8B–9B в 4/8-бит).
+//! - [`uzu_backend`] — движок Uzu (Mirai): Metal на macOS, Vulkan/CPU
+//!   на Windows и Linux, модели из каталога Mirai (Qwen3.5 0.8B–9B в 4/8-бит).
 //!
 //! Выбор — `llm_backend` в settings.toml (`"uzu"` | `"candle"`). Если uzu
 //! недоступен (нет сети для каталога, модель не скачалась) — автоматический
@@ -24,7 +24,9 @@ pub mod qwen35;
 pub mod sampler;
 pub mod streaming;
 pub mod template;
-#[cfg(target_os = "macos")]
+// uzu есть только на десктопных платформах: Metal на macOS, Vulkan/CPU
+// на Windows и Linux (см. target-зависимости в Cargo.toml). На iOS — нет.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub mod uzu_backend;
 
 use crate::events::{EventTx, JarvisEvent};
@@ -173,7 +175,7 @@ pub struct LlmEngine {
 
 enum Backend {
     Candle(Box<candle_backend::CandleEngine>),
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     Uzu(Box<uzu_backend::UzuEngine>),
     /// Облачная модель через OpenAI-совместимый API (Яндекс GPT и другие).
     Api(Box<api_backend::ApiEngine>),
@@ -317,7 +319,7 @@ impl LlmEngine {
                 on_sentence,
                 on_progress,
             ),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             Backend::Uzu(engine) => engine.generate_streaming_with_params(
                 system,
                 history,
@@ -698,8 +700,8 @@ fn after_marker(original: &str, markers: &[&str]) -> Option<String> {
 }
 
 /// Удаляет каталог модели по имени — те, что приложение само скачивает
-/// (candle-модели из релиза, OmniVoice, GigaAM и Mirai-каталог uzu
-/// на macOS). Пользовательские каталоги LLM (положенные в models/ руками)
+/// (candle-модели из релиза, OmniVoice, GigaAM и Mirai-каталог uzu).
+/// Пользовательские каталоги LLM (положенные в models/ руками)
 /// не трогаем.
 pub fn model_dir_remove(name: &str) -> Result<()> {
     let dir = match name {
@@ -708,9 +710,9 @@ pub fn model_dir_remove(name: &str) -> Result<()> {
         "qwen3.5-0.8b" | "gigaam" | "fastconformer" => crate::paths::models_dir().join(name),
         // OmniVoice лежит в отдельном каталоге omnivoice.
         "omnivoice" => crate::model_fetch::omnivoice_dir(),
-        // Mirai/uzu (macOS): кэш ~/.cache/mirai + локальная копия models/uzu.
-        // «qwen3.5-0.8b» — candle-модель, поймана первым arm'ом.
-        #[cfg(target_os = "macos")]
+        // Mirai/uzu (macOS/Windows/Linux): кэш ~/.cache/mirai + локальная
+        // копия models/uzu. «qwen3.5-0.8b» — candle-модель, поймана первым arm'ом.
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         other if crate::llm::uzu_backend::registry_id(other).is_some() => {
             if crate::llm::uzu_backend::mirai_model_remove(other)? {
                 return Ok(());

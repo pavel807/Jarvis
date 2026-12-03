@@ -140,6 +140,38 @@ jobs:
           Invoke-WebRequest -Uri "https://github.com/0xShug0/audio.cpp/releases/download/$env:AUDIOCPP_REF/$asset" -OutFile $zip
           Expand-Archive -Path $zip -DestinationPath $libDir -Force
           Get-ChildItem "$libDir\libs" | Select-Object -ExpandProperty Name
+      - name: Slang SDK (шейдеры uzu для Vulkan)
+        # uzu-engine на Windows включает Vulkan-бэкенд и компилирует шейдеры
+        # Slang в build.rs. Без SDK сборка падает с «SLANG_INCLUDE_DIR,
+        # SLANG_DIR, or VULKAN_SDK must be set». Версия — как в CI самого uzu.
+        shell: pwsh
+        run: |
+          $version = "2026.22.1"
+          $dir = Join-Path $env:GITHUB_WORKSPACE "out\slang"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $archive = Join-Path $env:GITHUB_WORKSPACE "slang.tar.gz"
+          Invoke-WebRequest -Uri "https://github.com/shader-slang/slang/releases/download/v$version/slang-$version-windows-x86_64.tar.gz" -OutFile $archive
+          tar -xzf $archive -C $dir
+          if (-not (Test-Path "$dir\include\slang.h")) { throw "Slang SDK не распаковался" }
+          "SLANG_DIR=$dir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          # slang.dll нужен самому build-скрипту uzu-engine в момент cargo build:
+          # загрузчик Windows ищет DLL в PATH.
+          Join-Path $dir "bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          Get-ChildItem "$dir\bin" | Select-Object -ExpandProperty Name
+      - name: libclang для bindgen
+        # shader-slang-sys генерирует FFI-биндинги через bindgen, а он грузит
+        # libclang. На windows-latest LLVM уже стоит, но путь не всегда в PATH.
+        shell: pwsh
+        run: |
+          $llvm = @("C:\Program Files\LLVM\bin", "C:\Program Files (x86)\LLVM\bin") |
+            Where-Object { Test-Path (Join-Path $_ "libclang.dll") } |
+            Select-Object -First 1
+          if (-not $llvm) {
+            choco install llvm --no-progress -y
+            $llvm = "C:\Program Files\LLVM\bin"
+          }
+          Write-Host "libclang: $llvm"
+          "LIBCLANG_PATH=$llvm" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Build (native, MSVC)
         env:
           AUDIOCPP_LIB_DIR: ${{ github.workspace }}\out\audiocpp
