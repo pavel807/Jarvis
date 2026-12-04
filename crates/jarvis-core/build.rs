@@ -3,12 +3,11 @@
 //!
 //! Откуда берётся библиотека:
 //! 1. `AUDIOCPP_LIB_DIR` — каталог с `libaudiocpp.{dylib,so}` / `audiocpp.dll`
-//!    (+ `audiocpp.lib` на Windows). Его задаёт Docker-сборка и CI;
+//!    (+ `audiocpp.lib` на Windows). Его задаёт CI-сборка;
 //! 2. иначе архив `audio-<ver>-lib-<платформа>-<бэкенд>` скачивается один раз
 //!    с релизов audio.cpp в `<репо>/models/audiocpp/lib/` и распаковывается;
-//! 3. на Linux ARM64 готового ассета нет — туда библиотеку собирает
-//!    Docker-стадия `audiocpp-arm64` (см. docker/Dockerfile) и передаёт
-//!    `AUDIOCPP_LIB_DIR`.
+//! 3. на Linux ARM64 готового ассета нет: там библиотеку собирают из
+//!    исходников (tools/build_audiocpp.sh) и передают `AUDIOCPP_LIB_DIR`.
 //!
 //! Разделяемая библиотека копируется рядом с бинарником (rpath
 //! `@loader_path` / `$ORIGIN`; на Windows DLL ищется рядом с exe), поэтому
@@ -178,7 +177,7 @@ fn asset_platform() -> Option<&'static str> {
         ("macos", "x86_64") => Some("macos-x64-metal"),
         ("linux", "x86_64") => Some("ubuntu-x64-cpu-portable"),
         ("windows", "x86_64") => Some("windows-x64-cpu-portable"),
-        // Linux ARM64: библиотеку собирает Docker (стадия audiocpp-arm64).
+        // Linux ARM64: готового ассета нет, библиотеку собирают из исходников.
         _ => None,
     }
 }

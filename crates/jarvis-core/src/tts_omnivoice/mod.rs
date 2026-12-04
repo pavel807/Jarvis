@@ -311,7 +311,7 @@ mod stub {
         pub fn load(_voice: &str) -> Result<Self> {
             bail!(
                 "Библиотека audio.cpp не влинкована в эту сборку. \
-                 Задай AUDIOCPP_LIB_DIR при сборке (см. docker/Dockerfile)"
+                 Задай AUDIOCPP_LIB_DIR при сборке (см. tools/build_audiocpp.sh)"
             )
         }
     }
