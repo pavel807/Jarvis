@@ -143,6 +143,17 @@ jobs:
       # mismatch». CI самого uzu собирает Windows со статическим CRT — так же
       # делает и весь cc-код в графе, включая bindgen-зависимости.
       RUSTFLAGS: -C target-feature=+crt-static
+      # Весь C++ в графе (cubecl-llvm, vk-mem, esaxx-rs) обязан использовать
+      # ту же CRT, что и Rust, иначе линковщик не находит старые имена
+      # функций: с /MD они импортируются как __imp_strdup и __imp_write, а в
+      # статической CRT таких импортов нет.
+      #
+      # cc сам выбирает /MD или /MT по CARGO_CFG_TARGET_FEATURE, но этот cfg
+      # не содержит crt-static: флаги из RUSTFLAGS в него не попадают.
+      # Флаги из окружения cc применяет последними, поэтому CFLAGS/CXXFLAGS
+      # перекрывают его выбор и задают /MT всему C++ в графе.
+      CFLAGS: /MT
+      CXXFLAGS: /MT
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
