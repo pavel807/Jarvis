@@ -341,6 +341,9 @@ jobs:
     needs: [linux-x64, windows-x64, macos]
     if: >-
       always() &&
+      needs.linux-x64.result == 'success' &&
+      needs.windows-x64.result == 'success' &&
+      needs.macos.result == 'success' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
       startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
