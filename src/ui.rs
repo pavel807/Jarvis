@@ -1389,6 +1389,10 @@ impl JarvisView {
                 "Загружаю модель".into(),
                 "Это может занять несколько секунд.".into(),
             ),
+            (true, "missing") => (
+                "Модель не скачана".into(),
+                "Откройте Настройки → Модели и нажмите «Скачать».".into(),
+            ),
             (true, "failed") => (
                 "Модель не загрузилась".into(),
                 "Откройте настройки, чтобы перезагрузить LLM.".into(),
@@ -4438,6 +4442,7 @@ fn llm_pill(status: &str, s: &Skin) -> (String, Hsla) {
     match status {
         "ready" => ("готов".into(), s.success),
         "loading" => ("загрузка".into(), s.amber),
+        "missing" => ("не скачана".into(), s.muted),
         "failed" => ("ошибка".into(), s.danger),
         other => (other.to_string(), s.muted),
     }

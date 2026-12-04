@@ -362,6 +362,11 @@ pub struct SharedLlmState {
     pub engine: Mutex<Option<LlmEngine>>,
     pub condvar: Condvar,
     pub failed: AtomicBool,
+    /// Выбранная локальная модель ещё не скачана. Это не ошибка загрузки:
+    /// приложение просто ждёт, пока пользователь нажмёт «Скачать».
+    /// Отдельный флаг нужен, чтобы не показывать красную ошибку и не
+    /// держать запросы в ожидании движка, которого не будет.
+    pub missing: AtomicBool,
     /// Поколение загрузчика: смена llm_backend/llm_model в настройках
     /// увеличивает счётчик — старый загрузчик (например, качающий модель
     /// uzu) видит устаревшее поколение и не записывает свой движок.
@@ -387,6 +392,7 @@ impl SharedLlmState {
             engine: Mutex::new(None),
             condvar: Condvar::new(),
             failed: AtomicBool::new(false),
+            missing: AtomicBool::new(false),
             generation: AtomicU64::new(1),
             active: Mutex::new(None),
             ready: AtomicBool::new(false),
@@ -443,7 +449,9 @@ fn percent_from_prompt(t: &str) -> Option<u8> {
 /// действием («проверь ключ»), а не общей «модель грузится». Базовые
 /// команды без нейросети работают в любом случае — об этом говорим явно.
 fn engine_unavailable_message(shared: &SharedLlm) -> &'static str {
-    if shared.failed.load(Ordering::SeqCst) {
+    if shared.missing.load(Ordering::SeqCst) {
+        "Модель не скачана. Открой Настройки → Модели и нажми «Скачать» — после загрузки я сразу подключусь."
+    } else if shared.failed.load(Ordering::SeqCst) {
         if config::backend() == "api" {
             "Облачная модель не запустилась: проверь ключ и настройки провайдера."
         } else {
@@ -455,16 +463,24 @@ fn engine_unavailable_message(shared: &SharedLlm) -> &'static str {
     }
 }
 
-/// Движок недоступен (failed или не дождались): события + голосовая реплика.
+/// Движок недоступен (failed, missing или не дождались): события + голосовая реплика.
 fn report_engine_unavailable(
     shared: &SharedLlm,
     events: &EventTx,
     audio_tx: &Sender<AudioMessage>,
 ) {
     let message = engine_unavailable_message(shared);
-    let _ = events.send(JarvisEvent::Error {
-        message: message.into(),
-    });
+    if shared.missing.load(Ordering::SeqCst) {
+        // «Ещё не скачано» — штатное состояние, а не ошибка: показываем
+        // обычную реплику, без красной плашки сбоя.
+        let _ = events.send(JarvisEvent::Reply {
+            text: message.into(),
+        });
+    } else {
+        let _ = events.send(JarvisEvent::Error {
+            message: message.into(),
+        });
+    }
     let _ = audio_tx.send(AudioMessage::SynthesizeAndPlay(message.into()));
 }
 
@@ -728,6 +744,22 @@ pub fn model_dir_remove(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Есть ли выбранная локальная модель на диске. Отсутствие весов — не
+/// ошибка загрузки: пользователь мог ещё не нажать «Скачать». Для uzu
+/// проверяем каталог в кэше Mirai, для candle — готовность Qwen3.5.
+/// MiniCPM5 умеет докачиваться сам, поэтому для него попытку не блокируем.
+fn local_model_present() -> bool {
+    match config::backend().as_str() {
+        "api" => true,
+        "uzu" => uzu_backend::mirai_model_dir_by_name(&config::model_name()).is_some(),
+        _ => {
+            let name = config::model_name();
+            name != qwen35::LOCAL_DIR_NAME
+                || crate::model_fetch::qwen35_ready(&crate::paths::models_dir().join(&name))
+        }
+    }
+}
+
 pub fn spawn_llm_loader(shared: &SharedLlm, events: &EventTx) {
     let shared = Arc::clone(shared);
     let events = events.clone();
@@ -737,6 +769,28 @@ pub fn spawn_llm_loader(shared: &SharedLlm, events: &EventTx) {
         let _ = events.send(JarvisEvent::LlmStatus {
             status: "loading".into(),
         });
+
+        // Модель не скачана — штатное состояние, а не сбой: не пугаем
+        // ошибкой и не держим запросы в ожидании движка, которого не будет.
+        // Пользователь нажмёт «Скачать» в Настройках → Модели.
+        if !local_model_present() {
+            if shared.generation.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            discard_engine(&shared);
+            shared.missing.store(true, Ordering::SeqCst);
+            shared.failed.store(false, Ordering::SeqCst);
+            shared.condvar.notify_all();
+            println!(
+                "ℹ️ Модель «{}» не скачана — загрузка отложена. Настройки → Модели → «Скачать»",
+                config::model_name()
+            );
+            let _ = events.send(JarvisEvent::LlmStatus {
+                status: "missing".into(),
+            });
+            return;
+        }
+        shared.missing.store(false, Ordering::SeqCst);
 
         let loaded = LlmEngine::load(&crate::paths::models_dir(), &events);
         if shared.generation.load(Ordering::SeqCst) != generation {
@@ -817,6 +871,7 @@ pub fn spawn_llm_loader(shared: &SharedLlm, events: &EventTx) {
 pub fn reload_llm(shared: &SharedLlm, events: &EventTx) {
     shared.generation.fetch_add(1, Ordering::SeqCst);
     shared.failed.store(false, Ordering::SeqCst);
+    shared.missing.store(false, Ordering::SeqCst);
     spawn_llm_loader(shared, events);
 }
 
@@ -828,12 +883,18 @@ fn wait_for_engine(
     let (guard, _) = shared
         .condvar
         .wait_timeout_while(guard, timeout, |engine| {
-            engine.is_none() && !shared.failed.load(Ordering::SeqCst)
+            engine.is_none()
+                && !shared.failed.load(Ordering::SeqCst)
+                && !shared.missing.load(Ordering::SeqCst)
         })
         .unwrap_or_else(|e| e.into_inner());
 
     if guard.is_none() {
-        eprintln!("❌ Не дождался готовности LLM за {:?}", timeout);
+        if shared.missing.load(Ordering::SeqCst) {
+            println!("ℹ️ Модель не скачана — жду загрузки из настроек");
+        } else {
+            eprintln!("❌ Не дождался готовности LLM за {:?}", timeout);
+        }
         None
     } else {
         Some(guard)
@@ -1230,9 +1291,10 @@ pub fn ask(
                 .collect()
         };
 
-        // Неудачная загрузка выбранного бэкенда — честный отказ сразу, без
-        // ожидания: слот пуст, ждать нечего, а реплика подскажет, что чинить.
-        if shared.failed.load(Ordering::SeqCst) {
+        // Неудачная загрузка выбранного бэкенда или ещё не скачанная
+        // модель — честный отказ сразу, без ожидания: слот пуст, ждать
+        // нечего, а реплика подскажет, что делать.
+        if shared.failed.load(Ordering::SeqCst) || shared.missing.load(Ordering::SeqCst) {
             report_engine_unavailable(&shared, &events, &audio_tx);
             return;
         }
@@ -2059,10 +2121,11 @@ fn run_action(
     for step in 1..=max_steps {
         let mut used_prefill: Option<&'static str> = None;
         let generated = {
-            // Неудачная загрузка выбранного бэкенда — честный отказ и в
-            // агентном цикле: без проверки цикл уводил бы вопрос в старый
-            // движок из слота, игнорируя выбор пользователя.
-            if shared.failed.load(Ordering::SeqCst) {
+            // Неудачная загрузка выбранного бэкенда (или ещё не скачанная
+            // модель) — честный отказ и в агентном цикле: без проверки цикл
+            // уводил бы вопрос в старый движок из слота, игнорируя выбор
+            // пользователя.
+            if shared.failed.load(Ordering::SeqCst) || shared.missing.load(Ordering::SeqCst) {
                 report_engine_unavailable(shared, &events, &audio_tx);
                 return;
             }

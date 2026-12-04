@@ -117,7 +117,10 @@ impl Shared {
     }
 
     fn llm_status(&self) -> String {
-        if self.shared_llm.failed.load(Ordering::SeqCst) {
+        if self.shared_llm.missing.load(Ordering::SeqCst) {
+            // Модель ещё не скачана — это не ошибка, показываем мягкий статус.
+            "missing".into()
+        } else if self.shared_llm.failed.load(Ordering::SeqCst) {
             "failed".into()
         } else if self.shared_llm.ready.load(Ordering::SeqCst) {
             // Готовность читаем по атомарному флагу, а НЕ по мьютексу
@@ -621,7 +624,14 @@ impl Logic {
             }
             JarvisEvent::LlmStatus { status } => {
                 self.processing = status == "thinking";
-                self.push_log(false, format!("Модель: {status}"));
+                let human = match status.as_str() {
+                    "ready" => "готова",
+                    "loading" => "загружается",
+                    "missing" => "не скачана",
+                    "failed" => "ошибка загрузки",
+                    other => other,
+                };
+                self.push_log(false, format!("Модель: {human}"));
             }
             JarvisEvent::CommandMatched { name } => {
                 self.matched_command = name.clone();
