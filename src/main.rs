@@ -114,6 +114,49 @@ fn register_actions(cx: &mut App) {
 }
 
 // ===========================================================================
+// Crash-лог
+// ===========================================================================
+
+/// Поставить обработчик паники, который пишет причину в файл.
+///
+/// На Windows собранное приложение работает как GUI-подсистема
+/// (`windows_subsystem = "windows"`), а профиль release включает
+/// `panic = "abort"`. Вместе это значит: любая паника убивает процесс без
+/// единого слова — ни окна, ни консоли, ни кода возврата. Пользователь видит
+/// «ничего не открылось» и не знает, что случилось.
+///
+/// Файл лога рядом с данными приложения (`%APPDATA%\\Jarvis\\crash.log`
+/// на Windows) переживает падение: текст пишется до `abort`.
+fn install_crash_log() {
+    let path = paths::app_data_dir().join("crash.log");
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write as _;
+        let mut text = String::new();
+        text.push_str(&format!(
+            "--- Джарвис упал: {}\\n",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        ));
+        text.push_str(&format!("{info}\\n"));
+        // Каталог данных может ещё не существовать — создаём.
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = file.write_all(text.as_bytes());
+        }
+        // В консоль тоже дублируем: на macOS/Linux это единственный след.
+        eprintln!("{text}");
+    }));
+}
+
+// ===========================================================================
 // Bootstrap окружения — порт Tauri `run()`
 // ===========================================================================
 
@@ -135,6 +178,8 @@ fn set_agent_cwd() {
 
 fn main() {
     init_tuning();
+    // Crash-лог: на Windows паника иначе невидима (panic=abort + GUI-подсистема).
+    install_crash_log();
     // Логи audio.cpp (в том числе Metal-бэкенд) — в нашу консоль, а не в stderr.
     jarvis_core::audiocpp_log::install();
     // Корень данных выбираем до прогрева и чтения конфигов: запуск из
