@@ -24,8 +24,11 @@ open = "5.4.2"
 # Бэкенд wgpu (CubeCL): одинаково работает на Metal (macOS), Vulkan и
 # DX12 (Windows/Linux). Фича fusion включает kernel fusion — слияние
 # элементарных операций в один скомпилированный ядерный проход.
-# Фича cpu даёт запасной бэкенд, когда GPU недоступен.
-burn = { version = "0.22", default-features = false, features = ["std", "wgpu", "fusion", "cpu"] }
+# Фича cpu намеренно НЕ включена: она тянет за собой cubecl-cpu с
+# prebuilt-библиотекой LLVM, собранной под динамическую CRT (/MD), — на
+# Windows линковка падала с LNK2038. На выбор устройства это не влияет:
+# burn выбирает wgpu первым, а CPU-ветка и так была недостижимой.
+burn = { version = "0.22", default-features = false, features = ["std", "wgpu", "fusion"] }
 # Чтение safetensors-весов вручную (burn-store завязан на Module/Record,
 # а модели здесь рукописные) + mmap, чтобы не читать 1.7 ГБ в RAM.
 memmap2 = "0.9"

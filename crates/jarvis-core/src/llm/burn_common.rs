@@ -2,9 +2,11 @@
 //!
 //! Здесь три вещи, общие для всех архитектур:
 //!
-//! 1. **Устройство.** burn сам выбирает лучший доступный backend (GPU раньше
-//!    CPU), поэтому достаточно `Device::default()`; на случай, когда GPU
-//!    нет или он не инициализируется, у бэкенда есть запасной CPU-режим.
+//! 1. **Устройство.** Единственный backend — wgpu (Metal на macOS, Vulkan и
+//!    DX12 на Windows и Linux), поэтому достаточно `Device::default()`:
+//!    burn выбирает его первым. CPU-бэкенд не включён намеренно (он тянет
+//!    prebuilt-LLVM под динамическую CRT и ломает линковку на Windows),
+//!    а без GPU остаются бэкенд uzu и облачное API.
 //! 2. **Чтение весов.** `burn::store` завязан на систему Module/Record, а
 //!    модели здесь рукописные, поэтому safetensors читаем сами: первые 8 байт
 //!    файла — длина JSON-заголовка, дальше заголовок, дальше сами данные.
@@ -31,10 +33,12 @@ pub type DType = burn::tensor::DType;
 /// укладываются в 8k токенов.
 pub const ROPE_TABLE_MAX_SEQ: usize = 8192;
 
-/// Устройство для инференса: GPU (wgpu → Metal/Vulkan/DX12) либо CPU.
+/// Устройство для инференса: GPU через wgpu (Metal/Vulkan/DX12).
 ///
-/// `Device::default()` в burn выбирает лучший доступный backend (сначала
-/// GPU, потом CPU) и падать не может: CPU-режим включён фичей `cpu`.
+/// `Device::default()` в burn выбирает лучший доступный backend, а wgpu
+/// в списке первый — значит это GPU. CPU-фича у burn не включена: она
+/// тянет cubecl-cpu с prebuilt-LLVM под динамическую CRT, и на Windows
+/// линковка падала с LNK2038. Без GPU остаются бэкенд uzu и облако.
 pub fn pick_device() -> Device {
     let device = Device::default();
     println!("✅ LLM: устройство burn {device:?}");
