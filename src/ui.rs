@@ -25,7 +25,7 @@ use gpui_kit::{
 use crate::core3d;
 use crate::icons::Icon as AppIcon;
 use crate::key_button::{KeyButton, Variant as KeyVariant};
-use crate::logic::{Logic, ModelCard, Role as TurnRole, Status, TaskRow, Turn};
+use crate::logic::{Logic, ModelCard, Role as TurnRole, Status, TaskRow, Turn, Tuning};
 use crate::scene::Scene;
 use crate::shader_sprite;
 use crate::theme::Theme as Tokens;
@@ -218,6 +218,31 @@ impl Sheet {
             _ => AppIcon::Config,
         }
     }
+}
+
+/// «Тонкие» настройки, которые правятся прямо в листе «Настройки».
+///
+/// Раньше всё это лежало только в `settings.toml`, и чтобы поставить
+/// галочку, нужно было открыть терминал и редактор. Теперь те же
+/// значения доступны из приложения.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TuneKey {
+    /// Озвучивать ответы.
+    SpeakAnswers,
+    /// Фильтр говорящего.
+    SpeakerFilter,
+    /// Разрешить shell-команды.
+    AllowShell,
+    /// Выполнять команды из Telegram-чатов.
+    TelegramExecute,
+    /// Скорость речи.
+    TtsSpeed,
+    /// Шагов генерации голоса.
+    TtsSteps,
+    /// Температура ответа.
+    Temperature,
+    /// Потолок длины ответа.
+    MaxTokens,
 }
 
 /// Группа моделей в листе «Модели». Qwen3.5 — семейство, и его модели
@@ -545,6 +570,10 @@ pub struct JarvisView {
     setup_step: SetupStep,
     /// Поле имени ассистента на стартовом экране.
     name_state: Entity<InputState>,
+    /// Поля тонких настроек: город для погоды и Telegram.
+    tune_city_state: Entity<InputState>,
+    telegram_token_state: Entity<InputState>,
+    telegram_chats_state: Entity<InputState>,
     _boot: Task<()>,
     _pump: Task<()>,
     _micro: Task<()>,
@@ -626,6 +655,25 @@ impl JarvisView {
         // Модель — из списка провайдера: список приходит ответом /models,
         // а пока он не пришёл, выбор пустой (имя из настроек показываем
         // подписью поля).
+
+        // Поля тонких настроек: город для погоды и Telegram. Значения
+        // берём из сохранённых — поля показывают то, что сохранено.
+        let tuning = logic.read_with(cx, |l, _| l.tuning());
+        let tune_city_state = cx.new(|cx| {
+            InputState::new(&mut *window, cx)
+                .placeholder("Москва")
+                .default_value(tuning.weather_city)
+        });
+        let telegram_token_state = cx.new(|cx| {
+            InputState::new(&mut *window, cx)
+                .placeholder("Токен бота от @BotFather")
+                .default_value(tuning.telegram_token)
+        });
+        let telegram_chats_state = cx.new(|cx| {
+            InputState::new(&mut *window, cx)
+                .placeholder("123456789, -1001234567890")
+                .default_value(tuning.telegram_chats)
+        });
 
         let pump_logic = logic.clone();
         let pump = cx.spawn(async move |this, cx| {
@@ -835,6 +883,9 @@ impl JarvisView {
             first_run,
             setup_step: SetupStep::Name,
             name_state,
+            tune_city_state,
+            telegram_token_state,
+            telegram_chats_state,
             _boot: boot,
             _pump: pump,
             _micro: Task::ready(()),
@@ -3465,7 +3516,7 @@ impl JarvisView {
                     let s = skin(cx.theme());
                     let mut list = v_flex().w_full().gap(px(8.));
                     // Все модели мозга из каталога — и uzu (Metal на macOS,
-                    // CPU/Vulkan на Windows и Linux), и candle.
+                    // CPU/Vulkan на Windows и Linux), и burn.
                     for model in jarvis_core::llm::catalog::MODELS {
                         let note = format!(
                             "Мозг (LLM) · {} · ~{}",
@@ -3515,6 +3566,275 @@ impl JarvisView {
         });
     }
     // ── Настройки ───────────────────────────────────────────────────────
+
+    // ── Тонкие настройки ────────────────────────────────────────────────
+
+    /// Текущее значение настройки — в том виде, в каком оно показано.
+    fn tune_value(key: TuneKey, tuning: &Tuning) -> String {
+        match key {
+            TuneKey::TtsSpeed => format!("{:.1}×", tuning.tts_speed),
+            TuneKey::TtsSteps => tuning.tts_inference_steps.to_string(),
+            TuneKey::Temperature => format!("{:.1}", tuning.llm_temperature),
+            TuneKey::MaxTokens => tuning.llm_max_tokens.to_string(),
+            _ => {
+                if Self::tune_on(key, tuning) {
+                    "вкл".to_string()
+                } else {
+                    "выкл".to_string()
+                }
+            }
+        }
+    }
+
+    /// Включён ли переключатель.
+    fn tune_on(key: TuneKey, tuning: &Tuning) -> bool {
+        match key {
+            TuneKey::SpeakAnswers => tuning.tts_speak_answers,
+            TuneKey::SpeakerFilter => tuning.speaker_filter,
+            TuneKey::AllowShell => tuning.allow_shell,
+            TuneKey::TelegramExecute => tuning.telegram_execute,
+            _ => false,
+        }
+    }
+
+    /// Применить изменение настройки.
+    ///
+    /// `up` — для чисел «больше», для переключателей новое состояние.
+    /// Новое значение считается от сохранённого, а не от нарисованного:
+    /// так шаг всегда отталкивается от того, что действительно лежит в
+    /// настройках.
+    fn apply_tune(&mut self, key: TuneKey, up: bool, cx: &mut Context<Self>) {
+        let tuning = self.logic.read_with(cx, |l, _| l.tuning());
+        match key {
+            TuneKey::SpeakAnswers => {
+                self.logic.update(cx, |l, _| l.set_tts_speak_answers(up));
+            }
+            TuneKey::SpeakerFilter => {
+                self.logic.update(cx, |l, _| l.set_speaker_filter(up));
+            }
+            TuneKey::AllowShell => {
+                self.logic.update(cx, |l, _| l.set_allow_shell(up));
+            }
+            TuneKey::TelegramExecute => {
+                self.logic.update(cx, |l, _| l.set_telegram_execute(up));
+            }
+            TuneKey::TtsSpeed => {
+                let next = if up {
+                    tuning.tts_speed + 0.1
+                } else {
+                    tuning.tts_speed - 0.1
+                };
+                self.logic.update(cx, |l, _| l.set_tts_speed(next));
+            }
+            TuneKey::TtsSteps => {
+                let next = if up {
+                    tuning.tts_inference_steps + 1
+                } else {
+                    tuning.tts_inference_steps.saturating_sub(1)
+                };
+                self.logic.update(cx, |l, _| l.set_tts_inference_steps(next));
+            }
+            TuneKey::Temperature => {
+                let next = if up {
+                    tuning.llm_temperature + 0.1
+                } else {
+                    tuning.llm_temperature - 0.1
+                };
+                self.logic.update(cx, |l, _| l.set_llm_temperature(next));
+            }
+            TuneKey::MaxTokens => {
+                let next = if up {
+                    tuning.llm_max_tokens + 128
+                } else {
+                    tuning.llm_max_tokens.saturating_sub(128)
+                };
+                self.logic.update(cx, |l, _| l.set_llm_max_tokens(next));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Строка настройки: подпись слева, значение и управление справа.
+    ///
+    /// Для чисел — «−» и «+», для переключателей — одна кнопка.
+    fn render_tune_row(
+        &self,
+        key: TuneKey,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let s = self.skin(cx);
+        let tuning = self.logic.read_with(cx, |l, _| l.tuning());
+        let numeric = matches!(
+            key,
+            TuneKey::TtsSpeed | TuneKey::TtsSteps | TuneKey::Temperature | TuneKey::MaxTokens
+        );
+        let value = Self::tune_value(key, &tuning);
+
+        let control: AnyElement = if numeric {
+            let minus = ghost_button(SharedString::from(format!("tune-{key:?}-minus")), &s)
+                .small()
+                .label("−")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.apply_tune(key, false, cx);
+                }));
+            let plus = ghost_button(SharedString::from(format!("tune-{key:?}-plus")), &s)
+                .small()
+                .label("+")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.apply_tune(key, true, cx);
+                }));
+            h_flex()
+                .gap(px(6.))
+                .child(minus)
+                .child(
+                    div()
+                        .font_family(Tokens::MONO)
+                        .text_size(px(10.))
+                        .text_color(s.secondary)
+                        .child(value),
+                )
+                .child(plus)
+                .into_any_element()
+        } else {
+            let on = Self::tune_on(key, &tuning);
+            let button = if on {
+                accent_button(SharedString::from(format!("tune-{key:?}-switch")), &s)
+                    .small()
+                    .label("вкл")
+            } else {
+                ghost_button(SharedString::from(format!("tune-{key:?}-switch")), &s)
+                    .small()
+                    .label("выкл")
+            }
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.apply_tune(key, !on, cx);
+            }));
+            button.into_any_element()
+        };
+
+        h_flex()
+            .w_full()
+            .justify_between()
+            .gap(px(8.))
+            .child(
+                div()
+                    .font_family(Tokens::MONO)
+                    .text_size(px(9.))
+                    .text_color(s.muted)
+                    .child(label),
+            )
+            .child(control)
+            .into_any_element()
+    }
+
+    /// Блок «Параметры»: всё, что раньше менялось только в settings.toml.
+    fn render_tuning_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.skin(cx);
+        let save_city = ghost_button("tune-city-save", &s)
+            .small()
+            .label("Сохранить")
+            .on_click(cx.listener(|this, _, _, cx| {
+                let city = this.tune_city_state.read(cx).value().to_string();
+                this.logic.update(cx, |l, _| l.set_weather_city(&city));
+                cx.notify();
+            }));
+        v_flex()
+            .w_full()
+            .gap(px(6.))
+            .child(self.render_tune_row(
+                TuneKey::SpeakAnswers,
+                "Озвучивать ответы",
+                cx,
+            ))
+            .child(self.render_tune_row(TuneKey::TtsSpeed, "Скорость речи", cx))
+            .child(self.render_tune_row(
+                TuneKey::TtsSteps,
+                "Шагов генерации голоса",
+                cx,
+            ))
+            .child(self.render_tune_row(
+                TuneKey::Temperature,
+                "Температура ответа",
+                cx,
+            ))
+            .child(self.render_tune_row(
+                TuneKey::MaxTokens,
+                "Длина ответа (токенов)",
+                cx,
+            ))
+            .child(self.render_tune_row(
+                TuneKey::SpeakerFilter,
+                "Фильтр говорящего",
+                cx,
+            ))
+            .child(self.render_tune_row(
+                TuneKey::AllowShell,
+                "Разрешить shell-команды",
+                cx,
+            ))
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .font_family(Tokens::MONO)
+                            .text_size(px(9.))
+                            .text_color(s.muted)
+                            .child("Город для погоды"),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap(px(6.))
+                            .child(
+                                Input::new(&self.tune_city_state)
+                                    .w_full()
+                                    .small()
+                                    .aria_label("Город для погоды"),
+                            )
+                            .child(save_city),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Блок «Telegram»: токен бота, разрешённые чаты и право команд.
+    fn render_telegram_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.skin(cx);
+        let save = accent_button("telegram-save", &s)
+            .small()
+            .label("Сохранить")
+            .on_click(cx.listener(|this, _, _, cx| {
+                let token = this.telegram_token_state.read(cx).value().to_string();
+                let chats = this.telegram_chats_state.read(cx).value().to_string();
+                this.logic.update(cx, |l, _| l.save_telegram(token, chats));
+                cx.notify();
+            }));
+        let hint = div()
+            .font_family(Tokens::MONO)
+            .text_size(px(9.))
+            .text_color(s.faint)
+            .child("Токен и список чатов читаются при старте: после сохранения перезапусти приложение. Право на команды действует сразу.");
+        v_flex()
+            .w_full()
+            .gap(px(6.))
+            .child(self.render_tune_row(
+                TuneKey::TelegramExecute,
+                "Выполнять команды из чатов",
+                cx,
+            ))
+            .child(self.render_api_field("Токен бота", &self.telegram_token_state, cx))
+            .child(self.render_api_field(
+                "Чаты (через запятую)",
+                &self.telegram_chats_state,
+                cx,
+            ))
+            .child(h_flex().justify_end().child(save))
+            .child(hint)
+            .into_any_element()
+    }
 
     fn render_settings_body(&self, snap: &VoiceSnapshot, cx: &mut Context<Self>) -> AnyElement {
         let s = self.skin(cx);
@@ -3662,6 +3982,10 @@ impl JarvisView {
             .child(section_title("ФРАЗА АКТИВАЦИИ", &s))
             .child(wake_row)
             .child(wake_hint)
+            .child(section_title("ПАРАМЕТРЫ", &s))
+            .child(self.render_tuning_section(cx))
+            .child(section_title("TELEGRAM", &s))
+            .child(self.render_telegram_section(cx))
             .child(section_title("КАТАЛОГ", &s))
             .child(catalog)
             .child(section_title("ДЕЙСТВИЯ", &s))

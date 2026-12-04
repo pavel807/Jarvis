@@ -190,6 +190,56 @@ pub struct ChoiceOptionRow {
     pub label: String,
 }
 
+/// «Тонкие» настройки, которые правятся прямо в интерфейсе.
+///
+/// Раньше всё это лежало только в `settings.toml` и менялось руками в
+/// редакторе — то есть ради одной галочки нужно было открыть терминал.
+/// Теперь те же значения правятся в листе «Настройки».
+#[derive(Clone, Default)]
+pub struct Tuning {
+    /// Озвучивать ли ответы голосом.
+    pub tts_speak_answers: bool,
+    /// Скорость речи.
+    pub tts_speed: f32,
+    /// Шагов генерации голоса.
+    pub tts_inference_steps: u32,
+    /// Температура ответа модели.
+    pub llm_temperature: f64,
+    /// Потолок длины ответа в токенах.
+    pub llm_max_tokens: usize,
+    /// Фильтр говорящего: реакция только на твой голос.
+    pub speaker_filter: bool,
+    /// Разрешено ли выполнять shell-команды.
+    pub allow_shell: bool,
+    /// Город для запросов погоды.
+    pub weather_city: String,
+    /// Токен Telegram-бота.
+    pub telegram_token: String,
+    /// Разрешённые чаты Telegram (через запятую).
+    pub telegram_chats: String,
+    /// Выполнять ли команды из Telegram-чатов.
+    pub telegram_execute: bool,
+}
+
+impl std::fmt::Debug for Tuning {
+    /// Токен Telegram-бота — секрет: в отладочном выводе его быть не должно.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tuning")
+            .field("tts_speak_answers", &self.tts_speak_answers)
+            .field("tts_speed", &self.tts_speed)
+            .field("tts_inference_steps", &self.tts_inference_steps)
+            .field("llm_temperature", &self.llm_temperature)
+            .field("llm_max_tokens", &self.llm_max_tokens)
+            .field("speaker_filter", &self.speaker_filter)
+            .field("allow_shell", &self.allow_shell)
+            .field("weather_city", &self.weather_city)
+            .field("telegram_token", &"***")
+            .field("telegram_chats", &self.telegram_chats)
+            .field("telegram_execute", &self.telegram_execute)
+            .finish()
+    }
+}
+
 /// Снимок статуса для статус-бара (порт Tauri-команды `status`).
 #[derive(Clone, PartialEq)]
 pub struct Status {
@@ -1033,12 +1083,12 @@ impl Logic {
         let mut out = Vec::new();
 
         // Все модели из каталога — их видно в меню и можно скачать:
-        // candle (safetensors в models/) и uzu (веса в кэше Mirai).
+        // burn (safetensors в models/) и uzu (веса в кэше Mirai).
         // Список один для всех платформ: различается лишь то, на чём
         // считает выбранный рантайм.
         for model in jarvis_core::llm::catalog::MODELS {
             let (installed, size_mb) = match model.runtime {
-                jarvis_core::llm::catalog::Runtime::Candle => {
+                jarvis_core::llm::catalog::Runtime::Burn => {
                     let dir = models_dir.join(model.name);
                     let ready = jarvis_core::model_fetch::qwen35_ready(&dir);
                     (ready, ready.then(|| dir_size_mb(&dir)))
@@ -1117,6 +1167,106 @@ impl Logic {
             name.to_string()
         };
         self.save_settings(s);
+    }
+
+    /// Снимок «тонких» настроек для интерфейса.
+    pub fn tuning(&self) -> Tuning {
+        let s = self
+            .shared
+            .settings
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        Tuning {
+            tts_speak_answers: s.tts_speak_answers,
+            tts_speed: s.tts_speed,
+            tts_inference_steps: s.tts_inference_steps,
+            llm_temperature: s.llm_temperature,
+            llm_max_tokens: s.llm_max_tokens,
+            speaker_filter: s.speaker_filter,
+            allow_shell: s.allow_shell,
+            weather_city: s.weather_city.clone(),
+            telegram_token: s.telegram_bot_token.clone(),
+            telegram_chats: s.telegram_chat_ids.clone(),
+            telegram_execute: s.telegram_execute,
+        }
+    }
+
+    /// Применить одну правку к настройкам: прочитать, изменить, сохранить.
+    ///
+    /// Через `save_settings`, а не через запись файла напрямую: смена
+    /// детектора, облака и модели применяется «на горячую», и обычные
+    /// настройки должны вести себя так же.
+    fn tune<F: FnOnce(&mut Settings)>(&mut self, f: F) {
+        let mut s = self
+            .shared
+            .settings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        f(&mut s);
+        self.save_settings(s);
+    }
+
+    /// Озвучивать ли ответы голосом.
+    pub fn set_tts_speak_answers(&mut self, on: bool) {
+        self.tune(|s| s.tts_speak_answers = on);
+    }
+
+    /// Скорость речи (0.5…2.0).
+    pub fn set_tts_speed(&mut self, value: f32) {
+        self.tune(|s| s.tts_speed = value.clamp(0.5, 2.0));
+    }
+
+    /// Шагов генерации голоса (1…30).
+    pub fn set_tts_inference_steps(&mut self, value: u32) {
+        self.tune(|s| s.tts_inference_steps = value.clamp(1, 30));
+    }
+
+    /// Температура ответа модели (0.0…2.0).
+    pub fn set_llm_temperature(&mut self, value: f64) {
+        self.tune(|s| s.llm_temperature = value.clamp(0.0, 2.0));
+    }
+
+    /// Потолок длины ответа в токенах (64…8192).
+    pub fn set_llm_max_tokens(&mut self, value: usize) {
+        self.tune(|s| s.llm_max_tokens = value.clamp(64, 8192));
+    }
+
+    /// Фильтр говорящего: реакция только на твой голос.
+    pub fn set_speaker_filter(&mut self, on: bool) {
+        self.tune(|s| s.speaker_filter = on);
+    }
+
+    /// Разрешено ли выполнять shell-команды.
+    pub fn set_allow_shell(&mut self, on: bool) {
+        self.tune(|s| s.allow_shell = on);
+    }
+
+    /// Город для запросов погоды.
+    pub fn set_weather_city(&mut self, city: &str) {
+        let city = city.trim().to_string();
+        self.tune(|s| s.weather_city = city);
+    }
+
+    /// Telegram: токен бота и список разрешённых чатов.
+    ///
+    /// Токен — секрет: в лог он не попадает (пишется только «Настройки
+    /// сохранены»), а `Debug` у [`Tuning`] его не показывает.
+    pub fn save_telegram(&mut self, token: String, chats: String) {
+        let token = token.trim().to_string();
+        let chats = chats.trim().to_string();
+        self.tune(|s| {
+            s.telegram_bot_token = token;
+            s.telegram_chat_ids = chats;
+        });
+    }
+
+    /// Право выполнять команды из Telegram-чатов.
+    ///
+    /// Читается на каждое сообщение, поэтому действует сразу, без
+    /// перезапуска приложения.
+    pub fn set_telegram_execute(&mut self, on: bool) {
+        self.tune(|s| s.telegram_execute = on);
     }
 
     /// Параметры облачного провайдера: (пресет, адрес, ключ, модель).
@@ -1224,7 +1374,7 @@ impl Logic {
     /// Явная загрузка модели по решению пользователя. Прогресс уходит в
     /// интерфейс событиями DownloadProgress (порт `llm_download_model`).
     pub fn download_llm_model(&mut self, name: &str) {
-        // Скачиваются все модели каталога: candle-веса из релиза
+        // Скачиваются все модели каталога: burn-веса из релиза
         // jarvis-models и uzu-модели из каталога Mirai.
         let Some(model) = jarvis_core::llm::catalog::model_by_name(name) else {
             self.push_log(
@@ -1260,8 +1410,8 @@ impl Logic {
                 }
             };
             let result = match runtime {
-                jarvis_core::llm::catalog::Runtime::Candle => {
-                    jarvis_core::model_fetch::ensure_candle_model_with_progress(
+                jarvis_core::llm::catalog::Runtime::Burn => {
+                    jarvis_core::model_fetch::ensure_burn_model_with_progress(
                         &paths::models_dir().join(&name),
                         &name,
                         &mut report,
@@ -1284,7 +1434,7 @@ impl Logic {
                     // Скачанная модель становится активной: иначе движок
                     // продолжил бы грузить прежнюю (которой нет) и падал
                     // с «не скачана». Рантайм — по каталогу: uzu-модель
-                    // считается движком Mirai, candle — своими весами.
+                    // считается движком Mirai, burn — своими весами.
                     let runtime_id = jarvis_core::llm::catalog::model_by_name(&name)
                         .map(|m| m.runtime.id())
                         .unwrap_or_else(|| jarvis_core::llm::config::local_backend());
