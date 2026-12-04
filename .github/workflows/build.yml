@@ -181,7 +181,10 @@ jobs:
       - name: Build (native, MSVC)
         env:
           AUDIOCPP_LIB_DIR: ${{ github.workspace }}\out\audiocpp
-        run: cargo build --release --target x86_64-pc-windows-msvc -p jarvis-cli
+        # jarvis — GUI (gpui-kit), jarvis-cli — headless-режим. В релизный
+        # архив должны попасть оба: раньше собирался только CLI, и на Windows
+        # пользователь видел терминал вместо окна.
+        run: cargo build --release --target x86_64-pc-windows-msvc -p jarvis -p jarvis-cli
       - name: Проверка совместимости audio.cpp
         shell: pwsh
         env:
@@ -196,6 +199,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path out\windows-x64 | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\jarvis.exe out\windows-x64\
           Copy-Item target\x86_64-pc-windows-msvc\release\jarvis-cli.exe out\windows-x64\
           # Библиотека audio.cpp и её зависимости (ggml-*.dll, рантайм MSVC) —
           # рядом с exe: загрузчик ищет их в каталоге приложения.
