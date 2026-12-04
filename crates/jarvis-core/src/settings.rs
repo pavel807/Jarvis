@@ -68,11 +68,12 @@ pub struct Settings {
 
     // --- LLM ---
     /// Бэкенд LLM: "uzu" — движок Mirai на Metal (только macOS, модель
-    /// скачивается сама) или "candle" — собственные реализации на candle.
-    /// Применяется при следующем запуске движка.
+    /// скачивается сама) или "burn" — своя реализация на burn 0.22
+    /// (CubeCL + kernel fusion). Старое имя "candle" принимается как
+    /// алиас "burn". Применяется при следующем запуске движка.
     pub llm_backend: String,
     /// Каталог модели LLM внутри `models/`: "qwen3.5-0.8b" (гибрид
-    /// Gated DeltaNet + attention, ~1.7 ГБ BF16) или "minicpm5-1b-ru".
+    /// Gated DeltaNet + attention, ~1.7 ГБ BF16).
     /// Для бэкенда uzu — имя из каталога Mirai: "qwen3.5-2b-mirai-m"
     /// (4-бит), "qwen3.5-2b-mirai-l" (8-бит) и т.д.
     /// Применяется при следующем запуске движка.
@@ -211,10 +212,10 @@ impl Default for Settings {
             llm_backend: if cfg!(target_os = "macos") {
                 "uzu".to_string()
             } else {
-                "candle".to_string()
+                "burn".to_string()
             },
             // Модель по умолчанию — родная для бэкенда: uzu живёт в каталоге
-            // Mirai (macOS), candle качается из релиза jarvis-models и на
+            // Mirai (macOS), burn качается из релиза jarvis-models и на
             // Linux выбран по умолчанию.
             #[cfg(target_os = "macos")]
             llm_model: {
@@ -276,6 +277,12 @@ impl Settings {
     /// Silero-дикторы остались от удалённого движка — ZONOS3 не знает
     /// таких голосов, имя становится «jarvis» (эмбеддинг клона).
     fn migrate(&mut self) {
+        // Рантайм локального LLM переехал с candle на burn (CubeCL + kernel
+        // fusion). Старое имя в settings.toml приводим к новому — иначе в
+        // интерфейсе так и осталось бы «candle», а работать было бы burn.
+        if self.llm_backend == "candle" {
+            self.llm_backend = "burn".to_string();
+        }
         // Голос не переключается: Джарвис всегда говорит голосом «jarvis».
         // В файле настроек может остаться старое имя (или чужое) — приводим
         // к единственному рабочему.
@@ -450,7 +457,7 @@ mod tests {
         #[cfg(target_os = "ios")]
         {
             // Локальные модели на телефон не собираются — qwen35 недоступен.
-            assert_eq!(s.llm_backend, "candle");
+            assert_eq!(s.llm_backend, "burn");
         }
         #[cfg(not(target_os = "ios"))]
         {
@@ -458,7 +465,7 @@ mod tests {
                 assert_eq!(s.llm_backend, "uzu");
                 assert_eq!(s.llm_model, "qwen3.5-2b-mirai-l");
             } else {
-                assert_eq!(s.llm_backend, "candle");
+                assert_eq!(s.llm_backend, "burn");
                 assert_eq!(s.llm_model, crate::llm::qwen35::LOCAL_DIR_NAME);
             }
         }

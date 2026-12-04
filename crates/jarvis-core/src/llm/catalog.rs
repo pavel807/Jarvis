@@ -1,8 +1,8 @@
 //! Каталог локальных моделей мозга: все, что приложение умеет ставить.
 //!
 //! Два рантайма:
-//! - candle — safetensors из `models/` (Qwen3.5 0.8B): CPU везде,
-//!   Metal на macOS;
+//! - burn — safetensors из `models/` (Qwen3.5 0.8B): GPU через wgpu
+//!   (Metal на macOS, Vulkan/DX12 на Windows и Linux), иначе CPU;
 //! - uzu (движок Mirai) — модели из каталога Mirai: Qwen3.5 0.8B/2B/4B/9B
 //!   в 4 битах (mirai-m) и 8 битах (mirai-l). Metal на macOS, CPU/Vulkan
 //!   на Windows и Linux.
@@ -13,8 +13,8 @@
 /// Рантайм, на котором считает модель.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Runtime {
-    /// candle: safetensors, считает сам крейт (CPU/Metal).
-    Candle,
+    /// burn: safetensors, считает сам крейт (GPU через CubeCL или CPU).
+    Burn,
     /// uzu: движок Mirai, модели из каталога Mirai (wasm-веса).
     Uzu,
 }
@@ -23,7 +23,7 @@ impl Runtime {
     /// Имя рантайма как в настройках (`llm_backend`).
     pub fn id(self) -> &'static str {
         match self {
-            Runtime::Candle => "candle",
+            Runtime::Burn => "burn",
             Runtime::Uzu => "uzu",
         }
     }
@@ -31,8 +31,8 @@ impl Runtime {
     /// Пояснение для интерфейса: где считает и что нужно.
     pub fn note(self) -> &'static str {
         match (self, cfg!(target_os = "macos")) {
-            (Runtime::Candle, true) => "candle · CPU/Metal",
-            (Runtime::Candle, false) => "candle · CPU",
+            (Runtime::Burn, true) => "burn · GPU (Metal)",
+            (Runtime::Burn, false) => "burn · GPU/CPU",
             (Runtime::Uzu, true) => "uzu · Metal (GPU)",
             (Runtime::Uzu, false) => "uzu · CPU/Vulkan",
         }
@@ -59,7 +59,7 @@ pub const MODELS: &[LocalModel] = &[
     LocalModel {
         name: "qwen3.5-0.8b",
         title: "Qwen3.5 0.8B",
-        runtime: Runtime::Candle,
+        runtime: Runtime::Burn,
         size_mb: 1328,
         // У uzu есть 4-битный двойник этой модели: на macOS рантайм по
         // умолчанию — uzu, и модель из настроек остаётся прежней.
@@ -134,12 +134,12 @@ pub fn models_of(runtime: Runtime) -> impl Iterator<Item = &'static LocalModel> 
 }
 
 /// Рантайм по умолчанию для платформы: macOS — uzu (Metal), Windows и
-/// Linux — candle (CPU и CUDA/Vulkan, когда есть).
+/// Linux — burn (GPU через wgpu, иначе CPU).
 pub fn default_runtime() -> Runtime {
     if cfg!(target_os = "macos") {
         Runtime::Uzu
     } else {
-        Runtime::Candle
+        Runtime::Burn
     }
 }
 
@@ -183,7 +183,7 @@ mod tests {
         let expected = if cfg!(target_os = "macos") {
             Runtime::Uzu
         } else {
-            Runtime::Candle
+            Runtime::Burn
         };
         assert_eq!(default_runtime(), expected);
     }

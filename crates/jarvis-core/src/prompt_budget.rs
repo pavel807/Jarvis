@@ -9,7 +9,7 @@
 //! интеграционный тест, он сам выставляет `JARVIS_HOME` и не зависит от того,
 //! откуда запущен `cargo test`.
 //!
-//! Счётчик одинаков на всех платформах (включая iOS — candle-бэкенд там
+//! Счётчик одинаков на всех платформах (включая iOS — burn-бэкенд там
 //! работает, токенизатор приходит с моделью): модели нет на диске — None.
 
 use std::path::Path;
@@ -23,7 +23,7 @@ fn tokenizer() -> Option<&'static tokenizers::Tokenizer> {
         .get_or_init(|| {
             let models = crate::paths::models_dir();
             let name = crate::llm::config::model_name();
-            // uzu-модели скачиваются в models/uzu/<имя>/, candle — в models/<имя>/.
+            // uzu-модели скачиваются в models/uzu/<имя>/, burn-модель — в models/<имя>/.
             let exact = if models.join("uzu").join(&name).is_dir() {
                 models.join("uzu").join(&name)
             } else {

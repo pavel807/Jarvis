@@ -6,12 +6,13 @@ edition.workspace = true
 [dependencies]
 anyhow.workspace = true
 # Голосовой стек: микрофон (cpal/CoreAudio), Silero TTS и GigaAM-v4 RNN-T STT
-# на candle-CPU, wav-чтение (hound), токенизаторы. Всё это работает и на
+# на audio.cpp, wav-чтение (hound), токенизаторы. Всё это работает и на
 # iOS: tap-to-talk вместо wake-слова, модели качаются в отдельную папку.
 cpal.workspace = true
 hound.workspace = true
-candle-core.workspace = true
-candle-nn.workspace = true
+# Локальный LLM — на burn 0.22 (CubeCL + kernel fusion).
+burn.workspace = true
+memmap2.workspace = true
 tokenizers.workspace = true
 # БПФ iSTFT-головы ZAC-декодера и fbank спикер-энкодера (zonos3).
 rustfft = "6.4"
@@ -56,10 +57,9 @@ block2 = "0.6"
 [target.'cfg(target_os = "macos")'.dependencies]
 # CoreML для фильтра говорящего включается только на macOS.
 speakrs = { workspace = true, features = ["coreml", "cpu"] }
-# Metal-бэкенд candle — только macOS: на Linux и Windows считаем на CPU.
-# Записи ниже дополняют features базовых зависимостей (см. [dependencies]).
-candle-core = { workspace = true, features = ["metal"] }
-candle-nn = { workspace = true, features = ["metal"] }
+# burn на macOS — нативный Metal (MSL), а не трансляция в WGSL:
+# заметно быстрее и ближе к точности fp32.
+burn = { workspace = true, features = ["metal"] }
 # objc2 — AppleScript в процессе; block2 — блок-обработчик запроса доступа
 # к микрофону (AVFoundation). В objc2 0.6 блоки вынесены в отдельный крейт.
 objc2 = "0.6"
@@ -94,8 +94,6 @@ speakrs = { workspace = true, features = ["cpu"] }
 # Эмбеддинги wake word считаются этим же энкодером: на macOS Accelerate
 # уже включён, на Linux при желании добавь features = ["mkl"] (сборка
 # скачивает MKL) — без BLAS окно 1.2 с считается за ~2 с вместо ~0.1 с.
-candle-core = { workspace = true}
-candle-nn = { workspace = true}
 # AT-SPI2 — Linux-эквивалент macOS Accessibility: чтение дерева элементов UI,
 # клики и ввод текста по именам элементов (ui_read/ui_click/ui_type/ui_menu).
 atspi = { version = "0.30", default-features = true, features = ["tokio", "zbus"] }
@@ -124,3 +122,5 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
 tempfile = "3"
+# Примерам нужен burn: создание устройства и чтение логитов для сверки.
+burn.workspace = true

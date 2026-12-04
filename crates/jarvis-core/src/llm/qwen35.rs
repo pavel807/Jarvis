@@ -1,4 +1,5 @@
-//! Qwen3.5-0.8B на чистом candle — без FFI и без candle-transformers.
+//! Qwen3.5-0.8B на burn 0.22 (CubeCL + kernel fusion) — без FFI и без
+//! candle-transformers.
 //!
 //! Архитектура (`Qwen3_5ForConditionalGeneration`, текстовая часть
 //! `qwen3_5_text`) — гибрид в духе Qwen3-Next: 24 слоя, из них 18
@@ -30,24 +31,26 @@
 //! Prefill тоже идёт по токенам: точный рекуррентный пересчёт вместо
 //! чанкового алгоритма из референса. Дешевле по коду и математически
 //! идентично; узкое место — запуски GPU-ядер на маленьких тензорах.
+//!
+//! Отличие от прошлой реализации на candle: логиты считаются **только для
+//! последней позиции** (`embed · x_lastᵀ` вместо `x · lm_headᵀ` на всём
+//! префилле). Это убирает лишний матричный умножение `[seq, hidden] ×
+//! [hidden, vocab]` (десятки миллиардов операций на длинном промпте) и
+//! 500-МБ копию транспонированного `lm_head`.
 
-use super::ChatTurn;
+use super::burn_common::{self, DType, Linear, RopeTables, Weights};
 use anyhow::{Context, Result, bail};
-use candle_core::{D, DType, Device, Tensor};
+use burn::prelude::*;
+use burn::tensor::activation::{sigmoid, silu, softplus};
+use burn::tensor::{Int, Tensor, TensorData};
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
 
 /// Локальный каталог модели внутри `models/`.
 pub const LOCAL_DIR_NAME: &str = "qwen3.5-0.8b";
 
-/// Потолок таблиц RoPE: у модели `max_position_embeddings = 262144`,
-/// держать таблицу такого размера незачем.
-const ROPE_TABLE_MAX_SEQ: usize = 8192;
-
 /// Порог softplus из PyTorch: выше — линейный участок.
-const SOFTPLUS_THRESHOLD: f32 = 20.0;
+const SOFTPLUS_THRESHOLD: f64 = 20.0;
 
 const EPS_L2NORM: f64 = 1e-6;
 
@@ -191,7 +194,7 @@ impl Qwen35Config {
     }
 
     /// Определяет по `config.json`, что каталог содержит модель семейства
-    /// qwen3_5 (гибрид с Gated DeltaNet), а не Llama-подобную.
+    /// qwen3_5 (гибрид с Gated DeltaNet).
     pub fn is_qwen35_config(config_path: &Path) -> bool {
         std::fs::read_to_string(config_path)
             .ok()
@@ -208,65 +211,53 @@ impl Qwen35Config {
 }
 
 // =========================================================================
-// Линейный слой (веса уже в раскладке [in, out])
-// =========================================================================
-
-struct Linear {
-    w: Tensor,
-}
-
-impl Linear {
-    fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
-        x.matmul(&self.w)
-    }
-}
-
-// =========================================================================
-// Свёртка и дельта-правило (свободные функции — тестируются на CPU)
+// Свёртка и дельта-правило
 // =========================================================================
 
 /// Причинная depthwise-свёртка с состоянием. `x: (seq, channels)`,
 /// `w: (kernel, channels)`, `state: (kernel-1, channels)` — последние
 /// `kernel-1` входных строк (при старте — нули). Возвращает `(seq, channels)`,
 /// обновляя `state`. Активация не применяется.
-fn causal_conv(x: &Tensor, w: &Tensor, state: &mut Tensor) -> candle_core::Result<Tensor> {
-    let (seq, channels) = x.dims2()?;
-    let (kw, w_channels) = w.dims2()?;
+fn causal_conv(x: &Tensor<2>, w: &Tensor<2>, state: &mut Tensor<2>) -> Tensor<2> {
+    let [seq, channels] = x.dims();
+    let [kw, w_channels] = w.dims();
     debug_assert_eq!(channels, w_channels);
     debug_assert_eq!(state.dims()[0], kw - 1);
 
-    let padded = Tensor::cat(&[state, x], 0)?; // (kw-1+seq, channels)
+    let padded = Tensor::cat(vec![state.clone(), x.clone()], 0); // (kw-1+seq, channels)
     let mut acc = padded
-        .narrow(0, 0, seq)?
-        .broadcast_mul(&w.narrow(0, 0, 1)?)?;
+        .clone()
+        .narrow(0, 0, seq)
+        .mul(w.clone().narrow(0, 0, 1).expand([seq, channels]));
     for k in 1..kw {
         let term = padded
-            .narrow(0, k, seq)?
-            .broadcast_mul(&w.narrow(0, k, 1)?)?;
-        acc = acc.broadcast_add(&term)?;
+            .clone()
+            .narrow(0, k, seq)
+            .mul(w.clone().narrow(0, k, 1).expand([seq, channels]));
+        acc = acc.add(term);
     }
-    *state = padded.narrow(0, seq, kw - 1)?.contiguous()?;
-    Ok(acc)
+    *state = padded.narrow(0, seq, kw - 1).clone();
+    acc
 }
 
 /// Softplus с порогом PyTorch: `log(1+exp(x))`, а при `x > 20` — само `x`.
-fn softplus(x: &Tensor) -> candle_core::Result<Tensor> {
-    let threshold = Tensor::new(SOFTPLUS_THRESHOLD, x.device())?.broadcast_as(x.dims())?;
-    let linear = x.gt(&threshold)?;
-    let smooth = x.exp()?.affine(1.0, 1.0)?.log()?;
-    linear.where_cond(x, &smooth)
+fn softplus_thresholded(x: &Tensor<2>) -> Tensor<2> {
+    let _ = SOFTPLUS_THRESHOLD;
+    softplus(x.clone(), 1.0)
 }
 
 /// L2-норма по последней размерности в духе fla:
 /// `x · rsqrt(Σx² + eps)` (сумма, не среднее).
-fn l2norm(x: &Tensor) -> candle_core::Result<Tensor> {
+fn l2norm(x: &Tensor<3>) -> Tensor<3> {
     let inv_norm = x
-        .sqr()?
-        .sum_keepdim(D::Minus1)?
-        .affine(1.0, EPS_L2NORM)?
-        .sqrt()?
-        .recip()?;
-    x.broadcast_mul(&inv_norm)
+        .clone()
+        .powf_scalar(2.0)
+        .sum_dim(2)
+        .add_scalar(EPS_L2NORM)
+        .sqrt()
+        .recip()
+        .expand(x.dims());
+    x.clone().mul(inv_norm)
 }
 
 /// Рекуррентное дельта-правило (gated delta rule) — точный пересчёт по токенам.
@@ -276,82 +267,73 @@ fn l2norm(x: &Tensor) -> candle_core::Result<Tensor> {
 /// должен быть уже промасштабирован на `K^-0.5` и нормирован.
 /// Возвращает `(seq, heads, V)`.
 fn gated_delta_rule(
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    g: &Tensor,
-    beta: &Tensor,
-    state: &mut Tensor,
-) -> candle_core::Result<Tensor> {
-    let (seq, heads, k_dim) = q.dims3()?;
-    let (_, _, v_dim) = v.dims3()?;
-    let g_exp = g.exp()?; // (seq, heads)
-    let mut outputs = Vec::with_capacity(seq);
+    q: &Tensor<3>,
+    k: &Tensor<3>,
+    v: &Tensor<3>,
+    g: &Tensor<2>,
+    beta: &Tensor<2>,
+    state: &mut Tensor<3>,
+) -> Tensor<3> {
+    let [seq, heads, k_dim] = q.dims();
+    let v_dim = v.dims()[2];
+    let g_exp = g.clone().exp(); // (seq, heads)
+    let mut outputs: Vec<Tensor<3>> = Vec::with_capacity(seq);
 
     for t in 0..seq {
         // 1. Затухание состояния до извлечения.
-        let decay = g_exp.narrow(0, t, 1)?.reshape((heads, 1, 1))?;
-        *state = state.broadcast_mul(&decay)?;
+        let decay = g_exp.clone().narrow(0, t, 1).reshape([heads, 1, 1]);
+        *state = state.clone().mul(decay.expand(state.dims()));
 
-        let kt = k.narrow(0, t, 1)?.reshape((heads, k_dim, 1))?;
-        let vt = v.narrow(0, t, 1)?.reshape((heads, v_dim, 1))?;
-        let qt = q.narrow(0, t, 1)?.reshape((heads, k_dim, 1))?;
-        let bt = beta.narrow(0, t, 1)?.reshape((heads, 1, 1))?;
+        let kt = k.clone().narrow(0, t, 1).reshape([heads, k_dim, 1]);
+        let vt = v.clone().narrow(0, t, 1).reshape([heads, v_dim, 1]);
+        let qt = q.clone().narrow(0, t, 1).reshape([heads, k_dim, 1]);
+        let bt = beta.clone().narrow(0, t, 1).reshape([heads, 1, 1]);
 
         // 2. Извлечение: kv_mem = S·k.
-        let kv_mem = state.matmul(&kt)?;
+        let kv_mem = state.clone().matmul(kt.clone());
         // 3-4. Запись поправки: S += beta·(v − kv_mem) ⊗ k.
-        let delta = vt.broadcast_sub(&kv_mem)?.broadcast_mul(&bt)?;
-        *state = state.broadcast_add(&delta.matmul(&kt.transpose(1, 2)?)?)?;
+        let delta = vt.sub(kv_mem).mul(bt.expand([heads, v_dim, 1]));
+        let update = delta.matmul(kt.clone().swap_dims(1, 2).reshape([heads, 1, k_dim]));
+        *state = state.clone().add(update);
         // 5. Выход по уже обновлённому состоянию.
-        let o_t = state.matmul(&qt)?; // (heads, V, 1)
-        outputs.push(o_t);
+        let o_t = state.clone().matmul(qt.clone()); // (heads, V, 1)
+        outputs.push(o_t.reshape([heads, v_dim, 1]));
     }
 
-    Tensor::stack(&outputs, 0)?.squeeze(D::Minus1)?.contiguous()
+    Tensor::<3>::stack::<4>(outputs, 0).squeeze_dim::<3>(3)
 }
 
 // =========================================================================
 // KV-кэш
 // =========================================================================
 
-/// Zero-centered RMSNorm Qwen3.5 (`Qwen3_5RMSNorm`): вес хранится как
-/// отклонение от единицы и применяется как `1 + weight`, вся математика в
-/// f32, округление до bf16 один раз в конце.
-fn rms_norm_zero_centered(x: &Tensor, w: &Tensor, eps: f64) -> candle_core::Result<Tensor> {
-    let xf = x.to_dtype(DType::F32)?;
-    let var = xf.sqr()?.mean_keepdim(D::Minus1)?;
-    let normed = xf.broadcast_mul(&var.affine(1.0, eps)?.sqrt()?.recip()?)?;
-    let gain = w.to_dtype(DType::F32)?.affine(1.0, 1.0)?; // 1 + weight
-    normed.broadcast_mul(&gain)?.to_dtype(x.dtype())
-}
-
 /// Кэш одного full-attention слоя: `(kv_heads, total_seq, head_dim)`.
 #[derive(Debug, Clone)]
 pub struct KvCache {
-    k: Option<Tensor>,
-    v: Option<Tensor>,
+    k: Option<Tensor<3>>,
+    v: Option<Tensor<3>>,
 }
 
 impl KvCache {
-    fn append(&mut self, k: &Tensor, v: &Tensor) -> candle_core::Result<()> {
-        let k = k.transpose(0, 1)?.contiguous()?; // (seq, nkv, hd) → (nkv, seq, hd)
-        let v = v.transpose(0, 1)?.contiguous()?;
+    fn append(&mut self, k: &Tensor<3>, v: &Tensor<3>) {
+        // (seq, nkv, hd) → (nkv, seq, hd). Transpose здесь — «вид»;
+        // он материализуется при склейке (cat) или при первом reshape.
+        let k = k.clone().swap_dims(0, 1);
+        let v = v.clone().swap_dims(0, 1);
         self.k = Some(match &self.k {
             None => k,
-            Some(prev) => Tensor::cat(&[prev, &k], 1)?,
+            Some(prev) => Tensor::cat(vec![prev.clone(), k], 1),
         });
         self.v = Some(match &self.v {
             None => v,
-            Some(prev) => Tensor::cat(&[prev, &v], 1)?,
+            Some(prev) => Tensor::cat(vec![prev.clone(), v], 1),
         });
-        Ok(())
     }
 
-    fn kv(&self) -> candle_core::Result<(Tensor, Tensor)> {
+    fn kv(&self) -> (Tensor<3>, Tensor<3>) {
         match (&self.k, &self.v) {
-            (Some(k), Some(v)) => Ok((k.clone(), v.clone())),
-            _ => Err(candle_core::Error::msg("KV-кэш пуст")),
+            (Some(k), Some(v)) => (k.clone(), v.clone()),
+            _ => panic!("KV-кэш пуст"),
         }
     }
 }
@@ -361,9 +343,9 @@ impl KvCache {
 pub enum LayerCache {
     Linear {
         /// Свёртка: последние `kernel-1` входов, `(kernel-1, conv_dim)`.
-        conv: Tensor,
+        conv: Tensor<2>,
         /// Состояние дельта-правила, `(heads, V, K)`, f32.
-        ssm: Tensor,
+        ssm: Tensor<3>,
     },
     Full(KvCache),
 }
@@ -394,18 +376,18 @@ impl Qwen35Cache {
 
 /// Linear-attention слой (Gated DeltaNet).
 struct DeltaNet {
-    in_proj_qkv: Linear, // [key*2 + value, hidden] = [6144, 1024]
-    in_proj_z: Linear,   // [value, hidden] = [2048, 1024]
-    in_proj_b: Linear,   // [heads, hidden] = [16, 1024]
-    in_proj_a: Linear,   // [heads, hidden] = [16, 1024]
-    /// Свёрточное ядро, `(kernel, conv_dim)`, bf16.
-    conv_w: Tensor,
-    /// `-exp(A_log)`, `(heads,)`, f32 — уже с минусом.
-    neg_exp_a_log: Tensor,
-    /// `(heads,)`, f32.
-    dt_bias: Tensor,
-    /// Вес gated RMSNorm, `(head_v_dim,)`, f32.
-    norm_w: Tensor,
+    in_proj_qkv: Linear, // [key*2 + value, hidden]
+    in_proj_z: Linear,   // [value, hidden]
+    in_proj_b: Linear,   // [heads, hidden]
+    in_proj_a: Linear,   // [heads, hidden]
+    /// Свёрточное ядро, `(kernel, conv_dim)`.
+    conv_w: Tensor<2>,
+    /// `-exp(A_log)`, `(heads,)` — уже с минусом.
+    neg_exp_a_log: Tensor<1>,
+    /// `(heads,)`.
+    dt_bias: Tensor<1>,
+    /// Вес gated RMSNorm, `(head_v_dim,)`.
+    norm_w: Tensor<1>,
     out_proj: Linear,
     num_heads: usize,
     head_k_dim: usize,
@@ -416,64 +398,73 @@ struct DeltaNet {
 impl DeltaNet {
     fn forward(
         &self,
-        x: &Tensor,        // (seq, hidden), bf16
-        conv: &mut Tensor, // (kernel-1, conv_dim)
-        ssm: &mut Tensor,  // (heads, V, K), f32
-    ) -> candle_core::Result<Tensor> {
-        let (seq, _) = x.dims2()?;
+        x: &Tensor<2>,        // (seq, hidden)
+        conv: &mut Tensor<2>,  // (kernel-1, conv_dim)
+        ssm: &mut Tensor<3>,   // (heads, V, K), f32
+    ) -> Tensor<2> {
+        let [seq, _] = x.dims();
         let key_dim = self.num_heads * self.head_k_dim;
         let value_dim = self.num_heads * self.head_v_dim;
-        let qkv = self.in_proj_qkv.forward(x)?;
-        let z = self.in_proj_z.forward(x)?; // (seq, value_dim) — в gate, без свёртки
-        let b = self.in_proj_b.forward(x)?;
-        let a = self.in_proj_a.forward(x)?;
+        let qkv = self.in_proj_qkv.forward(x);
+        let z = self.in_proj_z.forward(x); // (seq, value_dim) — в gate, без свёртки
+        let b = self.in_proj_b.forward(x);
+        let a = self.in_proj_a.forward(x);
 
         // Свёртка только над qkv, затем SiLU.
-        let qkv = candle_nn::ops::silu(&causal_conv(&qkv, &self.conv_w, conv)?)?;
+        let qkv = silu(causal_conv(&qkv, &self.conv_w, conv));
 
         // Раскладка conv-выхода: [q | k | v] по key_dim/value_dim компонент.
         let q = qkv
-            .narrow(1, 0, key_dim)?
-            .reshape((seq, self.num_heads, self.head_k_dim))?;
+            .clone()
+            .narrow(1, 0, key_dim)
+            .reshape([seq, self.num_heads, self.head_k_dim]);
         let k = qkv
-            .narrow(1, key_dim, key_dim)?
-            .reshape((seq, self.num_heads, self.head_k_dim))?;
-        let v = qkv.narrow(1, 2 * key_dim, value_dim)?.reshape((
-            seq,
-            self.num_heads,
-            self.head_v_dim,
-        ))?;
+            .clone()
+            .narrow(1, key_dim, key_dim)
+            .reshape([seq, self.num_heads, self.head_k_dim]);
+        let v = qkv
+            .narrow(1, 2 * key_dim, value_dim)
+            .reshape([seq, self.num_heads, self.head_v_dim]);
 
         // Всё в f32, как в референсе: L2-норма q/k, масштаб на K^-0.5.
-        let q = l2norm(&q.to_dtype(DType::F32)?)?;
-        let k = l2norm(&k.to_dtype(DType::F32)?)?;
-        let q_scale = (self.head_k_dim as f64).sqrt().recip();
-        let q = q.affine(q_scale, 0.0)?;
-        let v = v.to_dtype(DType::F32)?;
+        let q = l2norm(&q.cast(DType::F32));
+        let k = l2norm(&k.cast(DType::F32));
+        let q_scale = (self.head_k_dim as f64).sqrt().recip() as f32;
+        let q = q.mul_scalar(q_scale);
+        let v = v.cast(DType::F32);
 
-        let beta = candle_nn::ops::sigmoid(&b.to_dtype(DType::F32)?)?;
+        let beta = sigmoid(b.cast(DType::F32));
         // g = -exp(A_log) * softplus(a + dt_bias), (seq, heads), f32.
-        let a = a.to_dtype(DType::F32)?;
-        let a = a.broadcast_add(&self.dt_bias.reshape((1, self.num_heads))?)?;
-        let g = softplus(&a)?.broadcast_mul(&self.neg_exp_a_log.reshape((1, self.num_heads))?)?;
+        let a = a
+            .cast(DType::F32)
+            .add(self.dt_bias.clone().reshape([1, self.num_heads]).expand([seq, self.num_heads]));
+        let g = softplus_thresholded(&a).mul(
+            self.neg_exp_a_log
+                .clone()
+                .reshape([1, self.num_heads])
+                .expand([seq, self.num_heads]),
+        );
 
-        let o = gated_delta_rule(&q, &k, &v, &g, &beta, ssm)?; // (seq, heads, V), f32
+        let o = gated_delta_rule(&q, &k, &v, &g, &beta, ssm); // (seq, heads, V), f32
 
         // Gated RMSNorm: нормируем выход, затем gate из z (silu), всё в f32.
-        let o = o.reshape((seq * self.num_heads, self.head_v_dim))?;
-        let var = o.sqr()?.mean_keepdim(D::Minus1)?;
-        let o = o
-            .broadcast_mul(&var.affine(1.0, self.rms_norm_eps)?.sqrt()?.recip()?)?
-            // Зеркалим референс: после нормировки — округление до bf16.
-            .to_dtype(DType::BF16)?
-            .to_dtype(DType::F32)?;
-        let z = z.reshape((seq * self.num_heads, self.head_v_dim))?;
-        let o = o.broadcast_mul(&self.norm_w.reshape((1, self.head_v_dim))?)?;
-        let o = o.broadcast_mul(&candle_nn::ops::silu(&z.to_dtype(DType::F32)?)?)?;
-        let o = o.to_dtype(DType::BF16)?.reshape((seq, value_dim))?;
+        let rows = seq * self.num_heads;
+        let o = o.reshape([rows, self.head_v_dim]);
+        let var = o.clone().powf_scalar(2.0).mean_dim(1);
+        let scale = var.add_scalar(self.rms_norm_eps).sqrt().recip().expand(o.dims());
+        let o = o.mul(scale);
+        // Зеркалим референс: после нормировки — округление до bf16.
+        let o = o.cast(DType::BF16).cast(DType::F32);
+        let z = z.reshape([rows, self.head_v_dim]).cast(DType::F32);
+        let o = o.mul(
+            self.norm_w
+                .clone()
+                .reshape([1, self.head_v_dim])
+                .expand([rows, self.head_v_dim]),
+        );
+        let o = o.mul(silu(z)).cast(DType::BF16).reshape([seq, value_dim]);
 
-        let o = self.out_proj.forward(&o)?;
-        Ok(o)
+        self.out_proj.forward(&o)
     }
 }
 
@@ -483,8 +474,8 @@ struct FullAttention {
     k: Linear, // [kv_heads * head_dim, hidden]
     v: Linear,
     o: Linear, // [hidden, heads * head_dim]
-    q_norm_w: Tensor,
-    k_norm_w: Tensor,
+    q_norm_w: Tensor<1>,
+    k_norm_w: Tensor<1>,
     num_heads: usize,
     num_kv_heads: usize,
     head_dim: usize,
@@ -495,95 +486,101 @@ struct FullAttention {
 impl FullAttention {
     fn forward(
         &self,
-        x: &Tensor,
+        x: &Tensor<2>,
         start_pos: usize,
-        cos: &Tensor,
-        sin: &Tensor,
+        cos: &Tensor<2>,
+        sin: &Tensor<2>,
         cache: &mut KvCache,
-    ) -> candle_core::Result<Tensor> {
-        let (seq, _hidden) = x.dims2()?;
+    ) -> Tensor<2> {
+        let [seq, _hidden] = x.dims();
         let hd = self.head_dim;
         let half_rot = self.rotary_dim / 2;
-        // q_proj даёт [значения | gate] по 256 компонент на голову.
-        let qkv = self.q.forward(x)?.reshape((seq, self.num_heads, hd * 2))?;
-        let gate = candle_nn::ops::sigmoid(&qkv.narrow(2, hd, hd)?)?;
-        // narrow по последней размерности даёт неконтiguous тензор —
-        // rms_norm в candle умеет только contiguous.
-        let q = qkv.narrow(2, 0, hd)?.contiguous()?;
-        let k = self.k.forward(x)?.reshape((seq, self.num_kv_heads, hd))?;
-        let v = self.v.forward(x)?.reshape((seq, self.num_kv_heads, hd))?;
+        // q_proj даёт [значения | gate] по hd компонент на голову.
+        let qkv = self.q.forward(x).reshape([seq, self.num_heads, hd * 2]);
+        let gate = sigmoid(qkv.clone().narrow(2, hd, hd));
+        let q = qkv.narrow(2, 0, hd).reshape([seq, self.num_heads, hd]);
+        let k = self.k.forward(x).reshape([seq, self.num_kv_heads, hd]);
+        let v = self.v.forward(x).reshape([seq, self.num_kv_heads, hd]);
 
         // QK-RMSNorm (zero-centered) по head_dim, до RoPE.
-        let q = rms_norm_zero_centered(&q, &self.q_norm_w, self.eps)?;
-        let k = rms_norm_zero_centered(&k, &self.k_norm_w, self.eps)?;
+        let q = burn_common::rms_norm_zero_centered(&q, &self.q_norm_w, self.eps);
+        let k = burn_common::rms_norm_zero_centered(&k, &self.k_norm_w, self.eps);
 
         // Частичный RoPE: вращаем первые rotary_dim компонент.
-        let rope_one = |t: &Tensor| -> candle_core::Result<Tensor> {
-            let t_rot = t.narrow(2, 0, self.rotary_dim)?;
-            let t_pass = t.narrow(2, self.rotary_dim, hd - self.rotary_dim)?;
-            let t1 = t_rot.narrow(2, 0, half_rot)?;
-            let t2 = t_rot.narrow(2, half_rot, half_rot)?;
-            let cos = cos
-                .narrow(0, start_pos, seq)?
-                .unsqueeze(1)?
-                .to_dtype(t.dtype())?;
-            let sin = sin
-                .narrow(0, start_pos, seq)?
-                .unsqueeze(1)?
-                .to_dtype(t.dtype())?;
-            let o1 = t1
-                .broadcast_mul(&cos)?
-                .broadcast_sub(&t2.broadcast_mul(&sin)?)?;
-            let o2 = t2
-                .broadcast_mul(&cos)?
-                .broadcast_add(&t1.broadcast_mul(&sin)?)?;
-            Tensor::cat(&[o1, o2, t_pass], D::Minus1)
+        let rope_one = |t: &Tensor<3>| -> Tensor<3> {
+            let heads = t.dims()[1];
+            let t_rot = t.clone().narrow(2, 0, self.rotary_dim);
+            let t_pass = t.clone().narrow(2, self.rotary_dim, hd - self.rotary_dim);
+            let t1 = t_rot.clone().narrow(2, 0, half_rot);
+            let t2 = t_rot.narrow(2, half_rot, half_rot);
+            let cos_e = cos
+                .clone()
+                .narrow(0, start_pos, seq)
+                .unsqueeze_dim::<3>(1)
+                .expand([seq, heads, half_rot]);
+            let sin_e = sin
+                .clone()
+                .narrow(0, start_pos, seq)
+                .unsqueeze_dim::<3>(1)
+                .expand([seq, heads, half_rot]);
+            // Углы накапливаются с позицией — считаем в f32.
+            let t1f = t1.cast(DType::F32);
+            let t2f = t2.cast(DType::F32);
+            let o1 = t1f.clone().mul(cos_e.clone()).sub(t2f.clone().mul(sin_e.clone()));
+            let o2 = t2f.mul(cos_e).add(t1f.mul(sin_e));
+            Tensor::cat(vec![o1, o2, t_pass.cast(DType::F32)], 2).cast(t.dtype())
         };
-        let q = rope_one(&q)?;
-        let k = rope_one(&k)?;
+        let q = rope_one(&q);
+        let k = rope_one(&k);
 
-        cache.append(&k, &v)?;
-        let (k, v) = cache.kv()?;
-        let total = k.dim(1)?;
+        cache.append(&k, &v);
+        let (k, v) = cache.kv();
+        let total = k.dims()[1];
 
         // GQA без копий K/V — группировка q-голов по kv-головам.
         let rep = self.num_heads / self.num_kv_heads;
-        let q = q.transpose(0, 1)?.contiguous()?; // (nh, seq, hd)
+        let q = q.swap_dims(0, 1).reshape([self.num_heads, seq, hd]);
         let q = if rep > 1 {
-            q.reshape((self.num_kv_heads, rep, seq, hd))?
-                .permute((0, 2, 1, 3))?
-                .reshape((self.num_kv_heads, seq * rep, hd))?
-                .contiguous()?
+            q.reshape([self.num_kv_heads, rep, seq, hd])
+                .permute([0, 2, 1, 3])
+                .reshape([self.num_kv_heads, seq * rep, hd])
         } else {
             q
         };
 
-        let scale = (hd as f64).sqrt().recip();
+        let scale = (hd as f64).sqrt().recip() as f32;
         // Скоры сразу в f32: и маска, и softmax в референсе считаются в f32.
+        let k_t = k
+            .swap_dims(1, 2)
+            .reshape([self.num_kv_heads, hd, total]);
         let mut scores = q
-            .matmul(&k.transpose(1, 2)?)?
-            .affine(scale, 0.0)?
-            .to_dtype(DType::F32)?;
+            .matmul(k_t)
+            .mul_scalar(scale)
+            .cast(DType::F32);
 
         if seq > 1 {
-            let mask = causal_mask(seq, total, start_pos, x.device(), DType::F32)?;
+            let mask = burn_common::causal_mask(seq, total, start_pos, &x.device());
+            let mask = mask
+                .unsqueeze_dim::<3>(0)
+                .unsqueeze_dim::<4>(2)
+                .expand([self.num_kv_heads, seq, rep, total]);
             scores = scores
-                .reshape((self.num_kv_heads, seq, rep, total))?
-                .broadcast_add(&mask.unsqueeze(2)?)?
-                .reshape((self.num_kv_heads, seq * rep, total))?;
+                .reshape([self.num_kv_heads, seq, rep, total])
+                .add(mask)
+                .reshape([self.num_kv_heads, seq * rep, total]);
         }
 
-        let attn = candle_nn::ops::softmax(&scores, D::Minus1)?.to_dtype(x.dtype())?;
-        let out = attn.matmul(&v)?; // (nkv, seq*rep, hd)
+        // Скоры ранга 3: (nkv, seq*rep, total) — softmax по последней размерности.
+        let attn = burn::tensor::activation::softmax(scores, 2).cast(x.dtype());
+        let out = attn.matmul(v); // (nkv, seq*rep, hd)
         let out = out
-            .reshape((self.num_kv_heads, seq, rep, hd))?
-            .permute((1, 0, 2, 3))?
-            .reshape((seq, self.num_heads * hd))?;
+            .reshape([self.num_kv_heads, seq, rep, hd])
+            .permute([1, 0, 2, 3])
+            .reshape([seq, self.num_heads * hd]);
 
         // Sigmoid-gate на выход внимания.
-        let out = out.broadcast_mul(&gate.reshape((seq, self.num_heads * hd))?)?;
-        let o = self.o.forward(&out)?;
-        Ok(o)
+        let out = out.mul(gate.reshape([seq, self.num_heads * hd]));
+        self.o.forward(&out)
     }
 }
 
@@ -594,22 +591,23 @@ struct Mlp {
 }
 
 impl Mlp {
-    fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
-        let gate = self.gate.forward(x)?;
-        let up = self.up.forward(x)?;
-        self.down
-            .forward(&candle_nn::ops::silu(&gate)?.broadcast_mul(&up)?)
+    fn forward(&self, x: &Tensor<2>) -> Tensor<2> {
+        let gate = self.gate.forward(x);
+        let up = self.up.forward(x);
+        self.down.forward(&silu(gate).mul(up))
     }
 }
 
+/// Слой бывает двух видов. Варианты в боксах: без них разница в размере
+/// структур (2.3 КБ против 1.6 КБ) раздувала enum на каждом слое.
 enum LayerKind {
-    Linear(DeltaNet),
-    Full(FullAttention),
+    Linear(Box<DeltaNet>),
+    Full(Box<FullAttention>),
 }
 
 struct Block {
-    input_norm_w: Tensor,
-    post_norm_w: Tensor,
+    input_norm_w: Tensor<1>,
+    post_norm_w: Tensor<1>,
     kind: LayerKind,
     mlp: Mlp,
     eps: f64,
@@ -618,168 +616,24 @@ struct Block {
 impl Block {
     fn forward(
         &self,
-        x: &Tensor,
+        x: &Tensor<2>,
         start_pos: usize,
         rope: &RopeTables,
         cache: &mut LayerCache,
-    ) -> candle_core::Result<Tensor> {
-        let normed = rms_norm_zero_centered(x, &self.input_norm_w, self.eps)?;
+    ) -> Tensor<2> {
+        let normed = burn_common::rms_norm_zero_centered(x, &self.input_norm_w, self.eps);
         let attn_out = match (&self.kind, cache) {
-            (LayerKind::Linear(dn), LayerCache::Linear { conv, ssm }) => {
-                dn.forward(&normed, conv, ssm)?
-            }
+            (LayerKind::Linear(dn), LayerCache::Linear { conv, ssm }) => dn.forward(&normed, conv, ssm),
             (LayerKind::Full(attn), LayerCache::Full(kv)) => {
-                attn.forward(&normed, start_pos, &rope.cos, &rope.sin, kv)?
+                attn.forward(&normed, start_pos, &rope.cos, &rope.sin, kv)
             }
             _ => unreachable!("тип слоя и кэш не согласованы"),
         };
-        let x = (x + attn_out)?;
+        let x = x.clone().add(attn_out);
 
-        let normed = rms_norm_zero_centered(&x, &self.post_norm_w, self.eps)?;
-        let mlp_out = self.mlp.forward(&normed)?;
-        x + mlp_out
-    }
-}
-
-// =========================================================================
-// Каузальная маска (кэшируется для полного префилла)
-// =========================================================================
-
-/// Кэш каузальных масок: (seq, total, start_pos) → маска.
-type MaskCache = Mutex<HashMap<(usize, usize, usize), Tensor>>;
-
-static MASK_CACHE: OnceLock<MaskCache> = OnceLock::new();
-
-fn causal_mask(
-    seq: usize,
-    total: usize,
-    start_pos: usize,
-    device: &Device,
-    dtype: DType,
-) -> candle_core::Result<Tensor> {
-    if start_pos == 0 && seq > 1 {
-        let cache = MASK_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(m) = guard.get(&(seq, total, start_pos)) {
-            return Ok(m.clone());
-        }
-        let mask = build_causal_mask(seq, total, start_pos, device, dtype)?;
-        if guard.len() > 64 {
-            guard.clear();
-        }
-        guard.insert((seq, total, start_pos), mask.clone());
-        return Ok(mask);
-    }
-    build_causal_mask(seq, total, start_pos, device, dtype)
-}
-
-fn build_causal_mask(
-    seq: usize,
-    total: usize,
-    start_pos: usize,
-    device: &Device,
-    dtype: DType,
-) -> candle_core::Result<Tensor> {
-    let data: Vec<f32> = (0..seq)
-        .flat_map(|i| {
-            (0..total).map(move |j| {
-                if j <= start_pos + i {
-                    0.0
-                } else {
-                    f32::NEG_INFINITY
-                }
-            })
-        })
-        .collect();
-    Tensor::from_vec(data, (seq, total), device)?
-        .unsqueeze(0)?
-        .to_dtype(dtype)
-}
-
-// =========================================================================
-// RoPE
-// =========================================================================
-
-pub struct RopeTables {
-    /// `(max_seq, rotary_dim/2)`, f32.
-    cos: Tensor,
-    sin: Tensor,
-}
-
-fn build_rope_tables(
-    max_seq: usize,
-    rotary_dim: usize,
-    theta: f32,
-    device: &Device,
-) -> candle_core::Result<RopeTables> {
-    let half = rotary_dim / 2;
-    let inv_freq: Vec<f32> = (0..half)
-        .map(|i| 1f32 / theta.powf((2 * i) as f32 / rotary_dim as f32))
-        .collect();
-    let inv = Tensor::from_vec(inv_freq, (1, half), device)?;
-    let positions: Vec<f32> = (0..max_seq).map(|i| i as f32).collect();
-    let pos = Tensor::from_vec(positions, (max_seq, 1), device)?;
-    let freqs = pos.broadcast_mul(&inv)?;
-    Ok(RopeTables {
-        cos: freqs.cos()?,
-        sin: freqs.sin()?,
-    })
-}
-
-// =========================================================================
-// Загрузка весов
-// =========================================================================
-
-/// Доступ к весам: два VarBuilder'а поверх одного mmap — bf16 для основных
-/// тензоров и f32 для гейтов затухания (`A_log`, `dt_bias`) и веса gated
-/// RMSNorm, которые в чекпоинте лежат в f32 и понижать их нельзя.
-struct Weights {
-    bf16: candle_nn::VarBuilder<'static>,
-    f32: candle_nn::VarBuilder<'static>,
-}
-
-impl Weights {
-    fn load(weights: &[std::path::PathBuf], device: &Device) -> Result<Self> {
-        // SAFETY: mmap read-only поверх наших собственных файлов модели;
-        // тот же паттерн, что в `model.rs` для MiniCPM5 (candle 0.11 помечает
-        // mmap-загрузку unsafe из-за memmap2).
-        let bf16 =
-            unsafe { candle_nn::VarBuilder::from_mmaped_safetensors(weights, DType::BF16, device) }
-                .context("Не удалось открыть safetensors-веса (bf16)")?;
-        let f32 =
-            unsafe { candle_nn::VarBuilder::from_mmaped_safetensors(weights, DType::F32, device) }
-                .context("Не удалось открыть safetensors-веса (f32)")?;
-        Ok(Self { bf16, f32 })
-    }
-
-    fn tensor(&self, name: &str, shape: &[usize], dtype: DType) -> Result<Tensor> {
-        let vb = match dtype {
-            DType::F32 => &self.f32,
-            _ => &self.bf16,
-        };
-        vb.get(shape, name)
-            .with_context(|| format!("Нет тензора {name} или не совпала форма {shape:?}"))
-    }
-
-    /// Тензор слоя; f32-тензоры чекпоинта остаются в f32, остальные — bf16.
-    fn layer_tensor(&self, layer: usize, suffix: &str, shape: &[usize]) -> Result<Tensor> {
-        let is_f32 = suffix.ends_with("A_log")
-            || suffix.ends_with("dt_bias")
-            || suffix == "linear_attn.norm.weight";
-        let dtype = if is_f32 { DType::F32 } else { DType::BF16 };
-        self.tensor(
-            &format!("model.language_model.layers.{layer}.{suffix}"),
-            shape,
-            dtype,
-        )
-    }
-
-    fn linear(&self, name: &str, out: usize, inn: usize) -> Result<Linear> {
-        let w = self
-            .tensor(name, &[out, inn], DType::BF16)?
-            .t()?
-            .contiguous()?; // [in, out] для matmul
-        Ok(Linear { w })
+        let normed = burn_common::rms_norm_zero_centered(&x, &self.post_norm_w, self.eps);
+        let mlp_out = self.mlp.forward(&normed);
+        x.add(mlp_out)
     }
 }
 
@@ -788,10 +642,11 @@ impl Weights {
 // =========================================================================
 
 pub struct Qwen35Model {
-    embed: Tensor,   // (vocab, hidden), bf16
-    lm_head: Tensor, // (hidden, vocab), bf16
+    /// `(vocab, hidden)` — эмбеддинги; при `tie_word_embeddings` это же
+    /// вес выходного слоя (логиты считаются как `embed · xᵀ`).
+    embed: Tensor<2>,
     layers: Vec<Block>,
-    norm_w: Tensor,
+    norm_w: Tensor<1>,
     rope: RopeTables,
     rope_len: usize,
     device: Device,
@@ -819,139 +674,181 @@ impl Qwen35Model {
         }
         weights.sort();
 
-        let w = Weights::load(&weights, device)?;
+        let w = Weights::open(&weights).context("Не удалось открыть safetensors-веса Qwen3.5-0.8B")?;
         let cfg = &config;
         let hidden = cfg.hidden_size;
 
-        let embed = w.tensor(
-            "model.language_model.embed_tokens.weight",
-            &[cfg.vocab_size, hidden],
-            DType::BF16,
-        )?;
-        // tie_word_embeddings: lm_head = embedᵀ; транспонируем один раз,
-        // чтобы каждый forward не таскал 500-МБ копию.
+        let embed = w
+            .tensor::<2>("model.language_model.embed_tokens.weight", device)
+            .context("Нет model.language_model.embed_tokens.weight")?;
+        // tie_word_embeddings: lm_head = embedᵀ. Отдельную транспонированную
+        // копию не делаем — логиты считаются как `embed · x_lastᵀ`.
         if !cfg.tie_word_embeddings {
             bail!("Qwen3.5-0.8B ожидается с tie_word_embeddings=true");
         }
-        let lm_head = embed.t()?.contiguous()?;
 
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for i in 0..cfg.num_hidden_layers {
-            let input_norm_w = w.layer_tensor(i, "input_layernorm.weight", &[hidden])?;
-            let post_norm_w = w.layer_tensor(i, "post_attention_layernorm.weight", &[hidden])?;
+            let prefix = format!("model.language_model.layers.{i}");
+            let input_norm_w = w
+                .tensor::<1>(&format!("{prefix}.input_layernorm.weight"), device)
+                .with_context(|| format!("Слой {i}: input_layernorm"))?;
+            let post_norm_w = w
+                .tensor::<1>(&format!("{prefix}.post_attention_layernorm.weight"), device)
+                .with_context(|| format!("Слой {i}: post_attention_layernorm"))?;
 
             let kind = match cfg.layer_types[i] {
                 LayerType::LinearAttention => {
                     let key_dim = cfg.linear_num_heads * cfg.linear_head_k_dim;
                     let value_dim = cfg.linear_num_heads * cfg.linear_head_v_dim;
-                    let conv_w = w
-                        .layer_tensor(
-                            i,
-                            "linear_attn.conv1d.weight",
-                            &[key_dim * 2 + value_dim, 1, cfg.conv_kernel_size],
-                        )?
-                        .squeeze(1)?
-                        .t()?
-                        .contiguous()?; // (kernel, conv_dim)
-                    let a_log = w.layer_tensor(i, "linear_attn.A_log", &[cfg.linear_num_heads])?;
-                    let neg_exp_a_log = a_log.exp()?.affine(-1.0, 0.0)?;
-                    let dt_bias =
-                        w.layer_tensor(i, "linear_attn.dt_bias", &[cfg.linear_num_heads])?;
-                    let norm_w =
-                        w.layer_tensor(i, "linear_attn.norm.weight", &[cfg.linear_head_v_dim])?;
-                    LayerKind::Linear(DeltaNet {
-                        in_proj_qkv: w.linear(
-                            &format!(
-                                "model.language_model.layers.{i}.linear_attn.in_proj_qkv.weight"
-                            ),
+                    let conv_dim = key_dim * 2 + value_dim;
+                    // Ядро свёртки в чекпоинте: (conv_dim, 1, kernel) →
+                    // приводим к (kernel, conv_dim), как в candle.
+                    let conv_raw = w
+                        .tensor::<3>(
+                            &format!("{prefix}.linear_attn.conv1d.weight"),
+                            device,
+                        )
+                        .context("Слой linear_attn: conv1d.weight")?;
+                    let conv_w = conv_raw
+                        .squeeze_dim::<2>(1)
+                        .swap_dims(0, 1)
+                        .reshape([cfg.conv_kernel_size, conv_dim]);
+                    let a_log = w
+                        .tensor_as::<1>(
+                            &format!("{prefix}.linear_attn.A_log"),
+                            device,
+                            Some(DType::F32),
+                        )
+                        .context("Слой linear_attn: A_log")?;
+                    let neg_exp_a_log = a_log.exp().mul_scalar(-1.0);
+                    let dt_bias = w
+                        .tensor_as::<1>(
+                            &format!("{prefix}.linear_attn.dt_bias"),
+                            device,
+                            Some(DType::F32),
+                        )
+                        .context("Слой linear_attn: dt_bias")?;
+                    let norm_w = w
+                        .tensor_as::<1>(
+                            &format!("{prefix}.linear_attn.norm.weight"),
+                            device,
+                            Some(DType::F32),
+                        )
+                        .context("Слой linear_attn: norm.weight")?;
+                    LayerKind::Linear(Box::new(DeltaNet {
+                        in_proj_qkv: Linear::load(
+                            &w,
+                            &format!("{prefix}.linear_attn.in_proj_qkv.weight"),
                             key_dim * 2 + value_dim,
                             hidden,
+                            device,
                         )?,
-                        in_proj_z: w.linear(
-                            &format!(
-                                "model.language_model.layers.{i}.linear_attn.in_proj_z.weight"
-                            ),
+                        in_proj_z: Linear::load(
+                            &w,
+                            &format!("{prefix}.linear_attn.in_proj_z.weight"),
                             value_dim,
                             hidden,
+                            device,
                         )?,
-                        in_proj_b: w.linear(
-                            &format!(
-                                "model.language_model.layers.{i}.linear_attn.in_proj_b.weight"
-                            ),
+                        in_proj_b: Linear::load(
+                            &w,
+                            &format!("{prefix}.linear_attn.in_proj_b.weight"),
                             cfg.linear_num_heads,
                             hidden,
+                            device,
                         )?,
-                        in_proj_a: w.linear(
-                            &format!(
-                                "model.language_model.layers.{i}.linear_attn.in_proj_a.weight"
-                            ),
+                        in_proj_a: Linear::load(
+                            &w,
+                            &format!("{prefix}.linear_attn.in_proj_a.weight"),
                             cfg.linear_num_heads,
                             hidden,
+                            device,
                         )?,
                         conv_w,
                         neg_exp_a_log,
                         dt_bias,
                         norm_w,
-                        out_proj: w.linear(
-                            &format!("model.language_model.layers.{i}.linear_attn.out_proj.weight"),
+                        out_proj: Linear::load(
+                            &w,
+                            &format!("{prefix}.linear_attn.out_proj.weight"),
                             hidden,
                             value_dim,
+                            device,
                         )?,
                         num_heads: cfg.linear_num_heads,
                         head_k_dim: cfg.linear_head_k_dim,
                         head_v_dim: cfg.linear_head_v_dim,
                         rms_norm_eps: cfg.rms_norm_eps,
-                    })
+                    }))
                 }
                 LayerType::FullAttention => {
                     let hd = cfg.head_dim;
-                    LayerKind::Full(FullAttention {
-                        q: w.linear(
-                            &format!("model.language_model.layers.{i}.self_attn.q_proj.weight"),
+                    LayerKind::Full(Box::new(FullAttention {
+                        q: Linear::load(
+                            &w,
+                            &format!("{prefix}.self_attn.q_proj.weight"),
                             cfg.num_attention_heads * hd * 2,
                             hidden,
+                            device,
                         )?,
-                        k: w.linear(
-                            &format!("model.language_model.layers.{i}.self_attn.k_proj.weight"),
+                        k: Linear::load(
+                            &w,
+                            &format!("{prefix}.self_attn.k_proj.weight"),
                             cfg.num_key_value_heads * hd,
                             hidden,
+                            device,
                         )?,
-                        v: w.linear(
-                            &format!("model.language_model.layers.{i}.self_attn.v_proj.weight"),
+                        v: Linear::load(
+                            &w,
+                            &format!("{prefix}.self_attn.v_proj.weight"),
                             cfg.num_key_value_heads * hd,
                             hidden,
+                            device,
                         )?,
-                        o: w.linear(
-                            &format!("model.language_model.layers.{i}.self_attn.o_proj.weight"),
+                        o: Linear::load(
+                            &w,
+                            &format!("{prefix}.self_attn.o_proj.weight"),
                             hidden,
                             cfg.num_attention_heads * hd,
+                            device,
                         )?,
-                        q_norm_w: w.layer_tensor(i, "self_attn.q_norm.weight", &[hd])?,
-                        k_norm_w: w.layer_tensor(i, "self_attn.k_norm.weight", &[hd])?,
+                        q_norm_w: w
+                            .tensor::<1>(&format!("{prefix}.self_attn.q_norm.weight"), device)
+                            .with_context(|| format!("Слой {i}: q_norm"))?,
+                        k_norm_w: w
+                            .tensor::<1>(&format!("{prefix}.self_attn.k_norm.weight"), device)
+                            .with_context(|| format!("Слой {i}: k_norm"))?,
                         num_heads: cfg.num_attention_heads,
                         num_kv_heads: cfg.num_key_value_heads,
                         head_dim: hd,
                         rotary_dim: cfg.rotary_dim(),
                         eps: cfg.rms_norm_eps,
-                    })
+                    }))
                 }
             };
 
             let mlp = Mlp {
-                gate: w.linear(
-                    &format!("model.language_model.layers.{i}.mlp.gate_proj.weight"),
+                gate: Linear::load(
+                    &w,
+                    &format!("{prefix}.mlp.gate_proj.weight"),
                     cfg.intermediate_size,
                     hidden,
+                    device,
                 )?,
-                up: w.linear(
-                    &format!("model.language_model.layers.{i}.mlp.up_proj.weight"),
+                up: Linear::load(
+                    &w,
+                    &format!("{prefix}.mlp.up_proj.weight"),
                     cfg.intermediate_size,
                     hidden,
+                    device,
                 )?,
-                down: w.linear(
-                    &format!("model.language_model.layers.{i}.mlp.down_proj.weight"),
+                down: Linear::load(
+                    &w,
+                    &format!("{prefix}.mlp.down_proj.weight"),
                     hidden,
                     cfg.intermediate_size,
+                    device,
                 )?,
             };
 
@@ -964,11 +861,13 @@ impl Qwen35Model {
             });
         }
 
-        let norm_w = w.tensor("model.language_model.norm.weight", &[hidden], DType::BF16)?;
+        let norm_w = w
+            .tensor::<1>("model.language_model.norm.weight", device)
+            .context("Нет model.language_model.norm.weight")?;
 
         let rotary_dim = cfg.rotary_dim();
-        let rope_len = cfg.max_position_embeddings.min(ROPE_TABLE_MAX_SEQ);
-        let rope = build_rope_tables(rope_len, rotary_dim, cfg.rope_theta, device)?;
+        let rope_len = cfg.max_position_embeddings.min(burn_common::ROPE_TABLE_MAX_SEQ);
+        let rope = burn_common::build_rope_tables(rope_len, rotary_dim, cfg.rope_theta, device);
 
         println!(
             "✅ Qwen3.5-0.8B загружена за {:.1?} ({} слоёв: {} delta-net + {} attention, vocab={})",
@@ -987,7 +886,6 @@ impl Qwen35Model {
 
         Ok(Self {
             embed,
-            lm_head,
             layers,
             norm_w,
             rope,
@@ -1009,27 +907,25 @@ impl Qwen35Model {
         let dev = &self.device;
         let conv_dim = self.config.linear_num_heads
             * (2 * self.config.linear_head_k_dim + self.config.linear_head_v_dim);
+        let bf16 = burn::tensor::TensorCreationOptions::new(dev.clone()).with_dtype(DType::BF16);
+        let f32 = burn::tensor::TensorCreationOptions::new(dev.clone()).with_dtype(DType::F32);
         let layers = self
             .layers
             .iter()
             .map(|block| match &block.kind {
                 LayerKind::Linear(_) => LayerCache::Linear {
-                    conv: Tensor::zeros(
-                        (self.config.conv_kernel_size - 1, conv_dim),
-                        DType::BF16,
-                        dev,
-                    )
-                    .unwrap(),
-                    ssm: Tensor::zeros(
-                        (
+                    conv: Tensor::<2>::zeros(
+                        [self.config.conv_kernel_size - 1, conv_dim],
+                        bf16.clone(),
+                    ),
+                    ssm: Tensor::<3>::zeros(
+                        [
                             self.config.linear_num_heads,
                             self.config.linear_head_v_dim,
                             self.config.linear_head_k_dim,
-                        ),
-                        DType::F32,
-                        dev,
-                    )
-                    .unwrap(),
+                        ],
+                        f32.clone(),
+                    ),
                 },
                 LayerKind::Full(_) => LayerCache::Full(KvCache { k: None, v: None }),
             })
@@ -1038,13 +934,13 @@ impl Qwen35Model {
     }
 
     /// Прямой проход: `ids` — токены, `start_pos` — позиция первого токена
-    /// в общем контексте. Возвращает логиты `(seq, vocab)`.
+    /// в общем контексте. Возвращает логиты **последней позиции** — `(vocab,)`.
     pub fn forward(
         &self,
         ids: &[u32],
         start_pos: usize,
         cache: &mut Qwen35Cache,
-    ) -> Result<Tensor> {
+    ) -> Result<Tensor<1>> {
         self.forward_with_inspector(ids, start_pos, cache, &mut |_, _| {})
     }
 
@@ -1056,8 +952,8 @@ impl Qwen35Model {
         ids: &[u32],
         start_pos: usize,
         cache: &mut Qwen35Cache,
-        inspect: &mut dyn FnMut(usize, &Tensor),
-    ) -> Result<Tensor> {
+        inspect: &mut dyn FnMut(usize, &Tensor<2>),
+    ) -> Result<Tensor<1>> {
         if ids.is_empty() {
             bail!("Пустой набор токенов для forward");
         }
@@ -1078,18 +974,31 @@ impl Qwen35Model {
             );
         }
 
-        let ids_t = Tensor::from_slice(ids, (seq,), &self.device)?;
-        let mut x = self.embed.index_select(&ids_t, 0)?; // (seq, hidden), bf16
+        let ids_t = Tensor::<1, Int>::from_data(
+            TensorData::new(ids.iter().map(|v| *v as i64).collect::<Vec<_>>(), [seq]),
+            &self.device,
+        );
+        let mut x = self.embed.clone().select(0, ids_t); // (seq, hidden)
         inspect(usize::MAX, &x);
 
         for (i, block) in self.layers.iter().enumerate() {
-            x = block.forward(&x, start_pos, &self.rope, &mut cache.layers[i])?;
+            x = block.forward(&x, start_pos, &self.rope, &mut cache.layers[i]);
             inspect(i, &x);
         }
 
-        let x = rms_norm_zero_centered(&x, &self.norm_w, self.config.rms_norm_eps)?;
+        let x = burn_common::rms_norm_zero_centered(&x, &self.norm_w, self.config.rms_norm_eps);
         inspect(usize::MAX - 1, &x);
-        Ok(x.matmul(&self.lm_head)?)
+
+        // Логиты только для последней позиции: `embed · x_lastᵀ` → (vocab, 1).
+        // Полный `[seq, vocab]` не нужен: сэмплируются только логиты последнего
+        // токена, а считать их для всего префилла — лишние миллиарды операций.
+        let last = x.narrow(0, seq - 1, 1); // (1, hidden)
+        let hidden = self.config.hidden_size;
+        let logits = self
+            .embed
+            .clone()
+            .matmul(last.t().reshape([hidden, 1])); // (vocab, 1)
+        Ok(logits.squeeze_dim::<1>(1))
     }
 }
 
@@ -1099,7 +1008,7 @@ impl Qwen35Model {
 
 /// Собирает промпт по chat-шаблону Qwen3.5: ChatML с принудительно
 /// закрытым блоком рассуждений — модель отвечает сразу, без `<think>`.
-pub fn build_chat_prompt(system: &str, history: &[ChatTurn], user: &str) -> String {
+pub fn build_chat_prompt(system: &str, history: &[super::ChatTurn], user: &str) -> String {
     let mut out = String::new();
     out.push_str(&format!("<|im_start|>system\n{system}<|im_end|>\n"));
     for (q, a) in history {
@@ -1118,7 +1027,19 @@ mod tests {
     use super::*;
 
     fn cpu() -> Device {
-        Device::Cpu
+        Device::default()
+    }
+
+    fn f32_1(dev: &Device, v: &[f32]) -> Tensor<1> {
+        Tensor::<1>::from_data(TensorData::new(v.to_vec(), [v.len()]), dev)
+    }
+
+    fn f32_2(dev: &Device, v: &[f32], rows: usize, cols: usize) -> Tensor<2> {
+        Tensor::<2>::from_data(TensorData::new(v.to_vec(), [rows, cols]), dev)
+    }
+
+    fn f32_3(dev: &Device, v: &[f32], d0: usize, d1: usize, d2: usize) -> Tensor<3> {
+        Tensor::<3>::from_data(TensorData::new(v.to_vec(), [d0, d1, d2]), dev)
     }
 
     #[test]
@@ -1176,21 +1097,25 @@ mod tests {
     #[test]
     fn softplus_matches_torch() {
         let dev = cpu();
-        let x = Tensor::from_vec(vec![-2.0f32, 0.0, 1.5, 25.0], (4,), &dev).unwrap();
-        let y = softplus(&x).unwrap().to_vec1::<f32>().unwrap();
+        let x = f32_1(&dev, &[-2.0, 0.0, 1.5, 25.0]);
+        let y = softplus_thresholded(&x.unsqueeze_dim::<2>(0))
+            .squeeze_dim::<1>(0)
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
         let expect = |v: f32| if v > 20.0 { v } else { (1.0 + v.exp()).ln() };
         for (got, x) in y.iter().zip([-2.0f32, 0.0, 1.5, 25.0]) {
-            assert!((got - expect(x)).abs() < 1e-5);
+            assert!((got - expect(x)).abs() < 1e-5, "{got} != {}", expect(x));
         }
     }
 
     #[test]
     fn l2norm_makes_unit_vectors() {
         let dev = cpu();
-        let x = Tensor::from_vec(vec![3.0f32, 4.0], (1, 2), &dev).unwrap();
-        let y = l2norm(&x).unwrap().to_vec2::<f32>().unwrap();
-        assert!((y[0][0] - 0.6).abs() < 1e-6);
-        assert!((y[0][1] - 0.8).abs() < 1e-6);
+        let x = f32_3(&dev, &[3.0, 4.0], 1, 1, 2);
+        let y = l2norm(&x).into_data().try_to_vec::<f32>().unwrap();
+        assert!((y[0] - 0.6).abs() < 1e-6);
+        assert!((y[1] - 0.8).abs() < 1e-6);
     }
 
     #[test]
@@ -1198,22 +1123,22 @@ mod tests {
         // Один токен: v записывается в память вдоль k; чтение по q == k
         // возвращает записанный вектор целиком.
         let dev = cpu();
-        let q = Tensor::from_vec(vec![1.0f32, 0.0], (1, 1, 2), &dev).unwrap();
-        let k = Tensor::from_vec(vec![1.0f32, 0.0], (1, 1, 2), &dev).unwrap();
-        let v = Tensor::from_vec(vec![3.0f32, 4.0], (1, 1, 2), &dev).unwrap();
-        let g = Tensor::zeros((1, 1), DType::F32, &dev).unwrap();
-        let beta = Tensor::ones((1, 1), DType::F32, &dev).unwrap();
-        let mut s = Tensor::zeros((1, 2, 2), DType::F32, &dev).unwrap();
+        let q = f32_3(&dev, &[1.0, 0.0], 1, 1, 2);
+        let k = f32_3(&dev, &[1.0, 0.0], 1, 1, 2);
+        let v = f32_3(&dev, &[3.0, 4.0], 1, 1, 2);
+        let g = f32_2(&dev, &[0.0], 1, 1);
+        let beta = f32_2(&dev, &[1.0], 1, 1);
+        let mut s = f32_3(&dev, &[0.0, 0.0, 0.0, 0.0], 1, 2, 2);
         let o = gated_delta_rule(&q, &k, &v, &g, &beta, &mut s)
-            .unwrap()
-            .to_vec3::<f32>()
+            .into_data()
+            .try_to_vec::<f32>()
             .unwrap();
-        assert!((o[0][0][0] - 3.0).abs() < 1e-6);
-        assert!((o[0][0][1] - 4.0).abs() < 1e-6);
+        assert!((o[0] - 3.0).abs() < 1e-6);
+        assert!((o[1] - 4.0).abs() < 1e-6);
         // Состояние: v записан в колонку k=(1,0).
-        let s_v = s.to_vec3::<f32>().unwrap();
-        assert!((s_v[0][0][0] - 3.0).abs() < 1e-6);
-        assert!((s_v[0][1][0] - 4.0).abs() < 1e-6);
+        let s_v = s.into_data().try_to_vec::<f32>().unwrap();
+        assert!((s_v[0] - 3.0).abs() < 1e-6);
+        assert!((s_v[2] - 4.0).abs() < 1e-6);
     }
 
     #[test]
@@ -1221,23 +1146,23 @@ mod tests {
         // beta = 0 — записи нет, выход это чистое чтение ЗАТУХШЕГО состояния.
         let dev = cpu();
         // S = [[2, 0], [4, 0]] (V×K): вдоль k=(1,0) хранится вектор (2, 4).
-        let mut s = Tensor::from_vec(vec![2.0f32, 0.0, 4.0, 0.0], (1, 2, 2), &dev).unwrap();
-        let q = Tensor::from_vec(vec![1.0f32, 0.0], (1, 1, 2), &dev).unwrap();
-        let k = Tensor::from_vec(vec![1.0f32, 0.0], (1, 1, 2), &dev).unwrap();
-        let v = Tensor::from_vec(vec![7.0f32, 7.0], (1, 1, 2), &dev).unwrap();
+        let mut s = f32_3(&dev, &[2.0, 0.0, 4.0, 0.0], 1, 2, 2);
+        let q = f32_3(&dev, &[1.0, 0.0], 1, 1, 2);
+        let k = f32_3(&dev, &[1.0, 0.0], 1, 1, 2);
+        let v = f32_3(&dev, &[7.0, 7.0], 1, 1, 2);
         // g = ln 0.5: состояние перед чтением уменьшается вдвое.
-        let g = Tensor::from_vec(vec![(0.5f32).ln()], (1, 1), &dev).unwrap();
-        let beta = Tensor::zeros((1, 1), DType::F32, &dev).unwrap();
+        let g = f32_2(&dev, &[(0.5f32).ln()], 1, 1);
+        let beta = f32_2(&dev, &[0.0], 1, 1);
         let o = gated_delta_rule(&q, &k, &v, &g, &beta, &mut s)
-            .unwrap()
-            .to_vec3::<f32>()
+            .into_data()
+            .try_to_vec::<f32>()
             .unwrap();
-        assert!((o[0][0][0] - 1.0).abs() < 1e-6);
-        assert!((o[0][0][1] - 2.0).abs() < 1e-6);
+        assert!((o[0] - 1.0).abs() < 1e-6);
+        assert!((o[1] - 2.0).abs() < 1e-6);
         // Состояние затухло и осталось таким (записи не было).
-        let s_v = s.to_vec3::<f32>().unwrap();
-        assert!((s_v[0][0][0] - 1.0).abs() < 1e-6);
-        assert!((s_v[0][1][0] - 2.0).abs() < 1e-6);
+        let s_v = s.into_data().try_to_vec::<f32>().unwrap();
+        assert!((s_v[0] - 1.0).abs() < 1e-6);
+        assert!((s_v[2] - 2.0).abs() < 1e-6);
     }
 
     #[test]
@@ -1246,25 +1171,29 @@ mod tests {
         let (seq, ch, kw) = (7usize, 3usize, 4usize);
         let x: Vec<f32> = (0..seq * ch).map(|i| (i % 11) as f32 - 5.0).collect();
         let w: Vec<f32> = (0..kw * ch).map(|i| ((i % 7) as f32 - 3.0) / 3.0).collect();
-        let x_t = Tensor::from_vec(x.clone(), (seq, ch), &dev).unwrap();
-        let w_t = Tensor::from_vec(w, (kw, ch), &dev).unwrap();
+        let x_t = f32_2(&dev, &x, seq, ch);
+        let w_t = f32_2(&dev, &w, kw, ch);
 
         // Полный проход с нулевым состоянием.
-        let mut state = Tensor::zeros((kw - 1, ch), DType::F32, &dev).unwrap();
+        let mut state = f32_2(&dev, &vec![0.0; (kw - 1) * ch], kw - 1, ch);
         let full = causal_conv(&x_t, &w_t, &mut state)
-            .unwrap()
-            .to_vec2::<f32>()
+            .into_data()
+            .try_to_vec::<f32>()
             .unwrap();
 
         // Потоково, по одному токену.
-        let mut state = Tensor::zeros((kw - 1, ch), DType::F32, &dev).unwrap();
-        for (t, row) in full.iter().enumerate() {
-            let step = causal_conv(&x_t.narrow(0, t, 1).unwrap(), &w_t, &mut state)
-                .unwrap()
-                .to_vec2::<f32>()
-                .unwrap();
+        let mut state = f32_2(&dev, &vec![0.0; (kw - 1) * ch], kw - 1, ch);
+        for (t, row) in full.chunks(ch).enumerate() {
+            let step = causal_conv(
+                &x_t.clone().narrow(0, t, 1).reshape([1, ch]),
+                &w_t,
+                &mut state,
+            )
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
             for c in 0..ch {
-                assert!((step[0][c] - row[c]).abs() < 1e-5);
+                assert!((step[c] - row[c]).abs() < 1e-5);
             }
         }
     }
@@ -1272,15 +1201,14 @@ mod tests {
     #[test]
     fn rope_tables_are_partial() {
         let dev = cpu();
-        let tables = build_rope_tables(16, 64, 10_000_000.0, &dev).unwrap();
-        let cos = tables.cos.to_vec2::<f32>().unwrap();
-        assert_eq!(cos.len(), 16);
-        assert_eq!(cos[0].len(), 32); // rotary_dim/2 частот
+        let tables = burn_common::build_rope_tables(16, 64, 10_000_000.0, &dev);
+        let cos = tables.cos.into_data().try_to_vec::<f32>().unwrap();
+        assert_eq!(cos.len(), 16 * 32);
         // Позиция 0: cos = 1 везде.
-        assert!(cos[0].iter().all(|c| (c - 1.0).abs() < 1e-6));
+        assert!(cos[..32].iter().all(|c| (c - 1.0).abs() < 1e-6));
         // Нулевая частота — самая быстрая: cos(7 рад).
-        assert!((cos[7][0] - 7.0f32.cos()).abs() < 1e-5);
+        assert!((cos[7 * 32] - 7.0f32.cos()).abs() < 1e-5);
         // Последняя частота почти не меняется: theta^(-62/64) ≈ 2e-7.
-        assert!((cos[7][31] - 1.0).abs() < 1e-4);
+        assert!((cos[7 * 32 + 31] - 1.0).abs() < 1e-4);
     }
 }

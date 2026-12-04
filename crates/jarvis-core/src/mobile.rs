@@ -5,7 +5,7 @@
 //! (tap-to-talk). Полный конвейер тот же, что на десктопе:
 //!
 //! микрофон (cpal/CoreAudio) → буфер 16 кГц → GigaAM STT
-//! (candle-CPU, модель качается в Documents/Jarvis/models) → гейты
+//! (audio.cpp, модель качается в Documents/Jarvis/models) → гейты
 //! (дальше/шутка/факт/календарь/почитай) → [`crate::llm::ask`] → ZONOS3 TTS
 //! через [`crate::tts::spawn_audio_player`] (настоящий выходной поток,
 //! AVAudioSession активируется в audio.rs).

@@ -1,34 +1,25 @@
-//! Candle-бэкенд LLM: MiniCPM5-1B-ru и Qwen3.5-0.8B, реализации архитектур
-//! на чистом candle + Metal. Был единственным движком `LlmEngine`, теперь
-//! стоит за диспетчером в `mod.rs` (второй бэкенд — uzu на macOS).
+//! LLM-бэкенд на burn 0.22 (CubeCL + kernel fusion): Qwen3.5-0.8B.
+//!
+//! Реализация архитектуры — в [`super::qwen35`], здесь только обвязка:
+//! загрузка модели, префиксный кэш, потоковая генерация с озвучкой по
+//! предложениям и отменой.
+//!
+//! Отличие от прежней реализации на candle: логиты приходят сразу
+//! в нужном виде (только последняя позиция, сразу `Vec<f32>`) — сэмплер
+//! работает как раньше, лишних копий нет.
 
-use super::config::{self, ModelConfig};
+use super::burn_common::{self, DType};
+use super::config;
+use super::qwen35::{Qwen35Cache, Qwen35Model};
 use super::streaming::{MAX_SENTENCE_CHARS, find_chunk_end, speakable, strip_think};
 use super::template;
 use anyhow::{Context, Result, bail};
-use candle_core::{DType, Device, IndexOp};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use tokenizers::Tokenizer;
 
 /// Терминаторы ответа: добавляются к eos из конфига, если есть в словаре.
 const EXTRA_STOP_TOKENS: &[&str] = &["<|eot_id|>", "<|im_end|>", "<|endoftext|>"];
-
-fn pick_device() -> Device {
-    // Metal есть только на macOS: на Linux и Windows считаем на CPU
-    // (сначала пробуем его на всех ОС, чтобы не тащить cfg в горячий путь).
-    #[cfg(target_os = "macos")]
-    match Device::new_metal(0) {
-        Ok(d) => {
-            println!("✅ LLM: устройство Metal");
-            return d;
-        }
-        Err(e) => {
-            eprintln!("⚠️ Metal недоступен ({e}), LLM будет работать на CPU");
-        }
-    }
-    Device::Cpu
-}
 
 /// Бюджет генерации: сколько токенов отведено ответу.
 ///
@@ -45,84 +36,38 @@ fn generation_budget(rope_len: usize, prompt_len: usize, max_tokens: usize) -> u
     }
 }
 
-/// Загруженная модель вместе с её (модельно-специфичным) кэшем.
-enum CandleModel {
-    /// MiniCPM5-1B-ru (Llama-архитектура, KV-кэш на каждый слой).
-    Llama {
-        model: super::model::LlamaModel,
-        caches: Vec<super::model::KvCache>,
-    },
-    /// Qwen3.5-0.8B (гибрид Gated DeltaNet + gated attention).
-    Qwen35 {
-        model: super::qwen35::Qwen35Model,
-        cache: super::qwen35::Qwen35Cache,
-    },
+/// Движок локального LLM на burn.
+pub struct BurnEngine {
+    model: Qwen35Model,
+    cache: Qwen35Cache,
+    tokenizer: Tokenizer,
+    eos_ids: Vec<u32>,
+    /// Дописка после `<|im_start|>assistant\n`: у Qwen3.5 — принудительно
+    /// закрытый блок рассуждений.
+    assistant_prefix: &'static str,
+    /// Токены, уже лежащие в KV-кэше (префикс последнего промпта + ответа).
+    /// Следующий вызов с тем же префиксом префиллится только с дельты.
+    prefix_cache: Vec<u32>,
 }
 
-impl CandleModel {
-    fn forward(&mut self, ids: &[u32], start_pos: usize) -> Result<candle_core::Tensor> {
-        match self {
-            Self::Llama { model, caches } => model.forward(ids, start_pos, caches),
-            Self::Qwen35 { model, cache } => model.forward(ids, start_pos, cache),
+impl BurnEngine {
+    /// Загрузка модели из `models/` (каталог задаёт `llm_model` в settings.toml).
+    pub fn load(models_dir: &std::path::Path) -> Result<Self> {
+        let started = Instant::now();
+        let dir = models_dir.join(config::model_name());
+        // Модели не качаются сами: что скачать — решает пользователь (Настройки
+        // → Модель или мастер первого запуска). Здесь только честная ошибка,
+        // если выбранной модели на диске нет.
+        if !crate::model_fetch::qwen35_ready(&dir) {
+            bail!(
+                "Модель {} не скачана (каталог {} пуст или неполон). Выбери «Скачать» в Настройках → Модель — загрузка покажет прогресс и подключит модель сама",
+                config::model_name(),
+                dir.display()
+            );
         }
-    }
 
-    fn rope_len(&self) -> usize {
-        match self {
-            Self::Llama { model, .. } => model.rope_len(),
-            Self::Qwen35 { model, .. } => model.rope_len(),
-        }
-    }
-
-    fn num_hidden_layers(&self) -> usize {
-        match self {
-            Self::Llama { model, .. } => model.config().num_hidden_layers,
-            Self::Qwen35 { model, .. } => model.config.num_hidden_layers,
-        }
-    }
-
-    fn vocab_size(&self) -> usize {
-        match self {
-            Self::Llama { model, .. } => model.config().vocab_size,
-            Self::Qwen35 { model, .. } => model.config.vocab_size,
-        }
-    }
-
-    fn reset_caches(&mut self) {
-        match self {
-            Self::Llama { caches, .. } => {
-                for c in caches {
-                    c.reset();
-                }
-            }
-            Self::Qwen35 { model, cache } => {
-                *cache = model.new_cache();
-            }
-        }
-    }
-}
-
-/// Загружает модель из каталога по её config.json (qwen3_5_text → Qwen3.5,
-/// иначе — Llama-семейство: MiniCPM5).
-fn load_model_dir(
-    models_dir: &std::path::Path,
-) -> Result<(CandleModel, Tokenizer, Vec<u32>, bool, &'static str)> {
-    let dir = models_dir.join(config::model_name());
-    // Модели не качаются сами: что скачать — решает пользователь (Настройки
-    // → Модель или мастер первого запуска). Здесь только честная ошибка,
-    // если выбранной модели на диске нет.
-    if config::model_name() == super::qwen35::LOCAL_DIR_NAME
-        && !crate::model_fetch::qwen35_ready(&dir)
-    {
-        bail!(
-            "Модель {} не скачана (каталог {} пуст или неполон). Выбери «Скачать» в Настройках → Модель — загрузка покажет прогресс и подключит модель сама",
-            config::model_name(),
-            dir.display()
-        );
-    }
-    if super::qwen35::Qwen35Config::is_qwen35_config(&dir.join("config.json")) {
-        let device = pick_device();
-        let model = super::qwen35::Qwen35Model::load(&dir, &device)
+        let device = burn_common::pick_device();
+        let model = Qwen35Model::load(&dir, &device)
             .with_context(|| format!("Не удалось загрузить Qwen3.5 из {}", dir.display()))?;
         let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))
             .map_err(|e| anyhow::anyhow!("Не удалось загрузить токенизатор: {e}"))?;
@@ -140,104 +85,27 @@ fn load_model_dir(
             eos_ids
         );
         let cache = model.new_cache();
-        Ok((
-            CandleModel::Qwen35 { model, cache },
-            tokenizer,
-            eos_ids,
-            false,
-            template::QWEN_ASSISTANT_PREFIX,
-        ))
-    } else {
-        // Не qwen3.5: остаётся старый MiniCPM5-1B. Если и его на диске
-        // нет, говорим про выбранную модель и кнопку «Скачать»: веса
-        // тянуть руками не нужно, приложение качает их само.
-        let files = match config::ensure_model_downloaded(models_dir) {
-            Ok(files) => files,
-            Err(_) => bail!(
-                "Модель «{}» не скачана (в каталоге {} её нет) — открой Настройки → Модели и нажми «Скачать»",
-                config::model_name(),
-                dir.display()
-            ),
-        };
-        let started = Instant::now();
-        let cfg = ModelConfig::load(&files.config)?;
-        let eos_ids = cfg.eos_ids();
-        let bos_id = cfg.bos_id();
-        let prompt_bos = cfg.use_bos_in_template();
-
-        let device = pick_device();
-        let model = super::model::LlamaModel::load(&files, cfg, &device)
-            .context("Не удалось загрузить веса MiniCPM5-1B")?;
-
-        let tokenizer = Tokenizer::from_file(&files.tokenizer)
-            .map_err(|e| anyhow::anyhow!("Не удалось загрузить токенизатор: {e}"))?;
-        let mut eos_ids = eos_ids;
-        for stop in EXTRA_STOP_TOKENS {
-            if let Some(id) = tokenizer.token_to_id(stop)
-                && !eos_ids.contains(&id)
-            {
-                eos_ids.push(id);
-            }
-        }
-        println!(
-            "   LLM: bos_id={:?}, eos_ids={:?}, слоёв={}, vocab={}",
-            bos_id,
-            eos_ids,
-            model.config().num_hidden_layers,
-            model.config().vocab_size
-        );
-        println!("✅ MiniCPM5-1B загружена за {:.1?}", started.elapsed());
-        let caches = vec![super::model::KvCache::new(); model.config().num_hidden_layers];
-        Ok((
-            CandleModel::Llama { model, caches },
-            tokenizer,
-            eos_ids,
-            prompt_bos,
-            "",
-        ))
-    }
-}
-
-pub struct CandleEngine {
-    engine: CandleModel,
-    tokenizer: Tokenizer,
-    eos_ids: Vec<u32>,
-    prompt_bos: bool,
-    /// Дописка после `<|im_start|>assistant\n`: у Qwen3.5 — принудительно
-    /// закрытый блок рассуждений, у MiniCPM5 — пустая строка.
-    assistant_prefix: &'static str,
-    /// Токены, уже лежащие в KV-кэше (префикс последнего промпта + ответа).
-    /// Следующий вызов с тем же префиксом префиллится только с дельты.
-    prefix_cache: Vec<u32>,
-}
-
-impl CandleEngine {
-    /// Загрузка модели из `models/` (каталог задаёт `llm_model` в settings.toml).
-    pub fn load(models_dir: &std::path::Path) -> Result<Self> {
-        let started = Instant::now();
-        let (engine, tokenizer, eos_ids, prompt_bos, assistant_prefix) =
-            load_model_dir(models_dir)?;
 
         println!(
             "   LLM: слоёв={}, vocab={}, потолок контекста={}",
-            engine.num_hidden_layers(),
-            engine.vocab_size(),
-            engine.rope_len()
+            model.config.num_hidden_layers,
+            model.config.vocab_size,
+            model.rope_len()
         );
         println!("✅ LLM загружена за {:.1?}", started.elapsed());
 
         Ok(Self {
-            engine,
+            model,
+            cache,
             tokenizer,
             eos_ids,
-            prompt_bos,
-            assistant_prefix,
+            assistant_prefix: template::QWEN_ASSISTANT_PREFIX,
             prefix_cache: Vec::new(),
         })
     }
 
     fn reset(&mut self) {
-        self.engine.reset_caches();
+        self.cache.reset(&self.model);
         self.prefix_cache.clear();
     }
 
@@ -324,17 +192,7 @@ impl CandleEngine {
         mut on_sentence: impl FnMut(&str),
         mut on_progress: impl FnMut(&str),
     ) -> Result<String> {
-        let mut prompt = template::build_chat_prompt(
-            system,
-            history,
-            user,
-            if self.prompt_bos {
-                Some(template::MINICPM_BOS)
-            } else {
-                None
-            },
-            self.assistant_prefix,
-        );
+        let mut prompt = template::build_chat_prompt(system, history, user, self.assistant_prefix);
         if let Some(prefix) = prefill {
             prompt.push_str(prefix);
         }
@@ -357,7 +215,7 @@ impl CandleEngine {
         // контекста). Останов держат EOS, фильтр зацикливания, закрытый
         // tool-JSON и отмена — но не обрыв длинного ответа по счётчику.
         let token_budget =
-            generation_budget(self.engine.rope_len(), context.len(), params.max_tokens);
+            generation_budget(self.model.rope_len(), context.len(), params.max_tokens);
         if token_budget == 0 {
             anyhow::bail!("Промпт слишком длинный: {} токенов", context.len());
         }
@@ -391,8 +249,8 @@ impl CandleEngine {
 
         let t_prefill = Instant::now();
         let mut logits = self
-            .engine
-            .forward(&context[prefill_from..], prefill_from)?;
+            .model
+            .forward(&context[prefill_from..], prefill_from, &mut self.cache)?;
         let mut next_pos = context.len();
         let t_prefill = t_prefill.elapsed();
         let t_decode = Instant::now();
@@ -414,12 +272,13 @@ impl CandleEngine {
                 break;
             }
 
-            let last = logits.dim(0)? - 1;
+            // Логиты приходят с GPU в bf16 — сэмплеру нужен f32.
             let mut row: Vec<f32> = logits
-                .i((last, ..))?
-                .to_dtype(DType::F32)?
-                .flatten_all()?
-                .to_vec1()?;
+                .clone()
+                .cast(DType::F32)
+                .into_data()
+                .try_to_vec::<f32>()
+                .map_err(|e| anyhow::anyhow!("Не удалось прочитать логиты: {e}"))?;
 
             let penalty = params.repeat_penalty + 0.6 * loop_hits as f32;
             super::sampler::apply_repeat_penalty(&mut row, penalty, &context, params.repeat_window);
@@ -454,7 +313,7 @@ impl CandleEngine {
                 if context.len() - prompt_len >= token_budget {
                     break;
                 }
-                logits = self.engine.forward(&[tok], next_pos)?;
+                logits = self.model.forward(&[tok], next_pos, &mut self.cache)?;
                 next_pos += 1;
                 continue;
             }
@@ -479,7 +338,7 @@ impl CandleEngine {
                 if context.len() - prompt_len >= token_budget {
                     break;
                 }
-                logits = self.engine.forward(&[tok], next_pos)?;
+                logits = self.model.forward(&[tok], next_pos, &mut self.cache)?;
                 next_pos += 1;
                 continue;
             }
@@ -517,7 +376,7 @@ impl CandleEngine {
                 break;
             }
 
-            logits = self.engine.forward(&[tok], next_pos)?;
+            logits = self.model.forward(&[tok], next_pos, &mut self.cache)?;
             next_pos += 1;
         }
 

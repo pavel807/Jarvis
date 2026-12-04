@@ -1,6 +1,6 @@
 //! Загрузка моделей, у которых нет внешнего источника (HF/Mirai).
 //!
-//! Qwen3.5-0.8B (бэкенд candle) и GigaAM-v4 (распознавание) лежат
+//! Qwen3.5-0.8B (бэкенд burn) и GigaAM-v4 (распознавание) лежат
 //! в отдельном релизе GitHub — по умолчанию `pavel807/jarvis-models`, тег
 //! `models-v1`. Базовый URL можно переопределить переменной окружения
 //! `JARVIS_MODELS_BASE_URL`.
@@ -73,11 +73,11 @@ pub fn ensure_qwen35_with_progress(dir: &Path, progress: &mut dyn FnMut(u8)) -> 
     }
 }
 
-/// Имя архива модели candle в релизе jarvis-models: `qwen3.5-0.8b.tar.gz`.
+/// Имя архива модели в релизе jarvis-models: `qwen3.5-0.8b.tar.gz`.
 ///
 /// У каждой модели каталога свой архив; в релизе выложен не весь набор —
 /// и приложение говорит об этом прямо, вместо тихой ошибки загрузки.
-pub fn candle_archive(name: &str) -> String {
+pub fn burn_archive(name: &str) -> String {
     format!("{name}.tar.gz")
 }
 
@@ -91,8 +91,8 @@ fn remote_asset_exists(asset: &str) -> Option<bool> {
     }
 }
 
-/// Гарантирует наличие candle-модели в `dir` (каталог модели в models/).
-pub fn ensure_candle_model_with_progress(
+/// Гарантирует наличие модели в `dir` (каталог модели в models/).
+pub fn ensure_burn_model_with_progress(
     dir: &Path,
     name: &str,
     progress: &mut dyn FnMut(u8),
@@ -101,7 +101,7 @@ pub fn ensure_candle_model_with_progress(
         progress(100);
         return Ok(());
     }
-    let asset = candle_archive(name);
+    let asset = burn_archive(name);
     if remote_asset_exists(&asset) == Some(false) {
         bail!(
             "Весов модели «{name}» в релизе пока нет ({}): {}",

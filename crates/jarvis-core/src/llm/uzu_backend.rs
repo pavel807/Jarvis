@@ -335,7 +335,7 @@ impl UzuEngine {
                     .with_context(|| {
                         format!(
                             "Модель «{model_name}» не найдена ни в {}, ни в кэше Mirai, ни в каталоге — \
-                             выбери qwen3.5-*-mirai-* или поставь llm_backend = \"candle\"",
+                             выбери qwen3.5-*-mirai-* или поставь llm_backend = \"burn\"",
                             local_root.display()
                         )
                     })?

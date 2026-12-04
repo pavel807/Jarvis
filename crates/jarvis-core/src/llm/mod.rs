@@ -2,23 +2,26 @@
 //! с озвучкой по предложениям и отменой.
 //!
 //! Два бэкенда за общим интерфейсом [`LlmEngine`]:
-//! - [`candle_backend`] — чистый candle (MiniCPM5-1B-ru, Qwen3.5-0.8B),
-//!   реализации архитектур свои, работает на любой платформе;
+//! - [`burn_backend`] — burn 0.22 (CubeCL + kernel fusion): Qwen3.5-0.8B,
+//!   реализация архитектуры своя, работает на любой платформе (GPU через
+//!   wgpu: Metal/Vulkan/DX12, иначе CPU);
 //! - [`uzu_backend`] — движок Uzu (Mirai): Metal на macOS, Vulkan/CPU
 //!   на Windows и Linux, модели из каталога Mirai (Qwen3.5 0.8B–9B в 4/8-бит).
 //!
-//! Выбор — `llm_backend` в settings.toml (`"uzu"` | `"candle"`). Если uzu
-//! недоступен (нет сети для каталога, модель не скачалась) — автоматический
-//! откат на candle.
+//! Выбор — `llm_backend` в settings.toml (`"uzu"` | `"burn"`; `"candle"` —
+//! старый алиас, работает как `"burn"`). Если uzu недоступен (нет сети для
+//! каталога, модель не скачалась) — автоматический откат на burn.
 
 pub mod api_backend;
 pub mod api_models;
-pub mod candle_backend;
+/// LLM-бэкенд на burn 0.22: загрузка модели, префиксный кэш, стриминг.
+pub mod burn_backend;
+/// Фундамент LLM на burn 0.22: устройство, чтение safetensors, общая математика.
+pub mod burn_common;
 /// Каталог локальных моделей: что приложение умеет ставить и считать.
 pub mod catalog;
 pub mod config;
 pub mod endpoints;
-pub mod model;
 pub mod model_list;
 pub mod qwen35;
 pub mod sampler;
@@ -168,13 +171,14 @@ pub enum AudioMessage {
     Stop,
 }
 
-/// Диспетчер LLM-бэкендов: одинаковый потоковый интерфейс поверх candle и uzu.
+/// Диспетчер LLM-бэкендов: одинаковый потоковый интерфейс поверх burn и uzu.
 pub struct LlmEngine {
     backend: Backend,
 }
 
 enum Backend {
-    Candle(Box<candle_backend::CandleEngine>),
+    /// burn 0.22 (CubeCL + kernel fusion) — своя реализация Qwen3.5.
+    Burn(Box<burn_backend::BurnEngine>),
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     Uzu(Box<uzu_backend::UzuEngine>),
     /// Облачная модель через OpenAI-совместимый API (Яндекс GPT и другие).
@@ -183,7 +187,7 @@ enum Backend {
 
 impl LlmEngine {
     /// Загрузка бэкенда по настройке `llm_backend`. Uzu существует только
-    /// на macOS; если он недоступен — откат на candle, чтобы ассистент
+    /// на macOS; если он недоступен — откат на burn, чтобы ассистент
     /// не оставался без мозга.
     pub fn load(models_dir: &std::path::Path, events: &EventTx) -> Result<Self> {
         if config::backend() == "api" {
@@ -214,15 +218,15 @@ impl LlmEngine {
                     });
                 }
                 Err(e) => {
-                    eprintln!("⚠️ Uzu недоступен, откатываюсь на candle: {e:#}");
+                    eprintln!("⚠️ Uzu недоступен, откатываюсь на burn: {e:#}");
                     let _ = events.send(JarvisEvent::Log {
-                        message: format!("Uzu недоступен, включаю candle: {e}"),
+                        message: format!("Uzu недоступен, включаю burn: {e}"),
                     });
                 }
             }
         }
         Ok(Self {
-            backend: Backend::Candle(Box::new(candle_backend::CandleEngine::load(models_dir)?)),
+            backend: Backend::Burn(Box::new(burn_backend::BurnEngine::load(models_dir)?)),
         })
     }
 
@@ -269,7 +273,7 @@ impl LlmEngine {
         )
     }
 
-    /// Генерация с «вставленным началом ответа ассистента»: у candle `prefill`
+    /// Генерация с «вставленным началом ответа ассистента»: у burn `prefill`
     /// дописывается в промпт, у uzu форсирование tool-вызова делается
     /// JSON-грамматикой.
     #[allow(clippy::too_many_arguments)]
@@ -309,7 +313,7 @@ impl LlmEngine {
         on_progress: impl FnMut(&str),
     ) -> Result<String> {
         match &mut self.backend {
-            Backend::Candle(engine) => engine.generate_streaming_inner(
+            Backend::Burn(engine) => engine.generate_streaming_inner(
                 system,
                 history,
                 user,
@@ -349,7 +353,7 @@ impl LlmEngine {
 /// некому — и интерфейс должен это видеть, а не угадывать по settings.toml.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct BackendInfo {
-    /// "uzu" | "candle" | "api".
+    /// "uzu" | "burn" | "api".
     pub backend: String,
     /// Пресет облака ("yandex" | "gigachat" | "evolution" | "openai"), пусто
     /// для локальных.
@@ -746,17 +750,15 @@ pub fn model_dir_remove(name: &str) -> Result<()> {
 
 /// Есть ли выбранная локальная модель на диске. Отсутствие весов — не
 /// ошибка загрузки: пользователь мог ещё не нажать «Скачать». Для uzu
-/// проверяем каталог в кэше Mirai, для candle — готовность Qwen3.5.
-/// MiniCPM5 умеет докачиваться сам, поэтому для него попытку не блокируем.
+/// проверяем каталог в кэше Mirai, для burn — готовность Qwen3.5.
 fn local_model_present() -> bool {
     match config::backend().as_str() {
         "api" => true,
         "uzu" => uzu_backend::mirai_model_dir_by_name(&config::model_name()).is_some(),
-        _ => {
-            let name = config::model_name();
-            name != qwen35::LOCAL_DIR_NAME
-                || crate::model_fetch::qwen35_ready(&crate::paths::models_dir().join(&name))
-        }
+        // Локальная модель на burn: Qwen3.5-0.8B из models/.
+        _ => crate::model_fetch::qwen35_ready(
+            &crate::paths::models_dir().join(config::model_name()),
+        ),
     }
 }
 

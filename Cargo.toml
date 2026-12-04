@@ -20,8 +20,15 @@ serde = { version = "1.0", features = ["derive"] }
 toml = "0.8"
 urlencoding = "2.1"
 open = "5.4.2"
-candle-core = "0.11"
-candle-nn = "0.11"
+# burn 0.22 — фреймворк инференса вместо candle для локального LLM.
+# Бэкенд wgpu (CubeCL): одинаково работает на Metal (macOS), Vulkan и
+# DX12 (Windows/Linux). Фича fusion включает kernel fusion — слияние
+# элементарных операций в один скомпилированный ядерный проход.
+# Фича cpu даёт запасной бэкенд, когда GPU недоступен.
+burn = { version = "0.22", default-features = false, features = ["std", "wgpu", "fusion", "cpu"] }
+# Чтение safetensors-весов вручную (burn-store завязан на Module/Record,
+# а модели здесь рукописные) + mmap, чтобы не читать 1.7 ГБ в RAM.
+memmap2 = "0.9"
 tokenizers = "0.21"
 serde_json = "1"
 ureq = "3"

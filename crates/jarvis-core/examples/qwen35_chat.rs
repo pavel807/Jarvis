@@ -1,4 +1,4 @@
-//! Запуск Qwen3.5-0.8B на чистом candle (Metal, с откатом на CPU).
+//! Запуск Qwen3.5-0.8B на burn 0.22 (CubeCL + kernel fusion, Metal на macOS).
 //!
 //! Модель берётся из `models/qwen3.5-0.8b/` (уже скачана с Hugging Face:
 //! config.json, tokenizer.json и safetensors-веса).
@@ -11,7 +11,8 @@
 //! ```
 
 use anyhow::{Context, Result};
-use candle_core::{DType, Device, IndexOp};
+use burn::tensor::TensorData;
+use jarvis_core::llm::burn_common::pick_device;
 use jarvis_core::llm::qwen35::{self, Qwen35Model};
 use jarvis_core::llm::sampler;
 use std::io::{BufRead, Write};
@@ -30,19 +31,6 @@ const REPEAT_WINDOW: usize = 64;
 
 fn models_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models")
-}
-
-fn pick_device() -> Device {
-    match Device::new_metal(0) {
-        Ok(d) => {
-            println!("✅ Устройство: Metal");
-            d
-        }
-        Err(e) => {
-            eprintln!("⚠️ Metal недоступен ({e}), работаем на CPU");
-            Device::Cpu
-        }
-    }
 }
 
 struct Runner {
@@ -100,7 +88,7 @@ impl Runner {
         let mut cache = self.model.new_cache();
         let t0 = Instant::now();
         let mut logits = self.model.forward(&prompt_tokens, 0, &mut cache)?;
-        let _ = self.model.device().synchronize();
+        let _ = self.model.device().sync();
         let prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
 
         let prompt_len = context.len();
@@ -111,12 +99,12 @@ impl Runner {
 
         let debug = std::env::var("QWEN35_DEBUG").is_ok();
         for step in 0..max_tokens {
-            let last = logits.dim(0)? - 1;
             let mut row: Vec<f32> = logits
-                .i((last, ..))?
-                .to_dtype(DType::F32)?
-                .flatten_all()?
-                .to_vec1()?;
+                .clone()
+                .cast(burn::tensor::DType::F32)
+                .into_data()
+                .try_to_vec::<f32>()
+                .map_err(|e| anyhow::anyhow!("Не удалось прочитать логиты: {e}"))?;
 
             if debug && step < 8 {
                 let mut idx: Vec<u32> = (0..row.len() as u32).collect();
@@ -148,7 +136,7 @@ impl Runner {
 
             logits = self.model.forward(&[tok], prompt_len + step, &mut cache)?;
         }
-        let _ = self.model.device().synchronize();
+        let _ = self.model.device().sync();
         let decoded = context.len() - prompt_len;
         let ms_per_token = t_decode.elapsed().as_secs_f64() * 1e3 / decoded.max(1) as f64;
         Ok((text, prefill_ms, ms_per_token))
@@ -249,7 +237,7 @@ fn chat() -> Result<()> {
 }
 
 /// Отладка: логиты префилла на фиксированном промпте → /tmp/qwen35_rust_logits.bin
-/// (f32, все позиции) для сверки с python-референсом.
+/// (f32) для сверки с python-референсом.
 fn dump_logits() -> Result<()> {
     let runner = Runner::load()?;
     let prompt = qwen35::build_chat_prompt(SYSTEM_PROMPT, &[], "Привет");
@@ -269,9 +257,11 @@ fn dump_logits() -> Result<()> {
         .model
         .forward_with_inspector(&ids, 0, &mut cache, &mut |i, t| {
             let v: Vec<f32> = t
-                .to_dtype(DType::F32)
-                .and_then(|t| t.flatten_all())
-                .and_then(|t| t.to_vec1())
+                .clone()
+                .cast(burn::tensor::DType::F32)
+                .flatten::<1>(0, 1)
+                .into_data()
+                .try_to_vec::<f32>()
                 .unwrap_or_default();
             d.lock().unwrap().push((i, v));
         })?;
@@ -290,8 +280,13 @@ fn dump_logits() -> Result<()> {
         }
         println!("слоёв сохранено: {}", dumps.len());
     }
-    let _ = runner.model.device().synchronize();
-    let rows: Vec<f32> = logits.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+    let _ = runner.model.device().sync();
+    let rows: Vec<f32> = logits
+        .clone()
+        .cast(burn::tensor::DType::F32)
+        .into_data()
+        .try_to_vec::<f32>()
+        .map_err(|e| anyhow::anyhow!("Не удалось прочитать логиты: {e}"))?;
     let bytes: Vec<u8> = rows.iter().flat_map(|f: &f32| f.to_le_bytes()).collect();
     std::fs::write("/tmp/qwen35_rust_logits.bin", &bytes)?;
     println!(
@@ -299,19 +294,19 @@ fn dump_logits() -> Result<()> {
         rows.len()
     );
 
-    let last = &rows[rows.len() - runner.model.config.vocab_size..];
-    let mut idx: Vec<u32> = (0..last.len() as u32).collect();
-    idx.select_nth_unstable_by(9, |&a, &b| last[b as usize].total_cmp(&last[a as usize]));
+    let mut idx: Vec<u32> = (0..rows.len() as u32).collect();
+    idx.select_nth_unstable_by(9, |&a, &b| rows[b as usize].total_cmp(&rows[a as usize]));
     idx.truncate(10);
-    idx.sort_unstable_by(|&a, &b| last[b as usize].total_cmp(&last[a as usize]));
+    idx.sort_unstable_by(|&a, &b| rows[b as usize].total_cmp(&rows[a as usize]));
     for &i in &idx {
         println!(
             "   top {}: {:.4} {:?}",
             i,
-            last[i as usize],
+            rows[i as usize],
             runner.tokenizer.decode(&[i], true).unwrap_or_default()
         );
     }
+    let _ = TensorData::new(vec![0f32], [1]);
     Ok(())
 }
 
