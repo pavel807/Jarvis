@@ -845,6 +845,14 @@ class JarvisStore {
         this.transcript = text;
         break;
       }
+      case "partial_transcript": {
+        // Живой текст фразы: слова появляются, пока пользователь говорит.
+        // Итоговый транскрипт придёт следом и заменит его.
+        const text = event.text.trim();
+        if (!text) break;
+        this.transcript = text;
+        break;
+      }
       case "command_matched":
         this.action = event.name;
         break;

@@ -65,7 +65,14 @@ fn main() -> Result<()> {
                 JarvisEvent::WakeWordDetected { name, score } => {
                     println!("🎯 Wake word: {} ({:.3})", name, score)
                 }
-                JarvisEvent::Transcript { text } => println!("📝 Распознано: {}", text),
+                JarvisEvent::Transcript { text } => println!("\r\x1b[2K📝 Распознано: {}", text),
+                // Живой текст фразы: перезаписывает предыдущий, чтобы в
+                // консоли не сыпало десяток строк.
+                JarvisEvent::PartialTranscript { text } => {
+                    use std::io::Write as _;
+                    print!("\r\x1b[2K🎤 {text}");
+                    let _ = std::io::stdout().flush();
+                }
                 JarvisEvent::CommandMatched { name } => println!("✅ Команда: {}", name),
                 JarvisEvent::CommandNotFound { text } => println!("❓ Не найдено: {}", text),
                 JarvisEvent::ActionStarted { tool, summary } => {

@@ -17,6 +17,56 @@ pub const SAMPLE_RATE: i32 = 16_000;
 /// Значения задаёт сам чекпойнт (блок streaming.contexts в конфиге).
 pub const FUTURE_CONTEXTS_MS: &[u32] = &[160, 320, 640];
 
+/// Склеить кусок текста с промежуточным.
+///
+/// Событие приходит кусками («Запро», « с», « выпол»), и пробел между словами
+/// часто уже есть в куске — свой пробел добавлять нельзя, иначе текст
+/// рассыпается. Но событие может прийти и всем текстом заново: такой случай
+/// узнаём по совпадению начала и заменяем текст целиком.
+pub fn merge_interim(current: &str, part: &str) -> String {
+    if part.is_empty() {
+        return current.to_string();
+    }
+    if current.is_empty() {
+        return part.to_string();
+    }
+    if part.starts_with(current) {
+        // Событие пришло целиком — заменяем.
+        return part.to_string();
+    }
+    if current.ends_with(part) {
+        // Тот же кусок повторно — не дублируем.
+        return current.to_string();
+    }
+    format!("{current}{part}")
+}
+
+/// Контекст стриминга по умолчанию: сколько будущего аудио ждёт модель
+/// перед разбором чанка.
+///
+/// Задаётся переменной окружения JARVIS_ASR_STREAM_CONTEXT_MS (160, 320 или
+/// 640 мс). По умолчанию 640 — как в апстриме: меньше значит отклик быстрее,
+/// но точность ниже.
+pub fn default_context_ms() -> u32 {
+    match std::env::var("JARVIS_ASR_STREAM_CONTEXT_MS").ok().as_deref() {
+        Some("160") => 160,
+        Some("320") => 320,
+        _ => 640,
+    }
+}
+
+/// Включён ли живой поток распознавания.
+///
+/// Это дополнительный путь: он даёт текст по ходу речи. Если мешает (лишняя
+/// нагрузка, шум в промежуточном тексте), его выключают переменной окружения,
+/// и движок работает ровно как раньше.
+pub fn streaming_enabled() -> bool {
+    !matches!(
+        std::env::var("JARVIS_ASR_STREAMING").ok().as_deref(),
+        Some("0") | Some("off") | Some("no") | Some("false")
+    )
+}
+
 /// Голова GigaAM-v4: какую из двух RNN-T-голов читать.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Head {
@@ -354,6 +404,283 @@ mod imp {
         }
     }
 
+    impl GigaAmAsr {
+        /// Открыть живую сессию распознавания: аудио уходит чанками прямо
+        /// во время речи, промежуточный текст приходит событиями.
+        ///
+        /// Сессия переиспользуется между фразами: поток сбрасывается, а
+        /// модель и её веса остаются теми же.
+        pub fn open_stream(&self, future_context_ms: u32) -> Result<StreamingAsr> {
+            StreamingAsr::open(self, future_context_ms)
+        }
+    }
+
+    /// Живая сессия потокового распознавания.
+    ///
+    /// Отличие от офлайна — не в тексте, а в моменте ответа: модель
+    /// разбирает речь, пока пользователь ещё говорит, и конец реплики не
+    /// ждёт. Ценой становится урезанный контекст: future_context_ms — сколько
+    /// будущего аудио ждёт модель (160, 320 или 640 мс).
+    pub struct StreamingAsr {
+        session: *mut Session,
+        request: *mut Request,
+        /// Размер чанка, который просит библиотека (обычно 320 = 20 мс).
+        chunk: usize,
+        /// Смещение следующего чанка от начала потока, в сэмплах.
+        next_start_sample: i64,
+        /// Текущий промежуточный текст: то, что уже услышано.
+        interim: String,
+        /// Поток закрыт: после finish аудио не принимается.
+        finished: bool,
+    }
+
+    // SAFETY: Send — структура хранит только хендлы C-библиотеки, Rust-данных
+    // в ней нет: перемещение между потоками допустимо.
+    unsafe impl Send for StreamingAsr {}
+
+    impl StreamingAsr {
+        /// Открыть живую сессию распознавания.
+        ///
+        /// future_context_ms — сколько будущего аудио ждёт модель перед
+        /// разбором чанка: 160, 320 или 640 мс.
+        pub fn open(asr: &GigaAmAsr, future_context_ms: u32) -> Result<Self> {
+            if !super::FUTURE_CONTEXTS_MS.contains(&future_context_ms) {
+                bail!(
+                    "неизвестный контекст стриминга {future_context_ms} мс: доступно {:?}",
+                    super::FUTURE_CONTEXTS_MS
+                );
+            }
+            let backend_c = CStrPtr::new(&asr.backend);
+            let backend_cfg = BackendConfig {
+                backend: backend_c.as_ptr(),
+                device: 0,
+                threads: asr.threads,
+            };
+            let task = CStrPtr::new("asr");
+            let mode = CStrPtr::new("streaming");
+
+            // Голова e2e — с пунктуацией и регистром, как в офлайне. Если
+            // семейство стриминга опцию не принимает, сессия поднимается
+            // без неё: текст выйдет без знаков, но распознавание будет.
+            let mut session: *mut Session = std::ptr::null_mut();
+            let mut last_err: Option<anyhow::Error> = None;
+            for with_head in [true, false] {
+                let options = OptionsGuard::new();
+                let mut opt_err = None;
+                if with_head {
+                    opt_err = options.set("gigaam_asr.head", Head::E2e.name()).err();
+                }
+                if opt_err.is_none() {
+                    opt_err = options
+                        .set("gigaam_asr.future_context_ms", &future_context_ms.to_string())
+                        .err();
+                }
+                if let Some(e) = opt_err {
+                    last_err = Some(e);
+                    continue;
+                }
+                // SAFETY: указатели модели, задачи и режима живут до конца
+                // вызова; опции копируются библиотекой при создании сессии.
+                let created = unsafe {
+                    check(
+                        crate::audiocpp_ffi::audiocpp_session_create(
+                            asr.model,
+                            task.as_ptr(),
+                            mode.as_ptr(),
+                            &backend_cfg,
+                            options.0 as *const std::os::raw::c_void,
+                            &mut session,
+                        ),
+                        "audiocpp_session_create (streaming)",
+                    )
+                };
+                match created {
+                    Ok(()) => {
+                        last_err = None;
+                        break;
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            if let Some(e) = last_err {
+                bail!("не поднять сессию стриминга GigaAM-v4: {e:#}");
+            }
+
+            let request = unsafe { crate::audiocpp_ffi::audiocpp_request_create() };
+            if request.is_null() {
+                // SAFETY: сессия создана библиотекой — её нужно освободить.
+                unsafe { crate::audiocpp_ffi::audiocpp_session_free(session) };
+                bail!("audiocpp_request_create вернул null");
+            }
+            let mut stream = Self {
+                session,
+                request,
+                chunk: (SAMPLE_RATE as usize / 50).max(1),
+                next_start_sample: 0,
+                interim: String::new(),
+                finished: false,
+            };
+            // Политика потока: библиотека сама скажет, чанки какой длины она
+            // хочет (для GigaAM — 20 мс).
+            let mut preferred: i64 = 0;
+            unsafe {
+                let _ = crate::audiocpp_ffi::audiocpp_stream_policy(
+                    stream.session,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut preferred,
+                    std::ptr::null_mut(),
+                );
+            }
+            if preferred > 0 {
+                stream.chunk = preferred as usize;
+            }
+            // Старт потока: сессия готова принимать аудио. При ошибке stream
+            // освобождается через Drop — хендлы не текут.
+            unsafe {
+                check(
+                    crate::audiocpp_ffi::audiocpp_stream_start(stream.session, stream.request),
+                    "audiocpp_stream_start",
+                )?;
+            }
+            Ok(stream)
+        }
+
+        /// Начать фразу: сбросить поток и забыть прошлый текст.
+        pub fn start(&mut self) -> Result<()> {
+            // SAFETY: сессия и запрос живут до конца вызова.
+            unsafe {
+                check(
+                    crate::audiocpp_ffi::audiocpp_stream_start(self.session, self.request),
+                    "audiocpp_stream_start",
+                )?;
+            }
+            self.next_start_sample = 0;
+            self.interim.clear();
+            self.finished = false;
+            Ok(())
+        }
+
+        /// Подать аудио в поток.
+        ///
+        /// Возвращает промежуточный текст, если он есть: пока пользователь
+        /// говорит, интерфейс показывает, что уже услышано.
+        pub fn push(&mut self, samples: &[f32]) -> Result<Option<String>> {
+            if self.finished {
+                bail!("поток закрыт: аудио больше не принимается");
+            }
+            let mut offset = 0usize;
+            while offset < samples.len() {
+                let end = (offset + self.chunk).min(samples.len());
+                let slice = &samples[offset..end];
+                let mut event: *mut crate::audiocpp_ffi::Event = std::ptr::null_mut();
+                // SAFETY: срез живёт до конца вызова; хендл события
+                // освобождается через EventGuard.
+                unsafe {
+                    check(
+                        crate::audiocpp_ffi::audiocpp_stream_push(
+                            self.session,
+                            slice.as_ptr(),
+                            slice.len(),
+                            SAMPLE_RATE,
+                            1,
+                            self.next_start_sample,
+                            &mut event,
+                        ),
+                        "audiocpp_stream_push",
+                    )?;
+                }
+                self.next_start_sample += slice.len() as i64;
+                offset = end;
+                if !event.is_null() {
+                    let guard = EventGuard(event);
+                    if let Some(part) = event_text(guard.0) {
+                        self.merge(&part);
+                    }
+                }
+                // События, которые семейство положило само (например, активность
+                // голоса): забираем все.
+                loop {
+                    let mut extra: *mut crate::audiocpp_ffi::Event = std::ptr::null_mut();
+                    // SAFETY: сессия жива; хендл события освобождается через
+                    // EventGuard.
+                    unsafe {
+                        check(
+                            crate::audiocpp_ffi::audiocpp_stream_next_event(
+                                self.session,
+                                &mut extra,
+                            ),
+                            "audiocpp_stream_next_event",
+                        )?;
+                    }
+                    if extra.is_null() {
+                        break;
+                    }
+                    let guard = EventGuard(extra);
+                    if let Some(part) = event_text(guard.0) {
+                        self.merge(&part);
+                    }
+                }
+            }
+            if self.interim.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(self.interim.clone()))
+            }
+        }
+
+        /// Итоговый текст фразы: закрывает поток.
+        pub fn finish(&mut self) -> Result<String> {
+            let mut result: *mut AbiResult = std::ptr::null_mut();
+            // SAFETY: хендл результата живёт до audiocpp_result_free.
+            unsafe {
+                check(
+                    crate::audiocpp_ffi::audiocpp_stream_finish(self.session, &mut result),
+                    "audiocpp_stream_finish",
+                )?;
+            }
+            let guard = ResultGuard(result);
+            let final_text = unsafe { result_text(guard.0) }.unwrap_or_default();
+            self.finished = true;
+            let final_text = final_text.trim().to_string();
+            if final_text.is_empty() {
+                // Финал пуст — отдаём то, что накопилось по ходу речи.
+                return Ok(self.interim.trim().to_string());
+            }
+            Ok(final_text)
+        }
+
+        /// Бросить фразу: поток сбрасывается, следующий начнётся заново.
+        pub fn abort(&mut self) {
+            // SAFETY: сессия жива; сброс сбрасывает поток в библиотеке.
+            unsafe {
+                let _ = crate::audiocpp_ffi::audiocpp_stream_reset(self.session);
+            }
+            self.next_start_sample = 0;
+            self.interim.clear();
+            self.finished = false;
+        }
+
+        /// Дописать кусок текста к промежуточному.
+        fn merge(&mut self, part: &str) {
+            self.interim = super::merge_interim(&self.interim, part);
+        }
+    }
+
+    impl Drop for StreamingAsr {
+        fn drop(&mut self) {
+            // SAFETY: хендлы созданы библиотекой, каждый освобождается один раз.
+            unsafe {
+                if !self.session.is_null() {
+                    crate::audiocpp_ffi::audiocpp_session_free(self.session);
+                }
+                if !self.request.is_null() {
+                    crate::audiocpp_ffi::audiocpp_request_free(self.request);
+                }
+            }
+        }
+    }
+
     /// Текст события потока: событие читается через те же accessors, что и
     /// результат. None — у события нет текста (например, voice activity).
     fn event_text(event: *const crate::audiocpp_ffi::Event) -> Option<String> {
@@ -508,10 +835,66 @@ mod imp {
         ) -> Result<String> {
             bail!("audio.cpp не слинкована: сборка без поддержки ASR")
         }
+
+        pub fn open_stream(&self, _future_context_ms: u32) -> Result<StreamingAsr> {
+            bail!("audio.cpp не слинкована: сборка без поддержки ASR")
+        }
+    }
+
+    /// Библиотека audio.cpp не слинкована — сборка без ASR.
+    pub struct StreamingAsr;
+
+    impl StreamingAsr {
+        pub fn open(_asr: &GigaAmAsr, _future_context_ms: u32) -> Result<Self> {
+            bail!("audio.cpp не слинкована: сборка без поддержки ASR")
+        }
+
+        pub fn start(&mut self) -> Result<()> {
+            bail!("audio.cpp не слинкована: сборка без поддержки ASR")
+        }
+
+        pub fn push(&mut self, _samples: &[f32]) -> Result<Option<String>> {
+            bail!("audio.cpp не слинкована: сборка без поддержки ASR")
+        }
+
+        pub fn finish(&mut self) -> Result<String> {
+            bail!("audio.cpp не слинкована: сборка без поддержки ASR")
+        }
+
+        pub fn abort(&mut self) {}
     }
 }
 
-pub use imp::GigaAmAsr;
+pub use imp::{GigaAmAsr, StreamingAsr};
+
+#[cfg(test)]
+mod tests {
+    use super::merge_interim;
+
+    #[test]
+    fn куски_склеиваются_без_лишнего_пробела() {
+        // Куски приходят с пробелом внутри — свой добавлять нельзя.
+        assert_eq!(merge_interim("Запро", " с"), "Запро с");
+        assert_eq!(merge_interim("Запро с", " выпол"), "Запро с выпол");
+    }
+
+    #[test]
+    fn событие_целиком_заменяет_текст() {
+        assert_eq!(merge_interim("Запро", "Запрос выполнен, сэр."), "Запрос выполнен, сэр.");
+    }
+
+    #[test]
+    fn повтор_того_же_куска_не_дублируется() {
+        assert_eq!(merge_interim("Запрос выполнен", " выполнен"), "Запрос выполнен");
+    }
+
+    #[test]
+    fn пустые_куски_не_ломают_текст() {
+        assert_eq!(merge_interim("Запрос", ""), "Запрос");
+        assert_eq!(merge_interim("", "Запрос"), "Запрос");
+        assert_eq!(merge_interim("", ""), "");
+    }
+}
 
 /// Имя файла пакета GigaAM-v4 в каталоге моделей: энкодер F16, головы F32
 /// (так же названы готовые пакеты на HuggingFace).

@@ -4,13 +4,14 @@
 //! другой сценарий: запись идёт, пока её держат, а результат уходит в тот
 //! же конвейер, что и голосовая команда.
 
+use jarvis_core::asr::audiocpp::{StreamingAsr, default_context_ms, streaming_enabled};
 use jarvis_core::audio;
 use jarvis_core::events::JarvisEvent;
 use jarvis_core::paths;
 use jarvis_core::stt::Stt;
 use jarvis_core::wake::SAMPLE_RATE;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, Sender, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,10 +29,8 @@ struct Session {
     stop: Arc<AtomicBool>,
     /// Поток захвата: держит cpal-стрим, пока не остановлен.
     worker: std::thread::JoinHandle<()>,
-    /// Накопленный звук в нативной частоте микрофона.
-    samples: Arc<Mutex<Vec<f32>>>,
-    /// Частота микрофона: в неё приходят чанки, а распознавание ждёт 16 кГц.
-    native_rate: usize,
+    /// Итог распознавания: его отдаёт поток захвата, когда запись закрыта.
+    text_rx: Receiver<Result<String, String>>,
 }
 
 /// Начать запись.
@@ -51,6 +50,8 @@ pub fn start(state: &PttState, events: &Sender<JarvisEvent>) -> Result<String, S
     let samples = Arc::new(Mutex::new(Vec::new()));
     let stop = Arc::new(AtomicBool::new(false));
     let (ready_tx, ready_rx) = sync_channel::<Result<usize, String>>(1);
+    // Итог распознавания: его отдаёт поток захвата, когда запись закрыта.
+    let (text_tx, text_rx) = channel::<Result<String, String>>();
 
     let worker_samples = Arc::clone(&samples);
     let worker_stop = Arc::clone(&stop);
@@ -75,6 +76,32 @@ pub fn start(state: &PttState, events: &Sender<JarvisEvent>) -> Result<String, S
             return;
         }
 
+        // Модель и живая сессия: грузим, пока идёт запись. Звук, пришедший за
+        // это время, стоит в очереди канала — ничего не теряется.
+        let mut stt = match Stt::load(&paths::models_dir()) {
+            Ok(stt) => Some(stt),
+            Err(e) => {
+                let _ = worker_events.send(JarvisEvent::Error {
+                    message: format!(
+                        "Модель распознавания не скачана: {e:#}. Скачай её в Настройках → Модели."
+                    ),
+                });
+                None
+            }
+        };
+        let mut session: Option<StreamingAsr> = match stt.as_mut() {
+            Some(stt) if streaming_enabled() => match stt.open_stream(default_context_ms()) {
+                Ok(session) => Some(session),
+                Err(e) => {
+                    let _ = worker_events.send(JarvisEvent::Error {
+                        message: format!("Живое распознавание не поднялось: {e:#}"),
+                    });
+                    None
+                }
+            },
+            _ => None,
+        };
+
         let mut level = 0.0f32;
         let mut last_emit = Instant::now();
         loop {
@@ -90,6 +117,12 @@ pub fn start(state: &PttState, events: &Sender<JarvisEvent>) -> Result<String, S
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .extend_from_slice(&chunk);
+                    // Живой поток: текст появляется, пока кнопка нажата.
+                    if let Some(session) = session.as_mut()
+                        && let Ok(Some(text)) = session.push(&chunk)
+                    {
+                        let _ = worker_events.send(JarvisEvent::PartialTranscript { text });
+                    }
                     // Уровень считаем так же, как движок: RMS с подпоркой по
                     // пику, иначе тихая речь не видна на индикаторе.
                     let rms = audio::calculate_rms(&chunk);
@@ -108,6 +141,17 @@ pub fn start(state: &PttState, events: &Sender<JarvisEvent>) -> Result<String, S
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         }
+        // Итог живой фразы: поток закрывается вместе с записью. Если он
+        // пуст, фразу узнаём запасным офлайн-путём.
+        let text = match session.as_mut() {
+            Some(session) => match session.finish() {
+                Ok(text) if !text.trim().is_empty() => text,
+                _ => offline_text(stt.as_mut(), &worker_samples, native_rate),
+            },
+            None => offline_text(stt.as_mut(), &worker_samples, native_rate),
+        };
+        let _ = text_tx.send(Ok(text));
+
         // Микрофон освобождаем: стрим умирает вместе с потоком.
         drop(stream);
         let _ = worker_events.send(JarvisEvent::AudioLevel {
@@ -117,12 +161,11 @@ pub fn start(state: &PttState, events: &Sender<JarvisEvent>) -> Result<String, S
     });
 
     match ready_rx.recv_timeout(Duration::from_secs(10)) {
-        Ok(Ok(native_rate)) => {
+        Ok(Ok(_native_rate)) => {
             *guard = Some(Session {
                 stop,
                 worker,
-                samples,
-                native_rate,
+                text_rx,
             });
             Ok("listening".into())
         }
@@ -140,9 +183,27 @@ pub fn start(state: &PttState, events: &Sender<JarvisEvent>) -> Result<String, S
     }
 }
 
+/// Запасной путь: распознать накопленное офлайн-путь.
+///
+/// Живой поток — основной, но если он не дал текста (модель не поднялась или
+/// поток сломался), фразу узнаём целиком, как раньше.
+fn offline_text(stt: Option<&mut Stt>, samples: &Arc<Mutex<Vec<f32>>>, native_rate: usize) -> String {
+    let Some(stt) = stt else {
+        return String::new();
+    };
+    let samples = samples.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if samples.is_empty() {
+        return String::new();
+    }
+    // Распознавание ждёт 16 кГц: ресемплируем нативный звук.
+    let pcm = audio::resample_audio(&samples, native_rate, SAMPLE_RATE);
+    stt.transcribe(&pcm).unwrap_or_default()
+}
+
 /// Остановить запись, распознать речь и отдать её в конвейер.
 ///
-/// Распознавание идёт в фоне: модель грузится секунды, а интерфейс не
+/// Фраза узнана в потоке захвата — пока кнопка была нажата, поэтому здесь
+/// остаётся только забрать готовый текст. Ждём его в фоне: интерфейс не
 /// должен висеть.
 pub fn stop(state: &PttState, shared: &Arc<Shared>) -> Result<(), String> {
     let session = state
@@ -156,37 +217,21 @@ pub fn stop(state: &PttState, shared: &Arc<Shared>) -> Result<(), String> {
     session.stop.store(true, Ordering::SeqCst);
     let _ = session.worker.join();
 
-    let samples = session
-        .samples
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let native_rate = session.native_rate;
-    if samples.is_empty() {
-        return Err("Запись пуста — нечего распознавать".into());
-    }
-
+    let text_rx = session.text_rx;
     let events = shared.events();
     let shared = Arc::clone(shared);
     std::thread::spawn(move || {
-        // Распознавание ждёт 16 кГц: ресемплируем нативный звук.
-        let pcm = audio::resample_audio(&samples, native_rate, SAMPLE_RATE);
-        let mut stt = match Stt::load(&paths::models_dir()) {
-            Ok(stt) => stt,
-            Err(e) => {
-                let _ = events.send(JarvisEvent::Error {
-                    message: format!(
-                        "Модель распознавания не скачана: {e:#}. Скачай её в Настройках → Модели."
-                    ),
-                });
+        // Итог даёт поток захвата: фраза узнана, пока кнопка была нажата.
+        // Ждём его в фоне — интерфейс не должен висеть.
+        let text = match text_rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(Ok(text)) => text,
+            Ok(Err(message)) => {
+                let _ = events.send(JarvisEvent::Error { message });
                 return;
             }
-        };
-        let text = match stt.transcribe(&pcm) {
-            Ok(text) => text,
-            Err(e) => {
+            Err(_) => {
                 let _ = events.send(JarvisEvent::Error {
-                    message: format!("Распознавание не удалось: {e:#}"),
+                    message: "Распознавание не ответило — попробуй ещё раз".into(),
                 });
                 return;
             }

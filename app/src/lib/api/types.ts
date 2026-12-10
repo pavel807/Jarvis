@@ -165,6 +165,7 @@ export type EngineEvent =
   | { type: "state_changed"; state: string }
   | { type: "wake_word_detected"; name: string; score: number }
   | { type: "transcript"; text: string }
+  | { type: "partial_transcript"; text: string }
   | { type: "command_matched"; name: string }
   | { type: "command_not_found"; text: string }
   | { type: "action_started"; tool: string; summary: string }

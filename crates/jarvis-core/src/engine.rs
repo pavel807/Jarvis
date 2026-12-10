@@ -1,5 +1,6 @@
 //! Конечный автомат ассистента: wake word → команда → LLM.
 
+use crate::asr::stream_worker::{StreamCmd, StreamOut, spawn_stream_worker};
 use crate::audio::{calculate_rms, spawn_stream};
 use crate::commands::{CommandsConfig, execute_command, get_global_config};
 use crate::events::{EventTx, JarvisEvent};
@@ -41,6 +42,47 @@ const STT_TIMEOUT: Duration = Duration::from_secs(45);
 /// пре-ролл следующей фразы. Пользователь нередко начинает говорить сразу
 /// после ответа — раньше этот хвост выбрасывался, и начало фразы терялось.
 const POST_SPEAK_KEEP_SECS: f32 = 0.6;
+
+/// Пре-ролл фразы: начало слова из кольца истории микрофона.
+///
+/// Возвращает копию: начало слова — часть реплики, и поток распознавания
+/// должен получить его вместе с остальной фразой.
+fn take_preroll(history: &VecDeque<f32>, preroll_samples: usize) -> Vec<f32> {
+    let hist_len = history.len();
+    let take_samples = hist_len.min(preroll_samples);
+    if take_samples == 0 {
+        return Vec::new();
+    }
+    let start_idx = hist_len - take_samples;
+    history.iter().skip(start_idx).copied().collect()
+}
+
+/// Начать живую фразу: поток сбрасывается, и в него пойдут новые чанки.
+fn stream_begin(tx: &Sender<StreamCmd>) {
+    let _ = tx.send(StreamCmd::Start);
+}
+
+/// Подождать итог живого потока: он может прийти чуть позже офлайна.
+///
+/// Ждём недолго и только когда офлайн-текст пуст — обычно итог уже на месте.
+fn wait_stream_final(
+    rx: &Receiver<StreamOut>,
+    slot: &mut Option<String>,
+    timeout: Duration,
+) -> Option<String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        while let Ok(out) = rx.try_recv() {
+            if let StreamOut::Final(text) = out {
+                *slot = Some(text);
+            }
+        }
+        if slot.is_some() || Instant::now() >= deadline {
+            return slot.clone();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
 
 #[derive(PartialEq, Debug, Clone, Copy)]
 enum AppState {
@@ -298,6 +340,14 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
 
     let stt = Arc::new(Mutex::new(stt));
     let (stt_tx, stt_rx) = spawn_stt_worker(Arc::clone(&stt));
+    // Живое распознавание: аудио уходит в поток по ходу речи, поэтому
+    // интерфейс показывает текст раньше, чем фраза закончилась.
+    let streaming = crate::asr::audiocpp::streaming_enabled();
+    let (stream_tx, stream_rx) = spawn_stream_worker(
+        Arc::clone(&stt),
+        crate::asr::audiocpp::default_context_ms(),
+        streaming,
+    );
 
     let mut first_wait = true;
     let det = loop {
@@ -405,12 +455,30 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
     let mut rng = rand::thread_rng();
     let mut last_mic_level_emit = Instant::now() - Duration::from_millis(MIC_LEVEL_INTERVAL_MS);
     let mut mic_held_level = 0.0f32;
+    // Итог живого потока: приходит раньше офлайна и подменяет его, если тот
+    // не узнал ничего.
+    let mut stream_final: Option<String> = None;
 
     let _ = h.events.send(JarvisEvent::StateChanged {
         state: "wake_word".into(),
     });
 
     loop {
+        // Живой поток: промежуточный текст текущей фразы уходит в интерфейс
+        // сразу, итог — в запас. Дренаж каждый виток (чанк микрофона ≈ 85 мс),
+        // поэтому текст в интерфейсе живой.
+        while let Ok(out) = stream_rx.try_recv() {
+            match out {
+                StreamOut::Interim(text) => {
+                    let _ = h.events.send(JarvisEvent::PartialTranscript { text });
+                }
+                StreamOut::Final(text) => stream_final = Some(text),
+                StreamOut::Failed(reason) => {
+                    eprintln!("⚠️ Живое распознавание не работает: {reason}");
+                }
+            }
+        }
+
         if h.wakeword_reload.load(Ordering::SeqCst) && state == AppState::WaitingForWakeWord {
             h.wakeword_reload.store(false, Ordering::SeqCst);
             let snap = h.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
@@ -445,6 +513,8 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
 
         if h.paused.load(Ordering::SeqCst) {
             let _ = mic_rx.recv_timeout(Duration::from_millis(100));
+            // Фраза брошена — живой поток сбрасывается.
+            let _ = stream_tx.send(StreamCmd::Abort);
             command_buffer.clear();
             wake_worker.reset();
             audio_history.clear();
@@ -515,6 +585,20 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                             }
                             continue;
                         }
+                    };
+                    // Офлайн не узнал ничего — берём живой итог: он приходит
+                    // раньше и иногда слышит то, чего не увидел офлайн-путь.
+                    let text = if text.trim().is_empty() {
+                        match wait_stream_final(
+                            &stream_rx,
+                            &mut stream_final,
+                            Duration::from_millis(400),
+                        ) {
+                            Some(t) if !t.trim().is_empty() => t,
+                            _ => text,
+                        }
+                    } else {
+                        text
                     };
 
                     if let Some((_at, score, name)) = wake_again {
@@ -895,6 +979,11 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                 command_buffer = barge.take_preroll();
                 barge_preroll_samples = command_buffer.len();
                 has_speech_started = true;
+                // Живая фраза начинается с пре-ролла перебивания.
+                stream_begin(&stream_tx);
+                if !command_buffer.is_empty() {
+                    let _ = stream_tx.send(StreamCmd::Push(command_buffer.clone()));
+                }
                 voiced_samples = command_buffer.len();
                 silence_samples = 0;
                 quiet_streak = 0;
@@ -1154,11 +1243,13 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                     voiced_samples += chunk_16k.len();
                     if !has_speech_started {
                         has_speech_started = true;
-                        let hist_len = audio_history.len();
-                        let take_samples = hist_len.min(preroll_samples);
-                        if take_samples > 0 {
-                            let start_idx = hist_len - take_samples;
-                            command_buffer.extend(audio_history.iter().skip(start_idx).copied());
+                        // Живая фраза начинается с пре-ролла: начало слова —
+                        // часть реплики, и поток должен знать о нём сразу.
+                        stream_begin(&stream_tx);
+                        let preroll = take_preroll(&audio_history, preroll_samples);
+                        if !preroll.is_empty() {
+                            command_buffer.extend_from_slice(&preroll);
+                            let _ = stream_tx.send(StreamCmd::Push(preroll));
                         }
                     }
                     silence_samples = 0;
@@ -1168,11 +1259,12 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                     if quiet_streak >= (QUIET_START_SECS * wake::SAMPLE_RATE as f32) as usize {
                         quiet_streak = 0;
                         has_speech_started = true;
-                        let hist_len = audio_history.len();
-                        let take_samples = hist_len.min(preroll_samples);
-                        if take_samples > 0 {
-                            let start_idx = hist_len - take_samples;
-                            command_buffer.extend(audio_history.iter().skip(start_idx).copied());
+                        // Тихая фраза — тоже живая: пре-ролл уходит в поток.
+                        stream_begin(&stream_tx);
+                        let preroll = take_preroll(&audio_history, preroll_samples);
+                        if !preroll.is_empty() {
+                            command_buffer.extend_from_slice(&preroll);
+                            let _ = stream_tx.send(StreamCmd::Push(preroll));
                         }
                         voiced_samples = command_buffer.len();
                         silence_samples = 0;
@@ -1199,6 +1291,10 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
 
                 if has_speech_started {
                     command_buffer.extend_from_slice(&chunk_16k);
+                    // Живой поток: чанк уходит в распознаватель, пока
+                    // пользователь говорит. Усиление — как у офлайн-пути:
+                    // тихая речь без него не узнаётся.
+                    let _ = stream_tx.send(StreamCmd::Push(normalize_gain(&chunk_16k)));
 
                     // Вердикт фильтра от прошлой фразы: текущая его не ждёт —
                     // ответ вычитываем и выбрасываем.
@@ -1214,6 +1310,8 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                         // Мало и буфера, и собственно речи — это шум, а не фраза.
                         let too_quiet = voiced_samples < min_voiced_samples;
                         if command_buffer.len() < min_command_samples || too_quiet {
+                            // Не фраза — живой поток тоже выбрасываем.
+                            let _ = stream_tx.send(StreamCmd::Abort);
                             command_buffer.clear();
                             has_speech_started = false;
                             silence_samples = 0;
@@ -1257,6 +1355,10 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                                 speaker_check_sent = false;
                             }
                         }
+
+                        // Живой поток закрывается вместе с фразой: воркер
+                        // вернёт итоговый текст, которым заменим пустой офлайн.
+                        let _ = stream_tx.send(StreamCmd::Finish);
 
                         if stt_tx.send(SttJob { samples: padded }).is_err() {
                             return Err(anyhow::anyhow!("STT-воркер недоступен"));

@@ -11,3 +11,4 @@
 
 pub mod audiocpp;
 pub mod gguf_convert;
+pub mod stream_worker;

@@ -33,6 +33,11 @@ pub enum JarvisEvent {
     Transcript {
         text: String,
     },
+    /// Промежуточный текст живой фразы: пока пользователь говорит, интерфейс
+    /// показывает, что уже услышано.
+    PartialTranscript {
+        text: String,
+    },
     CommandMatched {
         name: String,
     },
