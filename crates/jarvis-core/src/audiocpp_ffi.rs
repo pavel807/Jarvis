@@ -74,6 +74,17 @@ pub type LogLevel = c_int;
 /// Колбэк логов audio.cpp: движок и GGML отдают сюда свои сообщения.
 pub type LogCallback = extern "C" fn(level: LogLevel, text: *const c_char, user_data: *mut c_void);
 
+/// Колбэк событий push-стрима (например, потоковый TTS).
+///
+/// Событие живёт только внутри вызова: копировать нужно то, что хочешь
+/// оставить, — освобождать его нельзя.
+pub type StreamEventCallback = extern "C" fn(event: *const Event, user_data: *mut c_void);
+
+// FFI-объявления audio.cpp.
+//
+// Контракт ABI: указатели, переданные в C, живут дольше вызова; строки —
+// валидные C-строки без нулей внутри; функции, возвращающие указатель,
+// отдают либо null, либо память, которой владеет библиотека.
 unsafe extern "C" {
     pub fn audiocpp_abi_version() -> u32;
 
@@ -181,6 +192,71 @@ unsafe extern "C" {
     pub fn audiocpp_event_free(event: *mut Event);
     pub fn audiocpp_event_as_result(event: *const Event) -> *const AbiResult;
 
+    /// Признак финального события: текст по нему уже не изменится.
+    pub fn audiocpp_event_is_final(event: *const Event) -> c_int;
+
+    /// Подать один чанк аудио в стриминг-сессию (push-модель).
+    ///
+    /// Сессия должна быть создана с mode "streaming". Библиотека сама
+    /// держит хвост STFT, поэтому чанки можно подавать подряд, без
+    /// перекрытия. out_event может быть null — тогда события забирают
+    /// через [audiocpp_stream_next_event].
+    pub fn audiocpp_stream_push(
+        session: *mut Session,
+        samples: *const c_float,
+        frames: usize,
+        sample_rate: c_int,
+        channels: c_int,
+        start_sample: i64,
+        out_event: *mut *mut Event,
+    ) -> Status;
+
+    /// Политика потока: какой вход ждёт семейство и какой размер чанка
+    /// оно просит подавать.
+    ///
+    /// Для GigaAM-v4 это аудио чанками по 20 мс. Все out-параметры
+    /// необязательны.
+    pub fn audiocpp_stream_policy(
+        session: *const Session,
+        out_input: *mut c_int,
+        out_output: *mut c_int,
+        out_preferred_chunk_samples: *mut i64,
+        out_preferred_chunk_seconds: *mut f64,
+    ) -> Status;
+
+    /// Колбэк событий для push-сессий (например, потоковый TTS).
+    ///
+    /// Событие действует только внутри вызова: копируй нужное и не
+    /// освобождай его. NULL — снять ранее назначенный колбэк.
+    pub fn audiocpp_stream_set_event_callback(
+        session: *mut Session,
+        callback: Option<StreamEventCallback>,
+        user_data: *mut c_void,
+    ) -> Status;
+
+    /// Фактический бэкенд и устройство сессии (ABI 0.6).
+    ///
+    /// Для сессии с backend "best" возвращает разрешённый: "metal",
+    /// "cuda", "cpu". Строки заимствованы до освобождения сессии.
+    pub fn audiocpp_session_backend(
+        session: *const Session,
+        out_backend: *mut *const c_char,
+        out_device: *mut c_int,
+        out_device_name: *mut *const c_char,
+        out_device_description: *mut *const c_char,
+    ) -> Status;
+
+    /// Слова результата с временными метками (нужно return_timestamps).
+    pub fn audiocpp_result_word_count(result: *const AbiResult) -> usize;
+    pub fn audiocpp_result_word(
+        result: *const AbiResult,
+        index: usize,
+        out_word: *mut *const c_char,
+        out_start_sample: *mut i64,
+        out_end_sample: *mut i64,
+        out_confidence: *mut f32,
+    ) -> Status;
+
     pub fn audiocpp_options_create() -> *mut Options;
     pub fn audiocpp_options_set(
         options: *mut Options,
@@ -196,10 +272,16 @@ unsafe extern "C" {
 
 /// Ошибка с текстом из `audiocpp_last_error()`.
 pub fn last_error(context: &str) -> anyhow::Error {
+    // SAFETY: audiocpp_last_error возвращает либо null («ошибки нет»), либо
+    // указатель на C-строку, живущую до следующего вызова библиотеки.
+    // null — это пустая деталь, а не падение.
     let detail = unsafe {
-        CStr::from_ptr(audiocpp_last_error())
-            .to_string_lossy()
-            .into_owned()
+        let ptr = audiocpp_last_error();
+        if ptr.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(ptr).to_string_lossy().into_owned()
+        }
     };
     anyhow::anyhow!("{context}: {detail}")
 }
@@ -225,11 +307,20 @@ pub unsafe fn copy_mono_audio(
     if samples.is_null() || frames == 0 {
         return Vec::new();
     }
-    if channels <= 1 {
+    let ch = channels.max(1) as usize;
+    if ch == 1 {
+        // SAFETY: вызывающий гарантирует, что по указателю доступны ровно
+        // frames валидных f32; указатель непустой, длина положительна.
         return unsafe { std::slice::from_raw_parts(samples, frames) }.to_vec();
     }
-    let ch = channels as usize;
-    let interleaved = unsafe { std::slice::from_raw_parts(samples, frames * ch) };
+    // Каналов больше одного: в буфере frames * ch значений. Умножение
+    // проверяем, чтобы огромный frames не переполнил usize.
+    let Some(total) = frames.checked_mul(ch) else {
+        return Vec::new();
+    };
+    // SAFETY: вызывающий гарантирует, что по указателю доступны ровно
+    // total валидных f32; переполнение исключено выше.
+    let interleaved = unsafe { std::slice::from_raw_parts(samples, total) };
     interleaved
         .chunks_exact(ch)
         .map(|frame| frame.iter().sum::<f32>() / ch as f32)
@@ -253,6 +344,8 @@ impl CStrPtr {
 /// мажорные ломают раскладку вызовов.
 pub fn check_abi() -> Result<()> {
     const EXPECTED_MAJOR: u32 = 0;
+    // SAFETY: функция не принимает указателей и не имеет побочных эффектов —
+    // вызвать её безопасно всегда.
     let abi = unsafe { audiocpp_abi_version() };
     if (abi >> 16) != EXPECTED_MAJOR {
         bail!(

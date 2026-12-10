@@ -6,6 +6,7 @@
 
 use anyhow::Result;
 use jarvis_core::events::JarvisEvent;
+use jarvis_core::agent_loop;
 use jarvis_core::llm::{self, SharedLlmState};
 use jarvis_core::tts::AudioMessage;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -101,7 +102,7 @@ fn main() -> Result<()> {
                 prompt = web_prompt;
             }
         }
-        llm::ask(
+        agent_loop::ask(
             Arc::clone(&shared),
             system,
             prompt,

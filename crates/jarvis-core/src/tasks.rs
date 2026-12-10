@@ -388,6 +388,9 @@ mod fs_tests {
                 .unwrap_or_else(|e| e.into_inner());
             let dir = std::env::temp_dir().join(format!("jarvis-tasks-test-{tag}"));
             let _ = fs::remove_dir_all(&dir);
+            // SAFETY: set_var небезопасен в edition 2024 (гонка с чтением
+            // окружения). Тест держит FS_ENV_LOCK, и в этот момент других
+            // читателей JARVIS_HOME нет.
             unsafe { std::env::set_var("JARVIS_HOME", &dir) };
             TempHome { dir, _guard: guard }
         }
@@ -396,6 +399,8 @@ mod fs_tests {
     impl Drop for TempHome {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.dir);
+            // SAFETY: remove_var небезопасен в edition 2024 по той же
+            // причине; мьютекс всё ещё заперт, других читателей нет.
             unsafe { std::env::remove_var("JARVIS_HOME") };
         }
     }

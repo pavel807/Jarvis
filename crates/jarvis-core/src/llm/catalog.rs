@@ -61,9 +61,11 @@ pub const MODELS: &[LocalModel] = &[
         title: "Qwen3.5 0.8B",
         runtime: Runtime::Burn,
         size_mb: 1328,
-        // У uzu есть 4-битный двойник этой модели: на macOS рантайм по
-        // умолчанию — uzu, и модель из настроек остаётся прежней.
-        registry_id: Some("alibaba:qwen3.5:0.8b:mirai:mirai-m:4"),
+        // Это НЕ модель Mirai: веса лежат в models/qwen3.5-0.8b и грузятся
+        // движком burn. Раньше здесь стоял registry_id 4-битного двойника —
+        // имя→каталог переставал быть однозначным, и одна карточка в
+        // интерфейсе описывала два разных набора весов.
+        registry_id: None,
     },
     LocalModel {
         name: "qwen3.5-0.8b-mirai-m",
@@ -166,9 +168,29 @@ mod tests {
     }
 
     #[test]
+    fn registry_mapping_is_injective() {
+        // Каждое имя из каталога должно вести в свой каталог Mirai:
+        // два разных имени на один и тот же вес дают две карточки об одном
+        // файле, удаление одной не убирает другую, а «установлено» считается
+        // по разным папкам.
+        let mut ids: Vec<&str> = MODELS
+            .iter()
+            .filter_map(|m| m.registry_id)
+            .collect();
+        let count = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), count, "два имени ведут в один каталог Mirai");
+    }
+
+    #[test]
     fn registry_id_resolves_mirai_models() {
+        // Burn-модель — НЕ модель Mirai: её веса лежат в models/, а каталог
+        // Mirai о ней не знает. Раньше здесь стоял id 4-битного двойника, и
+        // два разных имени вели в один и тот же каталог.
+        assert_eq!(registry_id("qwen3.5-0.8b"), None);
         assert_eq!(
-            registry_id("qwen3.5-0.8b"),
+            registry_id("qwen3.5-0.8b-mirai-m"),
             Some("alibaba:qwen3.5:0.8b:mirai:mirai-m:4")
         );
         assert_eq!(

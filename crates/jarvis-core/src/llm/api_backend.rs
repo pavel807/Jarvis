@@ -14,23 +14,28 @@
 //! Стриминг: `stream: true`, разбор `data:`-строк SSE, дельты текста
 //! отдаются в TTS по предложениям — общие помощники из `streaming.rs`.
 
+use super::http::{agent_for, bearer_header, gigachat_access_token, models_request};
+// Вспомогательные функции HTTP-слоя нужны только тестам.
+#[cfg(test)]
+use super::http::{
+    basic_auth_header, key_fingerprint, needs_ru_roots, oauth_request_body, ru_ncc_certs,
+    system_root_certs,
+};
 use super::endpoints::{
     EVOLUTION_BASE_URL, EVOLUTION_DEFAULT_MODEL, GIGACHAT_BASE_URL, GIGACHAT_DEFAULT_MODEL,
-    GIGACHAT_DEFAULT_SCOPE, GIGACHAT_OAUTH_URL, YANDEX_BASE_URL, YANDEX_DEFAULT_MODEL,
+    GIGACHAT_DEFAULT_SCOPE, YANDEX_BASE_URL, YANDEX_DEFAULT_MODEL,
 };
+// Адрес oauth-обмена нужен только тестам.
+#[cfg(test)]
+use super::endpoints::GIGACHAT_OAUTH_URL;
 use super::streaming;
 use super::template::ChatTurn;
 use crate::events::{EventTx, JarvisEvent};
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Сертификаты НУЦ Минцифры (официальные с gu-st.ru — Госуслуги): цепочка
-/// sber-эндпоинтов подписана ими, Mozilla-корни эти имена не знают.
-/// Файл — root + sub CA (2022) + sub CA 2024, PEМ с LF-концами.
-const RU_CA_PEM: &str = include_str!("../../certs/russian_trusted_root_ca.crt");
 
 /// Сколько раз пробуем запрос при 429/5xx и сетевых сбоях.
 const MAX_ATTEMPTS: usize = 3;
@@ -40,10 +45,10 @@ const RETRY_BASE_DELAY: Duration = Duration::from_millis(700);
 const RETRY_MAX_DELAY: Duration = Duration::from_secs(20);
 /// Таймаут чтения: SSE-стрим идёт долго, но «зависший» хост не должен
 /// держать поток генерации вечно — иначе отмена пользователя не работает.
-const READ_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Таймаут записи: тело запроса маленькое, но зависший коннект — нельзя
 /// держать поток генерации.
-const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
 
 pub struct ApiEngine {
     /// Базовый адрес без хвостового `/`: например `https://llm.api.cloud.yandex.net/openai/v1`.
@@ -65,7 +70,16 @@ pub struct ApiEngine {
     scope: String,
     /// Канал событий: битые чанки и обрыв потока не должны теряться.
     events: EventTx,
+    /// Кэш списка моделей провайдера: список нужен перед каждым запросом,
+    /// а провайдер не любит частые обращения к /models.
+    ///
+    /// `(список, момент запроса)` — список считается протухшим через
+    /// [`MODEL_CACHE_TTL`].
+    models_cache: std::sync::Mutex<Option<(Vec<super::model_list::ModelEntry>, Instant)>>,
 }
+
+/// Сколько живёт кэш списка моделей провайдера.
+const MODEL_CACHE_TTL: Duration = Duration::from_secs(300);
 
 impl ApiEngine {
     /// Сборка из конфига (заполняется из settings.toml до загрузки движка).
@@ -186,6 +200,7 @@ impl ApiEngine {
                 scope.trim().to_string()
             },
             events: events.clone(),
+            models_cache: std::sync::Mutex::new(None),
         })
     }
 
@@ -234,14 +249,19 @@ impl ApiEngine {
         *guard = model.to_string();
     }
 
-    /// Модели у провайдера нет — узнаём, какие у него есть, и берём лучшую.
-    ///
-    /// Возвращает подставленную модель, если подобрать удалось. У Яндекса
-    /// имена в списке не совпадают с именем в запросе (там URI каталога),
-    /// поэтому там подмена не делается.
-    fn recover_model(&self) -> Option<String> {
-        if self.preset == "yandex" || self.raw_key.trim().is_empty() {
-            return None;
+    /// Список моделей провайдера с кэшем: /models не дёргается на каждый
+    /// запрос, список берётся из кэша, пока он не протух.
+    fn provider_models(&self) -> Result<Vec<super::model_list::ModelEntry>> {
+        {
+            let guard = self.models_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((models, at)) = guard.as_ref()
+                && at.elapsed() < MODEL_CACHE_TTL
+            {
+                return Ok(models.clone());
+            }
+        }
+        if self.raw_key.trim().is_empty() {
+            bail!("Ключ провайдера не задан — список моделей получить нечем");
         }
         let folder = super::config::api_folder_id();
         let models = super::api_models::list_models(
@@ -250,15 +270,106 @@ impl ApiEngine {
             &self.raw_key,
             &self.scope,
             &folder,
-        )
-        .ok()?;
-        let current = self.model();
+        )?;
+        *self
+            .models_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((models.clone(), Instant::now()));
+        Ok(models)
+    }
+
+    /// Имя модели в том виде, в каком его знает провайдер.
+    ///
+    /// У Яндекса в запрос уходит URI каталога (`gpt://<каталог>/<модель>`),
+    /// а в списке — короткое имя. Поэтому сравнение с простым равенством
+    /// никогда не срабатывало, и Яндекс (пресет по умолчанию) не умел
+    /// подставить доступную модель.
+    fn provider_model_name(&self) -> String {
+        let model = self.model();
+        if self.preset != "yandex" {
+            return model;
+        }
+        // gpt://<folder>/<model>[/<version>] → <model>
+        let rest = model.strip_prefix("gpt://").unwrap_or(&model);
+        let mut parts: Vec<&str> = rest.split('/').collect();
+        if parts.len() >= 3 {
+            parts.remove(0); // каталог
+            parts.pop(); // версия (latest или rc)
+        } else if parts.len() == 2 {
+            parts.remove(0);
+        }
+        parts.join("/")
+    }
+
+    /// Модели у провайдера нет — узнаём, какие у него есть, и берём лучшую.
+    ///
+    /// Возвращает подставленную модель, если подобрать удалось.
+    fn recover_model(&self) -> Option<String> {
+        if self.raw_key.trim().is_empty() {
+            return None;
+        }
+        let models = self.provider_models().ok()?;
+        let current = self.provider_model_name();
         let pick = super::api_models::resolve_model(&self.preset, &current, &models);
         if pick.trim().is_empty() || pick == current {
             return None;
         }
-        self.set_model(&pick);
-        Some(pick)
+        // У Яндекса в запрос уходит URI каталога — подставлять надо URI,
+        // а не короткое имя.
+        let full = if self.preset == "yandex" {
+            self.yandex_uri(&pick)
+        } else {
+            pick.clone()
+        };
+        self.set_model(&full);
+        Some(full)
+    }
+
+    /// URI модели Яндекса: `gpt://<каталог>/<модель>[/<версия>]`.
+    fn yandex_uri(&self, model: &str) -> String {
+        if model.starts_with("gpt://") {
+            return model.to_string();
+        }
+        let folder = super::config::api_folder_id();
+        if folder.trim().is_empty() {
+            return model.to_string();
+        }
+        let version = if model.contains('/') { "" } else { "/latest" };
+        format!("gpt://{}/{model}{version}", folder.trim())
+    }
+
+    /// Проверить, что выбранная модель есть у провайдера, ДО запроса.
+    ///
+    /// Раньше это происходило только после 404 — пользователь успевал
+    /// увидеть ошибку. Теперь список берётся из кэша (при первом обращении
+    /// — с сети) и модель приводится к доступной заранее.
+    fn ensure_model_resolved(&self) {
+        if self.raw_key.trim().is_empty() {
+            return;
+        }
+        let Ok(models) = self.provider_models() else {
+            return;
+        };
+        if models.is_empty() {
+            return;
+        }
+        let current = self.provider_model_name();
+        if models.iter().any(|m| m.id == current) {
+            return;
+        }
+        let pick = super::api_models::resolve_model(&self.preset, &current, &models);
+        if pick.trim().is_empty() || pick == current {
+            return;
+        }
+        let full = if self.preset == "yandex" {
+            self.yandex_uri(&pick)
+        } else {
+            pick.clone()
+        };
+        let _ = self.events.send(JarvisEvent::Log {
+            message: format!("Облако: модели «{current}» у провайдера нет — беру {pick}"),
+        });
+        self.set_model(&full);
     }
 
     /// Тело запроса chat/completions.
@@ -447,6 +558,9 @@ impl ApiEngine {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone()
         });
+        // Модель приводим к доступной ДО запроса: пользователь не должен
+        // смотреть на 404 «No such model», если у провайдера есть другие.
+        self.ensure_model_resolved();
         let messages = self.messages(system, history, user, prefill);
         let body = self.request_body(messages.clone(), &params);
 
@@ -470,6 +584,10 @@ impl ApiEngine {
                 let _ = self.events.send(JarvisEvent::Log {
                     message: format!("Облако: модели «{wanted}» у провайдера нет — беру {pick}"),
                 });
+                // Тело ответа надо дочитать — иначе соединение не вернётся
+                // в пул и каждая подмена модели стоила бы одного зависшего
+                // сокета.
+                let _ = response.into_body().read_to_string();
                 let retry_body = self.request_body(messages.clone(), &params);
                 response = self.send_with_retry(&url, &retry_body, &auth, cancel)?;
             }
@@ -630,339 +748,20 @@ fn parse_sse<R: std::io::BufRead>(
     outcome
 }
 
-/// Тело oauth-запроса GigaChat: scope задаёт тип доступа.
-fn oauth_request_body(scope: &str) -> String {
-    format!("scope={scope}")
-}
 
-/// Basic-авторизация GigaChat: пользовательский ключ идёт как есть.
-fn basic_auth_header(key: &str) -> String {
-    format!("Basic {key}")
-}
 
-/// Запрос списка моделей у провайдера: `GET <base>/models`.
-///
-/// Авторизация по пресету: GigaChat — сначала обмен Basic-ключа на
-/// access-токен (oauth) и потом Bearer этим токеном; Яндекс — Api-Key;
-/// остальные OpenAI-совместимые — Bearer ключом.
-pub fn models_request(
-    preset: &str,
-    base_url: &str,
-    key: &str,
-    scope: &str,
-    folder_id: &str,
-) -> Result<String> {
-    let mut url = format!("{}/models", base_url.trim_end_matches('/'));
-    // Яндекс отдаёт модели каталога только с folderId в запросе.
-    if preset == "yandex" && !folder_id.trim().is_empty() {
-        url.push_str(&format!("?folderId={}", folder_id.trim()));
-    }
-    let auth = match preset {
-        "gigachat" => {
-            let scope = if scope.trim().is_empty() {
-                GIGACHAT_DEFAULT_SCOPE
-            } else {
-                scope.trim()
-            };
-            bearer_header(&gigachat_access_token(key, scope, false)?)
-        }
-        "yandex" => format!("Api-Key {key}"),
-        _ => bearer_header(key),
-    };
-    let response = agent_for(&url)
-        .get(&url)
-        .header("Authorization", &auth)
-        .header("Accept", "application/json")
-        .call()
-        .map_err(|e| anyhow!("не удалось получить список моделей: {e}"))?;
-    let status = response.status();
-    let text = response.into_body().read_to_string().unwrap_or_default();
-    if status != 200 {
-        let msg = serde_json::from_str::<Value>(&text)
-            .ok()
-            .and_then(|v| {
-                v.get("message")
-                    .or_else(|| v.pointer("/error/message"))
-                    .and_then(|m| m.as_str().map(str::to_string))
-            })
-            .unwrap_or(text);
-        let msg = msg.trim().to_string();
-        return Err(anyhow!(
-            "список моделей: HTTP {status}{}",
-            if msg.is_empty() {
-                String::new()
-            } else {
-                format!(": {}", msg.chars().take(200).collect::<String>())
-            }
-        ));
-    }
-    Ok(text)
-}
 
-/// Bearer-авторизация: access-токен GigaChat или ключ OpenAI-совместимого API.
-fn bearer_header(token: &str) -> String {
-    format!("Bearer {token}")
-}
 
-/// Отпечаток ключа: в кэш токена кладём не сам ключ, а его хэш — после
-/// смены ключа пользователем старый токен не должен молча переиспользоваться.
-fn key_fingerprint(key: &str) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in key.as_bytes() {
-        hash ^= *byte as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
-}
 
-/// Агент для публичных хостов: корни ureq по умолчанию (Mozilla/webpki).
-fn public_agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        ureq::Agent::config_builder()
-            .timeout_resolve(Some(Duration::from_millis(5000)))
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_per_read(Some(READ_TIMEOUT))
-            .timeout_per_write(Some(WRITE_TIMEOUT))
-            .http_status_as_error(false)
-            .build()
-            .new_agent()
-    })
-}
 
-/// Агент для хостов Sber: публичные корни (системный bundle, если он
-/// доступен) ПЛЮС корни НУЦ Минцифры.
-///
-/// Раньше здесь стояли ТОЛЬКО три сертификата НУЦ: такой набор не доверяет
-/// ни одному публичному CA, и на новом хосте `api.giga.chat` (он тоже подписан
-/// российским УЦ) TLS проходил, а вот любой другой провайдер — нет.
-/// Теперь набор расширен, а не заменён.
-fn ru_agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        let mut certs = system_root_certs();
-        certs.extend(ru_ncc_certs());
-        if certs.is_empty() {
-            // Ни системного bundle, ни встроенных НУЦ — доверяем публичным
-            // корням по умолчанию: агент работает, просто без российских УЦ.
-            return public_agent().clone();
-        }
-        let tls = ureq::tls::TlsConfig::builder()
-            .root_certs(ureq::tls::RootCerts::Specific(Arc::new(certs)))
-            .build();
-        ureq::Agent::config_builder()
-            .tls_config(tls)
-            .timeout_resolve(Some(Duration::from_millis(5000)))
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_per_read(Some(READ_TIMEOUT))
-            .timeout_per_write(Some(WRITE_TIMEOUT))
-            .http_status_as_error(false)
-            .build()
-            .new_agent()
-    })
-}
 
-/// Агент под конкретный URL: хосты Sber (сертификат подписан НУЦ Минцифры)
-/// идут через агент с расширенным набором корней, остальные — с публичными.
-fn agent_for(url: &str) -> &'static ureq::Agent {
-    if needs_ru_roots(url) {
-        ru_agent()
-    } else {
-        public_agent()
-    }
-}
 
-/// Нужен ли этому хосту корень НУЦ Минцифры.
-fn needs_ru_roots(url: &str) -> bool {
-    let host = url_host(url);
-    host.ends_with(".sberbank.ru") || host.ends_with(".giga.chat") || host.ends_with(".gigachat.ru")
-}
 
-/// Хост из URL (без схемы, пути, пользователя и порта).
-fn url_host(url: &str) -> String {
-    let rest = url.rsplit("://").next().unwrap_or(url);
-    let rest = rest.split('/').next().unwrap_or(rest);
-    let rest = rest.rsplit('@').next().unwrap_or(rest);
-    let host = rest.split(':').next().unwrap_or(rest);
-    host.trim().to_lowercase()
-}
 
-/// Сертификаты НУЦ Минцифры из встроенного бандла. Бандл опционален: если он
-/// не собран или не разбирается — просто добавляем меньше корней.
-fn ru_ncc_certs() -> Vec<ureq::tls::Certificate<'static>> {
-    // Скачанный с gu-st.ru файл мог прийти с CRLF — на всякий случай
-    // нормализуем перед разбором.
-    let pem = RU_CA_PEM.replace('\r', "");
-    ureq::tls::parse_pem(pem.as_bytes())
-        .filter_map(|item| match item {
-            Ok(ureq::tls::PemItem::Certificate(c)) => Some(c.to_owned()),
-            _ => None,
-        })
-        .collect()
-}
 
-/// Публичные корни из системного bundle. Нужны, чтобы набор доверия был
-/// расширенным, а не «только НУЦ»: иначе агент Sber не доверяет ни одному
-/// публичному CA. Файла может не быть (Windows, песочница iOS) — тогда
-/// публичные корни берёт обычный агент ureq.
-fn system_root_certs() -> Vec<ureq::tls::Certificate<'static>> {
-    const BUNDLES: &[&str] = &[
-        "/etc/ssl/cert.pem",                  // macOS
-        "/etc/ssl/certs/ca-certificates.crt", // Debian/Ubuntu
-        "/etc/pki/tls/certs/ca-bundle.crt",   // Fedora/RHEL
-    ];
-    for path in BUNDLES {
-        let Ok(pem) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        let certs: Vec<ureq::tls::Certificate<'static>> = ureq::tls::parse_pem(pem.as_bytes())
-            .filter_map(|item| match item {
-                Ok(ureq::tls::PemItem::Certificate(c)) => Some(c.to_owned()),
-                _ => None,
-            })
-            .collect();
-        if !certs.is_empty() {
-            return certs;
-        }
-    }
-    Vec::new()
-}
 
-/// Кэш access-токена GigaChat: токен + момент истечения + отпечаток ключа.
-struct GigachatToken {
-    token: String,
-    until: Instant,
-    /// Отпечаток ключа, под который выдан токен: смена ключа обнуляет кэш.
-    fingerprint: u64,
-}
 
-static GIGACHAT_TOKEN: std::sync::Mutex<Option<GigachatToken>> = std::sync::Mutex::new(None);
 
-/// Access-токен GigaChat: из кэша, если жив; иначе POST на oauth с
-/// Basic-ключом пользователя. `force_refresh` — после 401.
-fn gigachat_access_token(basic_key: &str, scope: &str, force_refresh: bool) -> Result<String> {
-    if basic_key.trim().is_empty() {
-        return Err(anyhow!(
-            "Ключ GigaChat не задан: в настройках → AI-модель → GigaChat"
-        ));
-    }
-    let fingerprint = key_fingerprint(basic_key);
-    {
-        let cached = GIGACHAT_TOKEN.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(t) = cached.as_ref()
-            && t.fingerprint == fingerprint
-            && !force_refresh
-            && t.until > Instant::now()
-        {
-            return Ok(t.token.clone());
-        }
-    }
-    // RqUID — уникальный идентификатор запроса (uuid v4). Без зависимостей:
-    // энтропия из времени, pid и атомарного счётчика.
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let c = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let pid = std::process::id() as u64;
-    let mut h = nanos ^ (pid << 32) ^ c.wrapping_mul(0x9E3779B97F4A7C15);
-    let mut bytes = [0u8; 16];
-    for b in &mut bytes {
-        h = h
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        h ^= h >> 33;
-        *b = (h >> 24) as u8;
-    }
-    // uuid v4: версия 4 и вариант RFC 4122.
-    bytes[6] = (bytes[6] & 0x0F) | 0x40;
-    bytes[8] = (bytes[8] & 0x3F) | 0x80;
-    let rquid = format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0],
-        bytes[1],
-        bytes[2],
-        bytes[3],
-        bytes[4],
-        bytes[5],
-        bytes[6],
-        bytes[7],
-        bytes[8],
-        bytes[9],
-        bytes[10],
-        bytes[11],
-        bytes[12],
-        bytes[13],
-        bytes[14],
-        bytes[15]
-    );
-
-    let response = agent_for(GIGACHAT_OAUTH_URL)
-        .post(GIGACHAT_OAUTH_URL)
-        .header("RqUID", &rquid)
-        .header("Authorization", &basic_auth_header(basic_key))
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .header("Accept", "application/json")
-        .send(oauth_request_body(scope))
-        .map_err(|e| anyhow!("не удалось соединиться с GigaChat oauth: {e}"))?;
-    let status = response.status();
-    let text = response.into_body().read_to_string().unwrap_or_default();
-    if status != 200 {
-        let msg = serde_json::from_str::<Value>(&text)
-            .ok()
-            .and_then(|v| {
-                v.get("message")
-                    .or_else(|| v.pointer("/error/message"))
-                    .and_then(|m| m.as_str().map(str::to_string))
-            })
-            .unwrap_or(text);
-        let msg = msg.trim().to_string();
-        // 401 у GigaChat — это не «сервис лежит», а «ключ не в базе»:
-        // его отозвали или он истёк. Говорим прямо, что делать.
-        let hint = if status == 401 {
-            " — ключ не принят провайдером (отозван или истёк): возьми новый в личном кабинете GigaChat"
-        } else {
-            ""
-        };
-        return Err(anyhow!(
-            "GigaChat oauth: HTTP {status}{}{hint}",
-            if msg.is_empty() {
-                String::new()
-            } else {
-                format!(": {}", msg.chars().take(200).collect::<String>())
-            }
-        ));
-    }
-    let parsed: Value =
-        serde_json::from_str(&text).map_err(|e| anyhow!("странный ответ oauth: {e}"))?;
-    let token = parsed
-        .get("access_token")
-        .and_then(Value::as_str)
-        .context("oauth не вернул access_token")?
-        .to_string();
-    // expires_at — unix-время в миллисекундах; страховка: не дольше 25 минут
-    // (последние минуты токен уже может быть отозван на шлюзе).
-    let until = parsed
-        .get("expires_at")
-        .and_then(Value::as_i64)
-        .map(|ms| {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
-            let secs_left = ((ms - now_ms).max(0) / 1000) as u64;
-            Instant::now() + Duration::from_secs(secs_left.saturating_sub(180))
-        })
-        .unwrap_or_else(|| Instant::now() + Duration::from_secs(25 * 60));
-    let mut cache = GIGACHAT_TOKEN.lock().unwrap_or_else(|e| e.into_inner());
-    *cache = Some(GigachatToken {
-        token: token.clone(),
-        until,
-        fingerprint,
-    });
-    Ok(token)
-}
 
 /// Retry-After из заголовка ответа: провайдер может попросить подождать.
 fn retry_after(value: Option<&ureq::http::HeaderValue>) -> Option<Duration> {
@@ -1003,6 +802,7 @@ mod tests {
             raw_key: String::new(),
             scope: GIGACHAT_DEFAULT_SCOPE.into(),
             events: tx,
+            models_cache: std::sync::Mutex::new(None),
         }
     }
 

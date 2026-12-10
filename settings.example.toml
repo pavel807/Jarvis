@@ -30,6 +30,11 @@ tts_speed = 1.0
 tts_inference_steps = 20
 tts_speak_answers = true
 
+# --- Сайты ---
+# Словарь алиасов сайтов («мэш» → адрес дневника) лежит отдельным файлом
+# site_aliases.json рядом с settings.toml: это данные пользователя, а не
+# настройка приложения. Ключи приводятся к нижнему регистру, «ё» → «е».
+
 # --- Поведение ---
 wake_word = "джарвис"
 weather_city = "Москва"
@@ -40,6 +45,8 @@ speaker_filter = false
 # --- Telegram ---
 telegram_bot_token = ""
 telegram_chat_ids = ""
+# Чаты, которых бот не видит вообще (сильнее telegram_chat_ids).
+telegram_blocked_chats = ""
 telegram_execute = true
 
 # --- Безопасность ---

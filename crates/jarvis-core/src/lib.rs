@@ -14,8 +14,10 @@ pub fn init_tuning() {
             .unwrap_or(4);
         let threads = cores.min(4).max(1).to_string();
         // RAYON_NUM_THREADS читается rayon'ом при создании глобального пула —
-        // до первого par_iter. set_var небезопасен в edition 2024: других
-        // записей окружения в процессе нет, гонок нет.
+        // до первого par_iter.
+        // SAFETY: set_var небезопасен в edition 2024 (гонка с чтением
+        // окружения из других потоков). Вызывается до старта рабочих
+        // потоков, и других записей окружения в процессе нет — гонок нет.
         unsafe { std::env::set_var("RAYON_NUM_THREADS", threads) };
     });
 }
@@ -37,7 +39,11 @@ pub fn audiocpp_version() -> Option<(u32, String)> {
     #[cfg(audiocpp_linked)]
     {
         use std::ffi::CStr;
+        // SAFETY: обе функции не принимают указателей и не имеют побочных
+        // эффектов.
         let abi = unsafe { audiocpp_ffi::audiocpp_abi_version() };
+        // SAFETY: audiocpp_build_version возвращает статическую строку
+        // сборки либо null — null проверяется ниже.
         let build = unsafe {
             let ptr = audiocpp_ffi::audiocpp_build_version();
             if ptr.is_null() {
@@ -53,6 +59,8 @@ pub fn audiocpp_version() -> Option<(u32, String)> {
 }
 
 pub mod agent;
+pub mod message_request;
+pub mod agent_loop;
 pub mod applescript;
 pub mod asr;
 pub mod audio;
@@ -61,9 +69,13 @@ pub mod audio;
 pub mod audiocpp_ffi;
 /// Тихие логи audio.cpp: Metal-шум уходит из stderr.
 pub mod audiocpp_log;
+pub mod request_types;
+pub mod channel;
+pub mod contact_cache;
 pub mod calc;
 pub mod choice;
 pub mod commands;
+pub mod contacts;
 pub mod db;
 // Полный движок с wake-словом — десктопный: на iOS tap-to-talk без
 // постоянного прослушивания, его место занимает mobile.
@@ -78,9 +90,16 @@ pub mod llm;
 pub mod logging;
 pub mod mcp;
 pub mod memory;
+/// Доступ к микрофону: системное разрешение и аудио-сессия.
+pub mod mic_access;
 pub mod messaging;
 pub mod model_fetch;
+/// Сетевой фильтр: запрет приватных адресов (SSRF) и очистка недоверенного
+/// веб-текста перед промптом.
+pub mod net_guard;
 pub mod observe;
+/// Открытие адресов, путей и приложений: общая логика для команд и инструментов.
+pub mod open_actions;
 pub mod paths;
 pub mod permissions;
 pub mod platform;
@@ -158,26 +177,35 @@ pub fn warm_startup() {
     plugins::warm();
 }
 pub mod prompt_budget;
+/// Первый запуск: распаковка ресурсов приложения из бандла.
+pub mod provision;
 // Разбор деталей запроса: что пользователь уже назвал в самой фразе.
 pub mod request;
 pub mod router;
 pub mod schedule;
+pub mod shell;
 pub mod settings;
 pub mod site_cache;
 pub mod telegram;
+pub mod telegram_api;
+pub mod telegram_channels;
 // Фильтр говорящего (speakrs) — десктопная фича: без постоянного
 // прослушивания на телефоне профилю голоса неоткуда взяться.
 pub mod auto;
 #[cfg(not(target_os = "ios"))]
 pub mod speaker;
+pub mod speech;
 pub mod stt;
 pub mod tasks;
 pub mod text;
 pub mod timers;
+pub mod tool_call;
 pub mod tool_guard;
 pub mod tools;
 pub mod topic;
+pub mod tts_engine;
 pub mod tts;
+pub mod tts_state;
 pub mod tts_normalizer;
 pub mod tts_omnivoice;
 // Wake-слово (RustPotter) — десктоп: на iOS слушание включается кнопкой.

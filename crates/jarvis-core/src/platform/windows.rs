@@ -714,7 +714,41 @@ pub fn music_status() -> Option<String> {
     None
 }
 
-pub fn music_control(action: &str) -> Result<String, String> {
+/// Выполнить JavaScript на активной вкладке браузера.
+pub fn browser_js(
+    _code: &str,
+    _app: Option<&str>,
+    _expect: Option<&str>,
+    _goal: crate::platform::PlaybackGoal,
+) -> Result<super::BrowserJsOutcome, String> {
+    Err("Выполнение JavaScript в браузере поддерживается только на macOS".to_string())
+}
+
+/// Прочитать отрисованную страницу из браузера. На Windows — нет; вызывающий
+/// код возьмёт HTTP-версию.
+pub fn read_browser_page(_url: &str) -> Result<Option<(String, String)>, String> {
+    Ok(None)
+}
+
+/// Нужен ли ручной вход в аккаунт: вне macOS браузерного слоя нет —
+/// проверять нечего, поэтому и останавливать нечего.
+pub fn login_required() -> Option<String> {
+    None
+}
+
+
+/// Играет ли сейчас звук: на Windows состояние SMTC-плеера не читается
+/// без отдельного скрипта — честный отказ вместо выдумки.
+pub fn music_playing(_app: Option<&str>) -> Option<bool> {
+    None
+}
+
+/// Проверка «не угадывай адрес»: вне macOS браузерного слоя нет.
+pub fn check_navigable_url(_url: &str) -> Result<(), String> {
+    Ok(())
+}
+
+pub fn music_control(action: &str, _app: Option<&str>) -> Result<String, String> {
     let action_word = match action {
         "play" => "TryPlayAsync",
         "pause" | "stop" => "TryPauseAsync",
@@ -1015,4 +1049,60 @@ mod tests {
         assert_eq!(media_vk("pause"), 0xB3);
         assert_eq!(media_vk("play"), 0xB3);
     }
+}
+
+// =========================================================================
+// Тонкие настройки системы: звук, медиа, оформление, сеть, питание
+//
+// Реализованы для macOS. На других ОС — честный отказ с причиной:
+// лучше сказать «не поддерживается», чем сделать вид, что действие
+// выполнено.
+// =========================================================================
+
+pub fn set_mute(_muted: bool) -> Result<String, String> {
+    Err("Заглушение звука поддерживается только на macOS".to_string())
+}
+
+pub fn is_muted() -> Option<bool> {
+    None
+}
+
+pub fn media_key(_action: &str) -> Result<String, String> {
+    Err("Системные медиа-клавиши поддерживаются только на macOS".to_string())
+}
+
+pub fn set_dark_mode(_enabled: bool) -> Result<String, String> {
+    Err("Переключение тёмной темы поддерживается только на macOS".to_string())
+}
+
+pub fn dark_mode_enabled() -> Option<bool> {
+    None
+}
+
+pub fn toggle_focus_mode() -> Result<String, String> {
+    Err("Режим «Не беспокоить» управляется только на macOS".to_string())
+}
+
+pub fn set_wifi(_enabled: bool) -> Result<String, String> {
+    Err("Управление Wi-Fi поддерживается только на macOS".to_string())
+}
+
+pub fn wifi_enabled() -> Option<bool> {
+    None
+}
+
+pub fn set_bluetooth(_enabled: bool) -> Result<String, String> {
+    Err("Управление Bluetooth поддерживается только на macOS".to_string())
+}
+
+pub fn bluetooth_enabled() -> Option<bool> {
+    None
+}
+
+pub fn power_action(_action: &str) -> Result<String, String> {
+    Err("Управление питанием и сеансом поддерживается только на macOS".to_string())
+}
+
+pub fn switch_input_source() -> Result<String, String> {
+    Err("Переключение раскладки поддерживается только на macOS".to_string())
 }

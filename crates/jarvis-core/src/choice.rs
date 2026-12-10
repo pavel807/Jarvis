@@ -11,7 +11,7 @@
 
 use crate::events::{ChoiceOptionView, EventTx, JarvisEvent};
 use crate::llm;
-use crate::tts::AudioMessage;
+use crate::speech::AudioMessage;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Mutex, OnceLock};
@@ -236,6 +236,32 @@ pub fn remaining() -> Option<Duration> {
     None
 }
 
+/// Снять ожидание по его id — только если ожидает именно он.
+///
+/// Обычный `expire()` снимает ЛЮБОЕ текущее ожидание. Для интерфейса это
+/// неверно: отмена старой карточки убивала бы новый живой запрос и его
+/// действие молча терялось.
+pub fn expire_id(choice_id: u64) -> bool {
+    let expired = {
+        let mut guard = lock_slot();
+        match guard.as_ref() {
+            Some(pending) if pending.id == choice_id => guard.take(),
+            _ => None,
+        }
+    };
+    match expired {
+        Some(old) => {
+            let _ = old.events.send(JarvisEvent::ChoiceResolved {
+                choice_id: old.id,
+                index: None,
+                label: None,
+            });
+            true
+        }
+        None => false,
+    }
+}
+
 /// Снять истёкшее ожидание (вызывается движком при закрытии окна слушания).
 pub fn expire() {
     let expired = lock_slot().take();
@@ -304,6 +330,22 @@ pub fn resolve_index(choice_id: u64, index: usize) -> Result<String, String> {
         };
         if pending.id != choice_id {
             return Err("Этот выбор уже неактуален".to_string());
+        }
+        // Жизненный срок проверяем и здесь: истечение было ленивым (слот
+        // чистили только те, кто опрашивал), поэтому карточка в интерфейсе
+        // могла минутами висеть кликабельной, и клик по ней выполнял
+        // старое действие — закрыть окно, отправить сообщение.
+        if pending.created.elapsed() >= TTL {
+            let old = guard.take();
+            drop(guard);
+            if let Some(old) = old {
+                let _ = old.events.send(JarvisEvent::ChoiceResolved {
+                    choice_id: old.id,
+                    index: None,
+                    label: None,
+                });
+            }
+            return Err("Выбор устарел — команда ждала ответа слишком долго".to_string());
         }
         if index >= pending.options.len() {
             return Err("Такого варианта нет".to_string());

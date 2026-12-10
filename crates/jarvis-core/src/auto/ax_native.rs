@@ -43,6 +43,7 @@ const AX_ERROR_CANNOT_PERFORM: AXError = -25267;
 const AX_ERROR_APPLICATION_NOT_ACTIVE: AXError = -25308;
 
 #[link(name = "ApplicationServices", kind = "framework")]
+// Accessibility API из ApplicationServices.
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
     fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
@@ -65,6 +66,7 @@ unsafe extern "C" {
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
+// CoreFoundation: подсчёт ссылок и работа со строками и массивами.
 unsafe extern "C" {
     fn CFGetTypeID(cf: CFTypeRef) -> usize;
     fn CFStringGetTypeID() -> usize;
@@ -84,6 +86,7 @@ unsafe extern "C" {
 
 /// Доверяет ли система этому процессу управлять интерфейсом.
 pub fn trusted() -> bool {
+    // SAFETY: функция без аргументов и без указателей.
     unsafe { AXIsProcessTrusted() }
 }
 
@@ -97,6 +100,7 @@ struct Owned(CFTypeRef);
 impl Drop for Owned {
     fn drop(&mut self) {
         if !self.0.is_null() {
+            // SAFETY: ссылка получена через CFRetain/Copy — освобождаем ровно один раз.
             unsafe { CFRelease(self.0) };
         }
     }
@@ -119,14 +123,17 @@ fn cf_string_ref(value: &Retained<NSString>) -> CFStringRef {
 }
 
 fn cf_string_value(value: CFTypeRef) -> Option<String> {
+    // SAFETY: значение проверено на null; CFGetTypeID читает только тип объекта.
     if value.is_null() || unsafe { CFGetTypeID(value) } != unsafe { CFStringGetTypeID() } {
         return None;
     }
+    // SAFETY: значение — строка CF, длина читается из неё же.
     let len = unsafe { CFStringGetLength(value) };
     if len <= 0 {
         return Some(String::new());
     }
     let mut buffer = vec![0u8; len as usize + 4];
+    // SAFETY: буфер выделен нами и живёт до конца вызова; размер с запасом на null.
     let ok = unsafe {
         CFStringGetCString(
             value,
@@ -147,6 +154,7 @@ fn cf_string_value(value: CFTypeRef) -> Option<String> {
 fn attribute_string(element: AXUIElementRef, attribute: &str) -> Option<String> {
     let key = cf_str(attribute);
     let mut value: CFTypeRef = ptr::null();
+    // SAFETY: элемент и ключ живы до конца вызова; значение копируется в out.
     let err = unsafe { AXUIElementCopyAttributeValue(element, cf_string_ref(&key), &mut value) };
     if err != 0 || value.is_null() {
         return None;
@@ -159,22 +167,27 @@ fn attribute_string(element: AXUIElementRef, attribute: &str) -> Option<String> 
 fn attribute_children(element: AXUIElementRef) -> Vec<AXUIElementRef> {
     let key = cf_str("AXChildren");
     let mut value: CFTypeRef = ptr::null();
+    // SAFETY: элемент и ключ живы до конца вызова; значение копируется в out.
     let err = unsafe { AXUIElementCopyAttributeValue(element, cf_string_ref(&key), &mut value) };
     if err != 0 || value.is_null() {
         return Vec::new();
     }
     let owned = Owned(value);
+    // SAFETY: значение — массив CF, тип проверен выше.
     if unsafe { CFGetTypeID(owned.0) } != unsafe { CFArrayGetTypeID() } {
         return Vec::new();
     }
+    // SAFETY: значение — массив CF, тип проверен выше.
     let count = unsafe { CFArrayGetCount(owned.0) };
     let mut out = Vec::with_capacity(count.max(0) as usize);
     for index in 0..count {
+        // SAFETY: индекс в границах массива (count проверен выше).
         let child = unsafe { CFArrayGetValueAtIndex(owned.0, index) };
         if child.is_null() {
             continue;
         }
         // Дети принадлежат массиву: удерживаем, чтобы элемент пережил снимок.
+        // SAFETY: CFRetain увеличивает счётчик — ссылка переживёт снимок.
         out.push(unsafe { CFRetain(child) });
     }
     out
@@ -195,6 +208,7 @@ impl Drop for NativeSnapshot {
     fn drop(&mut self) {
         for element in self.refs.drain(..) {
             if !element.is_null() {
+                // SAFETY: ссылка получена через CFRetain — освобождаем ровно один раз.
                 unsafe { CFRelease(element) };
             }
         }
@@ -262,11 +276,13 @@ pub fn collect(pid: i32) -> Result<NativeSnapshot, String> {
                 .to_string(),
         );
     }
+    // SAFETY: pid положительный; возвращённый элемент — валидный AXUIElementRef.
     let app = unsafe { AXUIElementCreateApplication(pid) };
     if app.is_null() {
         return Err("не удалось обратиться к приложению".to_string());
     }
     let app = Owned(app);
+    // SAFETY: элемент создан выше и живёт до конца вызова.
     unsafe { AXUIElementSetMessagingTimeout(app.0, 1.0) };
 
     let windows = attribute_children(app.0);
@@ -330,6 +346,7 @@ fn walk(
             window,
             app: String::new(),
         });
+        // SAFETY: CFRetain увеличивает счётчик ссылки на элемент.
         refs.push(unsafe { CFRetain(element) });
     }
 
@@ -351,6 +368,7 @@ pub fn press(snapshot: &NativeSnapshot, id: usize) -> Result<(), String> {
         .copied()
         .ok_or_else(|| "элемент не найден в снимке".to_string())?;
     let action = cf_str("AXPress");
+    // SAFETY: действие и элемент живы до конца вызова.
     let err = unsafe { AXUIElementPerformAction(element, cf_string_ref(&action), ptr::null()) };
     match err {
         0 => Ok(()),
@@ -383,6 +401,7 @@ pub fn set_value(snapshot: &NativeSnapshot, id: usize, text: &str) -> Result<Str
 fn set_value_attribute(element: AXUIElementRef, text: &str) -> bool {
     let key = cf_str("AXValue");
     let value = cf_str(text);
+    // SAFETY: элемент и значение живы до конца вызова.
     let err = unsafe {
         AXUIElementSetAttributeValue(
             element,
@@ -426,10 +445,7 @@ pub fn collect_frontmost() -> Result<NativeSnapshot, String> {
     let app = frontmost_app().ok_or_else(|| "переднее приложение не найдено".to_string())?;
     let pid = pid_of(&app).ok_or_else(|| format!("не удалось найти процесс {app}"))?;
     let mut snapshot = collect(pid)?;
-    snapshot.snapshot.app = app;
-    for element in snapshot.snapshot.elements.iter_mut() {
-        element.app = snapshot.snapshot.app.clone();
-    }
+    snapshot.snapshot.stamp_app(&app);
     Ok(snapshot)
 }
 
@@ -438,10 +454,7 @@ pub fn collect_named(app_name: &str) -> Result<NativeSnapshot, String> {
     let resolved = crate::platform::macos::app_resolve(app_name);
     let pid = pid_of(&resolved).ok_or_else(|| format!("приложение «{resolved}» не запущено"))?;
     let mut snapshot = collect(pid)?;
-    snapshot.snapshot.app = resolved.clone();
-    for element in snapshot.snapshot.elements.iter_mut() {
-        element.app = resolved.clone();
-    }
+    snapshot.snapshot.stamp_app(&resolved);
     Ok(snapshot)
 }
 

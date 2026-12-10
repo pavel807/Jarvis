@@ -473,7 +473,7 @@ fn main() -> Result<()> {
             let system = router::action_prompt_for(case.prompt);
             let force_tool = verdict.confidence >= 0.7;
             let prefill = if force_tool {
-                jarvis_core::llm::TOOL_PREFILL
+                jarvis_core::agent_loop::TOOL_PREFILL
             } else {
                 ""
             };

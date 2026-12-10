@@ -16,8 +16,6 @@ mkdir -p "$out"
 
 tar -czf "$archive" \
   --exclude '.DS_Store' \
-  --exclude '*.blend' \
-  assets \
   resources/audio \
   resources/icons \
   commands.toml \
@@ -27,7 +25,13 @@ tar -czf "$archive" \
 # загрузчик не найдёт её, и озвучка с распознаванием речи не поднимутся.
 # Копируем все варианты имени: install_name бывает версионным
 # (libaudiocpp.0.dylib), а грузить надо именно тот, что прописан.
-for lib in target/release/libaudiocpp* target/release/audiocpp.dll; do
+# Профиль сборки любой — берём release, а если его нет, debug.
+profile="target/release"
+if ! compgen -G "target/release/libaudiocpp*" > /dev/null 2>&1 \
+  && ! compgen -G "target/release/audiocpp.dll" > /dev/null 2>&1; then
+  profile="target/debug"
+fi
+for lib in "$profile"/libaudiocpp* "$profile"/audiocpp.dll; do
   if [ -f "$lib" ]; then
     cp -p "$lib" "$out/"
   fi

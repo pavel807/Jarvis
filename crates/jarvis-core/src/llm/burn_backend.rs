@@ -329,7 +329,7 @@ impl BurnEngine {
             }
 
             // JSON инструмента уже валиден — продолжать незачем.
-            if is_tool_call == Some(true) && crate::tools::tool_json_complete(&text) {
+            if is_tool_call == Some(true) && crate::tool_guard::tool_json_complete(&text) {
                 println!("   ⏹ tool-JSON закрыт — генерация остановлена");
                 break;
             }

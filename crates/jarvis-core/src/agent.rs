@@ -40,6 +40,10 @@ pub enum Postcondition {
     /// Отчёт замкнутого GUI-цикла (ui_task): подтверждение — Termination::Done
     /// по свежему скриншоту; проверяется в самой реализации цикла.
     AgentReport,
+    /// Состояние страницы после действия (browser_js): модель может задать
+    /// проверку `expect`, и её результат становится доказательством.
+    /// Без проверки состояние не подтверждается — как и раньше.
+    BrowserState,
 }
 
 /// Спецификация инструмента: метаданные реестра.
@@ -83,6 +87,7 @@ pub const KNOWN_NAMES: &[&str] = &[
     "open_utils",
     "close_utils",
     "play_reactor_intro",
+    "ui_control",
     "set_volume",
     "set_brightness",
     "screenshot",
@@ -121,6 +126,7 @@ pub const KNOWN_NAMES: &[&str] = &[
     "ui_click",
     "ui_type",
     "ui_menu",
+    "browser_js",
     "remember",
     "schedule_add",
     "schedule_list",
@@ -173,7 +179,7 @@ pub fn builtin_spec(name: &str) -> Option<ToolSpec> {
             Postcondition::StateReadback,
             platforms::ALL,
         ),
-        "open_utils" | "close_utils" | "play_reactor_intro" => (
+        "open_utils" | "close_utils" | "play_reactor_intro" | "ui_control" => (
             RiskLevel::Low,
             FIVE_SECONDS,
             Postcondition::None,
@@ -202,6 +208,18 @@ pub fn builtin_spec(name: &str) -> Option<ToolSpec> {
             FIVE_SECONDS,
             Postcondition::None,
             platforms::ALL,
+        ),
+        "browser_js" => (
+            // JavaScript в странице браузера: агент видит сайт изнутри и
+            // может вызвать функцию страницы. Код исполняется в браузере
+            // пользователя — риск средний, как у applescript.
+            // Постусловие — состояние страницы: модель может задать
+            // проверку `expect`, и тогда «клик сработал» подтверждается
+            // фактом, а не текстом скрипта.
+            RiskLevel::Medium,
+            THIRTY_SECONDS,
+            Postcondition::BrowserState,
+            platforms::MACOS_ONLY,
         ),
         "ui_read" => (
             // Чтение дерева элементов: macOS (Accessibility), Linux (AT-SPI) —

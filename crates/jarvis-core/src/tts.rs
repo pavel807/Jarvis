@@ -3,6 +3,8 @@
 //! Воспроизведение любых WAV, эмиссия `AudioLevel` для анимации UI-сферы.
 
 use crate::audio::OutputPlayer;
+pub use crate::tts_engine::SpeechEngine;
+pub use crate::tts_state::{current_inference_steps, current_speed, read_wav_file, set_current_speed, set_current_voice, set_inference_steps, VOICE};
 use crate::events::{EventTx, JarvisEvent};
 use crate::logging;
 use crate::paths;
@@ -14,7 +16,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 /// v11: единственный движок синтеза — OmniVoice через audio.cpp
@@ -26,78 +28,13 @@ const TTS_WAIT_TIMEOUT_SECS: u64 = 600;
 pub const TTS_CACHE_MAX_BYTES: u64 = 300 * 1024 * 1024;
 const LEVEL_WINDOW_MS: u64 = 40;
 
-/// Движок синтеза речи. Сигнатуры не привязаны к конкретному движку:
-/// плеер в этом файле работает с любым `Arc<dyn SpeechEngine>`.
-pub trait SpeechEngine: Send + Sync {
-    /// Частота дискретизации, на которой движок отдаёт сэмплы.
-    fn sample_rate(&self) -> u32;
 
-    /// Синтез голосом по умолчанию.
-    fn speak(&self, text: &str, speed: f32) -> Result<Vec<f32>>;
 
-    /// Синтез указанным голосом.
-    fn speak_with(&self, voice: &str, text: &str, speed: f32) -> Result<Vec<f32>>;
 
-    /// Имя движка (в логи и метки).
-    fn engine_name(&self) -> &'static str;
 
-    /// Число шагов диффузии: None — умолчание модели (32 шага). Меньше
-    /// шагов — быстрее синтез (и раньше первый звук), но грубее голос.
-    /// Движки без такой настройки значение игнорируют.
-    fn set_steps(&self, steps: Option<u32>) {
-        set_inference_steps(steps.unwrap_or(0));
-    }
 
-    /// Прогрев движка (компиляция пайплайнов, первые аллокации): вызывается
-    /// сразу после загрузки, чтобы первый боевой ответ не ждал этого.
-    fn warm_up(&self) {}
 
-    /// Потоковая озвучка: блоки аудио с флагом последнего. Дефолт —
-    /// синтез целиком одним блоком.
-    fn speak_streaming(
-        &self,
-        text: &str,
-        speed: f32,
-        cancel: &AtomicBool,
-        emit: &mut dyn FnMut(Vec<f32>, bool),
-    ) -> Result<()> {
-        let _cancel = cancel;
-        let audio = self.speak(text, speed)?;
-        if !audio.is_empty() {
-            emit(audio, true);
-        }
-        Ok(())
-    }
-}
 
-static TTS_SPEED: RwLock<f32> = RwLock::new(1.0);
-
-pub fn set_current_speed(speed: f32) {
-    *TTS_SPEED.write().unwrap_or_else(|e| e.into_inner()) = speed.clamp(0.5, 1.5);
-}
-
-pub fn current_speed() -> f32 {
-    *TTS_SPEED.read().unwrap_or_else(|e| e.into_inner())
-}
-
-static TTS_VOICE: RwLock<String> = RwLock::new(String::new());
-
-/// Число шагов диффузии OmniVoice: 0 — умолчание модели (32).
-///
-/// 20 шагов — баланс разборчивости и скорости: синтез заметно чётче, чем
-/// на 12 шагах, но всё ещё быстрее полного качества. Меньше 8 — голос
-/// начинает «заикаться», больше 32 — медленно и без выигрыша.
-static TTS_STEPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// Задать число шагов диффузии (0 — умолчание модели).
-pub fn set_inference_steps(steps: u32) {
-    TTS_STEPS.store(steps, Ordering::SeqCst);
-}
-
-/// Текущее число шагов диффузии (0 — умолчание модели).
-pub fn current_inference_steps() -> u32 {
-    TTS_STEPS.load(Ordering::SeqCst)
-}
 
 /// Клонировать голос из записи: аудиофайл (wav/mp3) → voice-ref WAV
 /// (моно, 24 кГц, ≤30 с) в `voices/`. Запись — 5–30 секунд чистой речи
@@ -147,10 +84,6 @@ fn transcribe_reference(samples: &[f32]) -> Result<String> {
         .context("Распознавание референса не удалось")
 }
 
-/// Открыть WAV на чтение (нужно и движку omnivoice).
-pub fn read_wav_file(path: &Path) -> Result<WavReader<std::io::BufReader<fs::File>>> {
-    WavReader::open(path).with_context(|| format!("Не открыть {:?}", path))
-}
 
 /// Декод аудиофайла в моно f32 24 кГц (voice-ref): wav — hound, mp3 —
 /// minimp3, ресемпл rubato.
@@ -259,21 +192,11 @@ pub fn voices() -> Vec<(String, String)> {
     out
 }
 
-/// Голос Джарвиса — единственный, и он не переключается.
-///
-/// Это тембр ассистента, а не настройка: смена голоса в интерфейсе или в
-/// settings.toml приводила к тому, что Джарвис начинал говорить чужим
-/// голосом (в том числе «загруженным тобой», которого вовсе нет на диске).
-/// Любой путь смены голоса сведён к одному значению.
-pub const VOICE: &str = "jarvis";
 
 pub fn current_voice() -> String {
     VOICE.to_string()
 }
 
-pub fn set_current_voice(_voice: String) {
-    *TTS_VOICE.write().unwrap_or_else(|e| e.into_inner()) = VOICE.to_string();
-}
 
 pub struct SharedTtsState {
     pub tts: Mutex<Option<Arc<dyn SpeechEngine>>>,
@@ -484,7 +407,7 @@ fn wait_for_tts(
 /// Сообщения аудио-конвейера. Определение живёт в `llm`, чтобы разговорный
 /// конвейер (ask/ask_web) компилировался и там, где голосового стека нет
 /// (iOS): канал существует, озвучку делает интерфейс, реплики не теряются.
-pub use crate::llm::AudioMessage;
+pub use crate::speech::AudioMessage;
 
 fn play_via(output: &Option<OutputPlayer>, path: &str, stop_flag: &AtomicBool) -> Result<()> {
     match output {
@@ -820,6 +743,23 @@ pub fn first_piece_short(pieces: Vec<String>, first_max: usize) -> Vec<String> {
     out
 }
 
+/// Сохранить синтез в кэш: тот же текст в следующий раз не синтезируется заново.
+fn cache_speech(cache_path: &Path, engine: &dyn SpeechEngine, speed: f32, samples: &[f32]) {
+    if let Err(e) = fs::create_dir_all(paths::tts_cache_dir()) {
+        logging::warn(format!("⚠️ Не удалось создать папку кэша речи: {e}"));
+        return;
+    }
+    let spec = WavSpec {
+        channels: 1,
+        sample_rate: (engine.sample_rate() as f32 * speed).round() as u32,
+        bits_per_sample: 16,
+        sample_format: SampleFormat::Int,
+    };
+    if let Err(e) = write_wav_i16(cache_path, spec, samples) {
+        logging::warn(format!("⚠️ Не удалось сохранить кэш речи: {e}"));
+    }
+}
+
 /// Синтез и воспроизведение одного куска текста. `drain` — дождаться конца
 /// проигрывания (последний кусок фразы); для промежуточных кусков false:
 /// следующий синтезируется, пока звучит текущий.
@@ -877,14 +817,10 @@ fn synthesize_chunk(
 
     // Потоковый режим — всегда: audio.cpp 0.9.7 сам режет текст на куски
     // и отдаёт их по мере генерации, речь начинается через ~0.6 с вместо
-    // всей фразы. Первый кусок прогоняется через ASR до начала звука —
-    // при мусоре попытка пересинтезируется до воспроизведения. Классический
-    // путь «синтезировать целиком» удалён: он молчал 5–9 секунд.
-    // Потоковая озвучка — по умолчанию: блоки аудио воспроизводятся по
-    // мере генерации, речь начинается через ~0.6 с вместо всей фразы.
-    // Первый блок прогоняется через ASR до начала звука — при мусоре
-    // попытка пересинтезируется до воспроизведения. Классический путь
-    // целиком: JARVIS_TTS_STREAM=0.
+    // всей фразы. ASR-самопроверки здесь нет намеренно: расшифровка
+    // короткой фразы ошибается на именах и числах, а повторный синтез
+    // того же текста даёт тот же звук — проверка только задерживала речь
+    // и запускала бессмысленные повторы.
     let mut accepted: Vec<f32> = Vec::new();
     let pacer = LevelPacer::new(events.clone(), device_rate, Arc::clone(stop_audio_flag));
     // Ресемплер держит состояние между блоками: без этого каждый блок
@@ -933,18 +869,7 @@ fn synthesize_chunk(
     match result {
         Ok(()) => {
             if can_cache && !accepted.is_empty() {
-                if let Err(e) = fs::create_dir_all(paths::tts_cache_dir()) {
-                    logging::warn(format!("⚠️ Не удалось создать папку кэша речи: {e}"));
-                }
-                let spec = WavSpec {
-                    channels: 1,
-                    sample_rate: (engine.sample_rate() as f32 * speed).round() as u32,
-                    bits_per_sample: 16,
-                    sample_format: SampleFormat::Int,
-                };
-                if let Err(e) = write_wav_i16(&cache_path, spec, &accepted) {
-                    logging::warn(format!("⚠️ Не удалось сохранить кэш речи: {e}"));
-                }
+                cache_speech(&cache_path, &*engine, speed, &accepted);
             }
         }
         Err(e) => {

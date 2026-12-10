@@ -2,6 +2,7 @@
 //! подсказки. Не ограничивает набор инструментов — LLM сама выбирает
 //! между специализированными и универсальным shell.
 
+use crate::request::{media_words, path_words};
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Intent {
     /// Пользователь просит что-то сделать (открыть, запустить, выполнить).
@@ -544,12 +545,17 @@ pub fn explicit_web_request(text: &str) -> bool {
     .any(|k| t.contains(k))
 }
 
-/// Слова-обёртки интернет-просьбы. Сам запрос — то, что от них осталось.
-const WEB_FILLERS: &[&str] = &[
+/// Слова-обёртки интернет-просьбы, которые не несут смысла в любом месте
+/// фразы. Это именно обвязка («погугли», «пожалуйста»), а не предлоги и не
+/// слова-вопросы: «на каком этапе» после такой чистки остаётся целым
+/// вопросом, иначе получается «этапе».
+const WEB_NOISE: &[&str] = &[
     "да",
+    "давай",
+    "давайте",
     "ну",
     "а",
-    "давай",
+    "слушай",
     "пожалуйста",
     "быстро",
     "сэр",
@@ -565,37 +571,77 @@ const WEB_FILLERS: &[&str] = &[
     "загугли",
     "чекни",
     "гляни",
-    "в",
-    "во",
-    "на",
-    "интернете",
-    "интернет",
-    "инете",
-    "гугле",
-    "гугл",
-    "яндексе",
-    "сети",
     "скажи",
     "расскажи",
-    "что",
-    "там",
-    "про",
-    "об",
-    "чё",
-    "че",
+    "мне",
+    "нам",
+];
+
+/// Обвязка из нескольких слов: выбрасывается только целиком и подряд.
+///
+/// Одним словарём такие фразы резать нельзя: «в» само по себе — предлог
+/// («в каком году»), а «в интернете» — обёртка просьбы.
+const WEB_FRAMES: &[&[&str]] = &[
+    &["в", "интернете"],
+    &["во", "интернете"],
+    &["в", "инете"],
+    &["в", "гугле"],
+    &["в", "яндексе"],
+    &["в", "сети"],
+    &["по", "интернету"],
+    &["что", "там"],
+    &["что", "скажет", "интернет"],
+    &["что", "говорят", "в", "интернете"],
+    &["что", "говорят", "в", "сети"],
 ];
 
 /// Предмет интернет-просьбы: «да посмотри в интернете кто выиграл матч» →
 /// «кто выиграл матч». `None` — предмета во фразе нет («да посмотри
 /// в интернете»): движок возьмёт последнюю тему из памяти.
+///
+/// Чистится только обвязка просьбы. Предлоги и слова-вопросы остаются:
+/// поисковик понимает «на каком этапе находится язык раст», а вот
+/// «этапе находится язык раст» — уже нет. Именно повальное вырезание
+/// «на», «по», «каком» превращало живую фразу в бессмысленный набор слов.
 pub fn web_query_from(text: &str) -> Option<String> {
-    let subject: Vec<&str> = text
+    let words: Vec<&str> = text
         .split_whitespace()
         .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
         .filter(|w| !w.is_empty())
-        .filter(|w| !WEB_FILLERS.contains(&w.to_lowercase().as_str()))
         .collect();
-    (!subject.is_empty()).then(|| subject.join(" "))
+    if words.is_empty() {
+        return None;
+    }
+    let lowered: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
+
+    let mut kept: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let frame_len = WEB_FRAMES
+            .iter()
+            .find(|frame| {
+                i + frame.len() <= words.len()
+                    && frame
+                        .iter()
+                        .zip(&lowered[i..i + frame.len()])
+                        .all(|(expected, actual)| expected == actual)
+            })
+            .map(|frame| frame.len())
+            .unwrap_or(0);
+        if frame_len > 0 {
+            i += frame_len;
+            continue;
+        }
+        if !WEB_NOISE.contains(&lowered[i].as_str()) {
+            kept.push(words[i]);
+        }
+        i += 1;
+    }
+
+    if kept.is_empty() {
+        return None;
+    }
+    Some(kept.join(" "))
 }
 
 /// Вопрос про календарь («какой сегодня день недели»): ответ вычисляется из
@@ -625,7 +671,7 @@ const CORE_TOOLS: &str = "\
   file_edit {\"path\":\"src/main.rs\",\"old\":\"было\",\"new\":\"стало\"} — заменить фрагмент; old бери из file_read
   file_list {\"path\":\".\"} / file_search {\"query\":\"текст\",\"path\":\".\"} / file_glob {\"pattern\":\"*.rs\",\"path\":\".\"} — файлы
   web_search {\"query\":\"курс доллара\"} — найти в интернете
-  read_page {\"url\":\"…\"} — прочитать страницу: что там написано
+  read_page {\"url\":\"…\"} — прочитать страницу: из открытой вкладки браузера (с твоим входом) или по HTTP
   calc {\"expr\":\"23400*0.17\"} — точная арифметика: проценты, крупные числа, скобки
   system_info — система; notify {\"title\":\"..\",\"body\":\"..\"} — уведомление; clipboard_write {\"text\":\"..\"} — буфер
   desktop_input {\"action\":\"type_text\",\"text\":\"Привет\"} — клавиатура/мышь: type_text | press_key | hotkey | click | move | scroll
@@ -633,7 +679,8 @@ const CORE_TOOLS: &str = "\
   ui_click {\"role\":\"button\",\"name\":\"Продолжить\",\"app\":\"Имя\"} — нажать элемент по имени (роли: button, checkbox, radio button, pop up button, link)
   ui_type {\"name\":\"Поиск\",\"text\":\"запрос\",\"submit\":true} — вписать текст в поле по имени
   ui_menu {\"app\":\"TextEdit\",\"path\":[\"Файл\",\"Сохранить\"]} — пункт меню
-  wait {\"seconds\":2} — пауза между шагами";
+  browser_js {\"code\":\"document.title\",\"app\":\"Safari\",\"expect\":\"document.title !== ''\"} — JavaScript на активной вкладке: консоль сайта, его функции, чтение DOM. Результат — значение последнего выражения (return не нужен); expect (истинное выражение) — доказательство, что действие состоялось. Помощники без CSS-селекторов: __jarvis.map() — поля/кнопки/ссылки; __jarvis.click('текст') — нажать по видимому имени; __jarvis.fill('метка','текст') — заполнить поле; __jarvis.enter('метка') — отправить Enter; __jarvis.text() — текст страницы. Поле после ввода отправляй (Enter/кнопка), адрес раздела не угадывай — бери ссылку со страницы
+  wait {\"seconds\":2} — пауза между шагами: вернёт свежее состояние, отдельный вызов для проверки не нужен";
 
 /// Строка с описанием терминала. Показывается модели ТОЛЬКО когда команды
 /// терминала разрешены настройкой: упоминать инструмент, который запрещён,
@@ -770,7 +817,7 @@ const TOOL_SLICES: &[(&str, &[&str], &str)] = &[
             "следующий трек",
             "предыдущий трек",
         ],
-        "  music_control {\"action\":\"play|pause|stop|next|previous\"} — музыка: сначала «Музыка», а если она пустая — играющая вкладка браузера (Яндекс Музыка, YouTube)",
+        "  music_control {\"action\":\"play|pause|stop|next|previous\",\"app\":\"Safari\"} — музыка: укажи браузер, где играет; «play» не переключает, а включает (если уже играет — скажет). Кнопки play/pause на странице не жми: они переключают",
     ),
     (
         "задачник",
@@ -804,6 +851,10 @@ const TOOL_SLICES: &[(&str, &[&str], &str)] = &[
             "клик",
             "кликни",
             "клацни",
+            "консоль",
+            "javascript",
+            "скрипт на странице",
+            "вкладке",
         ],
         "  ui_read / ui_click / ui_type / ui_menu — сперва прочитай экран, затем кликай, вписывай и выбирай меню ПО ИМЕНИ элемента (см. ядро)\n  desktop_input {\"action\":\"click\",\"x\":500,\"y\":300} — клик мышью ТОЛЬКО по точным координатам от пользователя; координаты наугад запрещены\n  desktop_input {\"action\":\"hotkey\",\"keys\":[\"CTRL\",\"S\"]} — сочетание клавиш",
     ),
@@ -827,6 +878,29 @@ const TOOL_SLICES: &[(&str, &[&str], &str)] = &[
         "  send_message {\"to\":\"Имя\",\"text\":\"текст\",\"channel\":\"telegram|messages\"} — отправить сообщение; пустые поля спросят голосом
   read_telegram_channel {\"channel\":\"имя_канала\",\"query\":\"что нужно\"} — последние посты публичного канала Telegram",
     ),
+    (
+        "интерфейс Джарвиса",
+        &[
+            "вкладк",
+            "главн",
+            "активност",
+            "модели",
+            "моделей",
+            "настройк",
+            "мини",
+            "пауза",
+            "паузу",
+            "озвучк",
+            "командн",
+            "строк",
+        ],
+        "  ui_control {\"action\":\"open_view\",\"target\":\"home|activity|models\"} — открыть вкладку Джарвиса
+  ui_control {\"action\":\"open_settings\",\"target\":\"general|voice|brain|integrations|system\"} — открыть настройки на разделе; close_settings — закрыть
+  ui_control {\"action\":\"mini_on|mini_off|toggle_mini\"} — mini-режим окна
+  ui_control {\"action\":\"pause|resume|toggle_pause\"} — пауза ассистента (не музыка)
+  ui_control {\"action\":\"tts_on|tts_off|toggle_tts\"} — озвучка ответов
+  ui_control {\"action\":\"open_palette|close_palette\"} — командная строка",
+    ),
 ];
 
 /// Собирает список инструментов под конкретную просьбу: ядро всегда, плюс
@@ -834,7 +908,7 @@ const TOOL_SLICES: &[(&str, &[&str], &str)] = &[
 fn tool_block_for(prompt: &str) -> String {
     let compact = normalize(prompt);
     let mut out = String::new();
-    if crate::tools::shell_allowed() {
+    if crate::permissions::shell_allowed() {
         out.push_str(SHELL_TOOL_LINE);
     }
     out.push_str(CORE_TOOLS);
@@ -844,11 +918,33 @@ fn tool_block_for(prompt: &str) -> String {
             out.push_str(body);
         }
     }
-    if crate::tools::is_macos() {
+    if crate::tools::is_macos() && crate::permissions::scripting_allowed() {
         out.push_str("\n  applescript {\"script\":\"..\"} — для прочего в нативных приложениях");
     }
     out
 }
+
+/// Правила агента о сайтах, входе и работе со страницей.
+///
+/// Приоритет выше остальных правил: они отвечают за безопасность (пароль и
+/// коды вводит только человек) и за правдоподобный адрес (модель не должна
+/// выдумывать URL). Добавлено по ТЗ — текст блока задан пользователем.
+pub const AGENT_RULES: &str = "\
+Сайты и URL:
+- В OpenUrl передавай только полный URL со схемой. Если адреса не знаешь, найди через WebSearch и открывай найденный URL.
+- «мэш», «меш», «mesh», «mash», «электронный дневник», «дневник» значат дневник МЭШ (адрес из конфигурации). Информационную страницу проекта на mos.ru открывай только если просят рассказать о проекте. Для заданий, оценок и расписания нужен дневник.
+Вход в аккаунт:
+- Прежде чем просить войти, проверь, не вошёл ли пользователь уже (имя в шапке, «Выйти», «Профиль»). «Присоединиться» на странице проекта не вход, нажимай только по прямой просьбе.
+- Если открылась форма входа, скажи пользователю войти самому и продолжи после его «готово». Никогда не вводи пароли и коды.
+Работа со страницей:
+- Сначала __jarvis.map(), потом действия. Не придумывай селекторы, data-testid и aria-label: используй только увиденные в выводе.
+- В expect пиши только проверяемое по уже виденным элементам, иначе оставь пустым.
+- Если click вернул «not found», не повторяй его, а выбери элемент из map() по реальному названию.
+- Код для browser_js всегда заканчивай явным return.
+- Для музыки: открыл трек или альбом → нажал кнопку воспроизведения → если есть «Музыка на странице: играет», задача выполнена, больше ничего не делай.
+Ответы:
+- Ход заканчивается либо вызовом инструмента, либо коротким ответом (1–3 предложения, без списков и разметки), пустой ответ недопустим.
+- Если не получилось, скажи: что сделал, на чём остановился, что нужно от пользователя.";
 
 /// Компактный системный промпт для режима действий под конкретную просьбу.
 ///
@@ -940,6 +1036,9 @@ pub fn action_prompt_for(prompt: &str) -> String {
 Просьба — цель, а не имя инструмента. Состояние системы приходит в сообщении «ОБСТАНОВКА» — опирайся на него, не догадывайся.
 Действие — ровно один блок без слов вокруг: <tool>{{"name":"ИМЯ","args":{{...}}}}</tool>; имя — только из списка. Ответить — текст без блока, коротко и в мужском роде.
 Всё, что пользователь уже назвал в просьбе, известно: имя, текст, время, адрес. Бери это как есть и НЕ спрашивай заново — уточняй только то, чего в просьбе действительно нет.
+
+ПРАВИЛА (приоритет выше остальных правил):
+{AGENT_RULES}
 
 ИНСТРУМЕНТЫ:
 {tools}{commands_block}{mcp_block}{apps_block}{plugins_block}
@@ -1171,26 +1270,7 @@ fn plan_existing_path(target: &str) -> Option<String> {
         .then(|| target.to_string())
 }
 
-/// Музыка/плеер — не запуск приложения: «включи музыку» управляет
-/// плеером, а не открывает Music.app.
-fn media_words(lower: &[String]) -> bool {
-    lower.iter().any(|w| {
-        w.starts_with("музык")
-            || w.starts_with("плеер")
-            || w.starts_with("трек")
-            || w.starts_with("песн")
-    })
-}
 
-/// Файл или папка — не приложение.
-fn path_words(lower: &[String]) -> bool {
-    lower.iter().any(|w| {
-        w.starts_with("файл")
-            || w.starts_with("папк")
-            || w.starts_with("каталог")
-            || matches!(w.as_str(), "file" | "folder" | "document" | "documents")
-    })
-}
 
 /// Сайт или ссылка — не приложение.
 fn site_words(lower: &[String]) -> bool {
@@ -1202,27 +1282,8 @@ fn site_words(lower: &[String]) -> bool {
     })
 }
 
-/// Просьба про музыку или файл-папку (по строке).
-///
-/// Команда пользователя из commands.toml такие фразы перехватывать не
-/// должна: «включи музыку» — это плеер, «открой папку документы» — папка.
-/// Их разбирают план и модель.
-pub fn request_is_media_or_path(text: &str) -> bool {
-    let lower: Vec<String> = text.split_whitespace().map(|w| w.to_lowercase()).collect();
-    media_words(&lower) || path_words(&lower)
-}
 
-/// Просьба про музыку (по строке).
-pub fn request_is_media(text: &str) -> bool {
-    let lower: Vec<String> = text.split_whitespace().map(|w| w.to_lowercase()).collect();
-    media_words(&lower)
-}
 
-/// Просьба про файл-папку (по строке).
-pub fn request_is_path(text: &str) -> bool {
-    let lower: Vec<String> = text.split_whitespace().map(|w| w.to_lowercase()).collect();
-    path_words(&lower)
-}
 
 /// Просьба про сайт или ссылку (по строке).
 pub fn request_is_site(text: &str) -> bool {
@@ -1233,7 +1294,7 @@ pub fn request_is_site(text: &str) -> bool {
 fn plan_open(
     tokens: &[String],
     lookup: &impl Fn(&str) -> Option<String>,
-) -> Option<crate::tools::ToolCall> {
+) -> Option<crate::tool_call::ToolCall> {
     // «открой aviasales.ru в сафари»: «в сафари» — не часть цели, а браузер.
     let (without_browser, browser) = crate::tool_guard::strip_browser_phrase(&tokens.join(" "));
     let stripped: Vec<String>;
@@ -1260,7 +1321,7 @@ fn plan_open(
             .get(1)
             .is_some_and(|w| w.starts_with("браузер") || w.starts_with("browser"))
     {
-        return Some(crate::tools::ToolCall::OpenApp {
+        return Some(crate::tool_call::ToolCall::OpenApp {
             name: "браузер".to_string(),
         });
     }
@@ -1284,13 +1345,13 @@ fn plan_open(
     let site_marker = site_words(&lower);
 
     if let Some(url) = plan_explicit_url(&target) {
-        return Some(crate::tools::ToolCall::OpenUrl {
+        return Some(crate::tool_call::ToolCall::OpenUrl {
             url,
             browser: browser.clone(),
         });
     }
     if let Some(url) = plan_domain(&target) {
-        return Some(crate::tools::ToolCall::OpenUrl {
+        return Some(crate::tool_call::ToolCall::OpenUrl {
             url,
             browser: browser.clone(),
         });
@@ -1302,10 +1363,10 @@ fn plan_open(
     }
     // «Открой загрузки/документы» — это папка, даже без слова «папка».
     if let Some(path) = plan_folder_path(&target) {
-        return Some(crate::tools::ToolCall::OpenPath { path });
+        return Some(crate::tool_call::ToolCall::OpenPath { path });
     }
     if path_marker || plan_path_like(&target) {
-        return Some(crate::tools::ToolCall::OpenPath { path: target });
+        return Some(crate::tool_call::ToolCall::OpenPath { path: target });
     }
     // «Открой сайт X» без домена — не повод запускать случайное приложение:
     // пусть решает обучаемый кэш сайтов или LLM.
@@ -1313,12 +1374,12 @@ fn plan_open(
         return None;
     }
     if let Some(app) = lookup(&target) {
-        return Some(crate::tools::ToolCall::OpenApp { name: app });
+        return Some(crate::tool_call::ToolCall::OpenApp { name: app });
     }
     // Приложение не нашлось, но такой файл/папка реально есть —
     // открываем файл, а не выдумываем запуск.
     if let Some(path) = plan_existing_path(&target) {
-        return Some(crate::tools::ToolCall::OpenPath { path });
+        return Some(crate::tool_call::ToolCall::OpenPath { path });
     }
     None
 }
@@ -1326,7 +1387,7 @@ fn plan_open(
 fn plan_quit(
     tokens: &[String],
     lookup: &impl Fn(&str) -> Option<String>,
-) -> Option<crate::tools::ToolCall> {
+) -> Option<crate::tool_call::ToolCall> {
     let target = plan_target(&tokens[1..]);
     if target.is_empty() {
         return None;
@@ -1349,7 +1410,7 @@ fn plan_quit(
         // Не убиваем сами себя голосовой командой; выход — отдельная команда.
         return None;
     }
-    lookup(&target).map(|name| crate::tools::ToolCall::QuitApp { name })
+    lookup(&target).map(|name| crate::tool_call::ToolCall::QuitApp { name })
 }
 
 /// Однозначная системная команда без LLM. `None` — фраза неоднозначна или
@@ -1416,7 +1477,7 @@ pub fn reads_state(prompt: &str) -> bool {
         && !not_about_apps
 }
 
-pub fn plan_system_command(prompt: &str) -> Option<crate::tools::ToolCall> {
+pub fn plan_system_command(prompt: &str) -> Option<crate::tool_call::ToolCall> {
     plan_system_command_with(prompt, crate::platform::app_lookup)
 }
 
@@ -1425,11 +1486,34 @@ pub fn plan_system_command(prompt: &str) -> Option<crate::tools::ToolCall> {
 pub fn plan_system_command_with(
     prompt: &str,
     lookup: impl Fn(&str) -> Option<String>,
-) -> Option<crate::tools::ToolCall> {
+) -> Option<crate::tool_call::ToolCall> {
+    // «Покажи рабочий стол» — команда свернуть всё, а не чтение состояния.
+    // Без этого reads_state принимал её за вопрос «что лежит на столе» и
+    // возвращал None, так что окна не сворачивались.
+    if let Some(action) = crate::tools::minimize_all_from_prompt(prompt) {
+        return Some(crate::tool_call::ToolCall::Window {
+            action,
+            app: None,
+            desktop: None,
+        });
+    }
+
     // Смысл раньше глагола: «прочитай непрочитанные в телеграме» содержит
     // слово «телеграм», но это чтение состояния, а не «открой телеграм».
     if reads_state(prompt) {
         return None;
+    }
+
+    // Собственный интерфейс Джарвиса: вкладки, настройки, mini-режим,
+    // пауза, озвучка. Проверяем до планировщика приложений — иначе
+    // «открой модели» уходило бы в системное приложение «Модели».
+    if !plan_is_question(prompt)
+        && let Some((action, target)) = crate::tools::ui_action_from_prompt(prompt)
+    {
+        return Some(crate::tool_call::ToolCall::UiControl {
+            action: action.to_string(),
+            target: target.map(str::to_string),
+        });
     }
 
     let tokens = plan_tokens(prompt);
@@ -1444,15 +1528,8 @@ pub fn plan_system_command_with(
     // Столы и «свернуть всё» — раньше разбора окон: без этого «сверни все
     // окна» опознавалось как «сверни моё окно».
     if !plan_is_question(prompt) {
-        if let Some(action) = crate::tools::minimize_all_from_prompt(prompt) {
-            return Some(crate::tools::ToolCall::Window {
-                action,
-                app: None,
-                desktop: None,
-            });
-        }
         if let Some(number) = crate::tools::desktop_number_from_prompt(prompt) {
-            return Some(crate::tools::ToolCall::Window {
+            return Some(crate::tool_call::ToolCall::Window {
                 action: "desktop".to_string(),
                 app: None,
                 desktop: Some(number),
@@ -1475,7 +1552,7 @@ pub fn plan_system_command_with(
                 lookup(&name).unwrap_or(name)
             }
         });
-        return Some(crate::tools::ToolCall::Window {
+        return Some(crate::tool_call::ToolCall::Window {
             action,
             app,
             desktop: None,
@@ -1486,7 +1563,7 @@ pub fn plan_system_command_with(
     // завтра в десять» разбирается здесь, иначе маленькая модель теряет
     // шаг «кому» и выдумывает имя.
     if let Some(req) = crate::messaging::parse_send_request(prompt) {
-        return Some(crate::tools::ToolCall::SendMessage {
+        return Some(crate::tool_call::ToolCall::SendMessage {
             to: req.contact.unwrap_or_default(),
             text: req.text.unwrap_or_default(),
             channel: req.channel.map(|c| match c {

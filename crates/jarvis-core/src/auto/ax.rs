@@ -434,7 +434,7 @@ pub fn parse_snapshot(raw: &str, app: &str) -> ScreenSnapshot {
 pub fn read_screen() -> Result<ScreenDump> {
     let snapshot = collect(None)?;
     Ok(ScreenDump {
-        app: snapshot.app.clone(),
+        app: snapshot.app().to_string(),
         report: snapshot.render(),
     })
 }
@@ -443,8 +443,8 @@ pub fn read_screen() -> Result<ScreenDump> {
 ///
 /// Повтор считается по списку элементов того же снимка: у дерева нет
 /// устойчивых идентификаторов, но есть порядок обхода — он и есть адрес.
-fn act_on(elements: &[Element], el: &Element, mode: &str, text: &str) -> Result<String> {
-    let occurrence = crate::auto::elements::occurrence_of(elements, el);
+fn act_on(snapshot: &ScreenSnapshot, el: &Element, mode: &str, text: &str) -> Result<String> {
+    let occurrence = crate::auto::elements::occurrence_of(snapshot.elements(), el);
     // Подстановки — внутрь тела скрипта: там, где живут плейсхолдеры.
     let body = ACTION_BODY
         .replace("{RAW_ROLE}", &esc(&el.raw_role))
@@ -503,69 +503,9 @@ pub fn click_element(
         ));
     }
     let snapshot = collect(app)?;
-    let target = pick(&snapshot, &role, name, window)?;
-    act_on(&snapshot.elements, &target, "press", "")?;
+    let target = snapshot.pick(&role, name, window)?;
+    act_on(&snapshot, &target, "press", "")?;
     Ok(format!("нажато: {} «{}»", target.role, target.label()))
-}
-
-/// Выбрать элемент из снимка: сначала точное имя, потом нечёткое.
-fn pick(
-    snapshot: &ScreenSnapshot,
-    role: &str,
-    name: &str,
-    window: Option<&str>,
-) -> Result<Element> {
-    let mut candidates: Vec<&Element> = snapshot
-        .elements
-        .iter()
-        .filter(|el| el.role == role)
-        .filter(|el| match window {
-            Some(w) if !w.trim().is_empty() => el.window.to_string() == w.trim(),
-            _ => true,
-        })
-        .collect();
-    // Роль может прийти словом на русском — тогда роль элемента не совпадёт.
-    if candidates.is_empty() {
-        candidates = snapshot
-            .elements
-            .iter()
-            .filter(|el| match window {
-                Some(w) if !w.trim().is_empty() => el.window.to_string() == w.trim(),
-                _ => true,
-            })
-            .collect();
-    }
-    let want = super::elements::strip_role_words(name);
-    let want = if want.trim().is_empty() {
-        name
-    } else {
-        want.as_str()
-    };
-    let mut scored: Vec<(u32, &Element)> = candidates
-        .iter()
-        .map(|el| (super::elements::score_element(el, want), *el))
-        .filter(|(score, _)| *score > 0)
-        .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.id.cmp(&b.1.id)));
-    match scored.first() {
-        Some((score, el)) if *score >= 50 => Ok((*el).clone()),
-        Some(_) | None => {
-            // Не нашли — показываем, что есть, чтобы модель выбрала другое имя.
-            let names: Vec<String> = candidates
-                .iter()
-                .take(8)
-                .map(|el| format!("{} «{}»", el.role, el.label()))
-                .collect();
-            Err(anyhow!(
-                "элемент «{name}» не найден. Похожее на экране: {}",
-                if names.is_empty() {
-                    "ничего похожего нет".to_string()
-                } else {
-                    names.join(", ")
-                }
-            ))
-        }
-    }
 }
 
 /// Вписать значение в текстовое поле, вернуть фактическое значение поля
@@ -586,8 +526,8 @@ pub fn set_field_value(
         ));
     }
     let snapshot = collect(app)?;
-    let target = pick(&snapshot, &role, name, window)?;
-    let actual = act_on(&snapshot.elements, &target, "value", text)?;
+    let target = snapshot.pick(&role, name, window)?;
+    let actual = act_on(&snapshot, &target, "value", text)?;
     if submit {
         let script = r#"tell application "System Events" to key code 36"#;
         let _ = run_ax(script);
@@ -604,7 +544,7 @@ pub fn element_value(
 ) -> Result<String> {
     let role = normalize_role(role);
     let snapshot = collect(app)?;
-    let target = pick(&snapshot, &role, name, window)?;
+    let target = snapshot.pick(&role, name, window)?;
     Ok(target.value.trim().to_string())
 }
 
@@ -695,13 +635,14 @@ mod tests {
                    E\t3\tAXTextField\tПоиск\t\tпусто\t1\n\
                    E\t4\tAXGroup\t\t\t\t1\n";
         let snapshot = parse_snapshot(raw, "Safari");
-        assert_eq!(snapshot.window, "Safari");
-        assert_eq!(snapshot.elements.len(), 2);
-        assert_eq!(snapshot.elements[0].role, "button");
-        assert_eq!(snapshot.elements[0].name, "Настройки");
-        assert_eq!(snapshot.elements[1].role, "text field");
-        assert_eq!(snapshot.elements[1].value, "пусто");
-        assert_eq!(snapshot.elements[0].id, 0);
+        let elements: Vec<&Element> = snapshot.elements().collect();
+        assert_eq!(snapshot.window(), "Safari");
+        assert_eq!(elements.len(), 2);
+        assert_eq!(elements[0].role, "button");
+        assert_eq!(elements[0].name, "Настройки");
+        assert_eq!(elements[1].role, "text field");
+        assert_eq!(elements[1].value, "пусто");
+        assert_eq!(elements[0].id, 0);
     }
 
     #[test]

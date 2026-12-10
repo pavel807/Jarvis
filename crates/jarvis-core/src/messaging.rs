@@ -6,99 +6,21 @@
 //! недостающие данные спрашиваются голосом, а отправка выполняется только
 //! тогда, когда известно и то, и другое.
 
+pub use crate::contacts::{clean_name, match_contact, match_contacts, strip_case};
+use crate::contact_cache::candidate_contacts;
+#[cfg(test)]
+use crate::contact_cache::set_test_names;
+use crate::message_request::resolve_contact;
 use std::sync::{Mutex, MutexGuard, OnceLock};
+pub use crate::channel::Channel;
+pub use crate::contact_cache::{known_names_cached, warm_contacts_background};
+pub use crate::message_request::{MESSAGE_FAMILY, MESSAGE_SPEC, SendRequest};
 use std::time::{Duration, Instant};
 
 /// Сколько ждём ответа на уточняющий вопрос.
 pub const TTL: Duration = Duration::from_secs(90);
 
-/// Канал сообщений.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Channel {
-    /// Telegram: бот пишет в чат, откуда уже писали боту.
-    Telegram,
-    /// «Сообщения» на macOS: iMessage или SMS по контакту.
-    Messages,
-}
 
-impl Channel {
-    /// Подпись канала для речи.
-    pub fn label(self) -> &'static str {
-        match self {
-            Channel::Telegram => "Telegram",
-            Channel::Messages => "Сообщения",
-        }
-    }
-
-    /// Канал по словам речи: «в телеграме», «в мессенджере».
-    ///
-    /// Слово «сообщение» каналом НЕ является: это объект просьбы
-    /// («напиши сообщение Вове»), а не имя сервиса. Иначе любая просьба про
-    /// сообщение уходила бы в «Сообщения» мимо Telegram.
-    pub fn from_words(text: &str) -> Option<Channel> {
-        let lower = text.to_lowercase();
-        if lower.contains("телеграм") || lower.contains("telegram") || lower.contains("тг ")
-        {
-            Some(Channel::Telegram)
-        } else if lower.contains("мессендж")
-            || lower.contains("imessage")
-            || lower.contains("аймес")
-            || lower.contains("sms")
-            || lower.contains("смс")
-        {
-            Some(Channel::Messages)
-        } else {
-            None
-        }
-    }
-
-    /// Найти канал в фразе и вырезать само упоминание.
-    ///
-    /// «в телеграме» — это канал, а не часть имени: без вырезания «в»
-    /// уезжало в получателя, и сообщение уходило контакту «в».
-    pub fn detect(text: &str) -> (Option<Channel>, String) {
-        const TELEGRAM: &[&str] = &["телеграм", "telegram", "тг"];
-        const MESSAGES: &[&str] = &[
-            "мессенджер",
-            "imessage",
-            "аймес",
-            "смс",
-            "sms",
-            "сообщениях",
-        ];
-        let words = words_with_pos(text);
-        for (index, (_, word)) in words.iter().enumerate() {
-            let low = word.to_lowercase();
-            if TELEGRAM.iter().any(|k| low.starts_with(k)) {
-                return (Some(Channel::Telegram), cut_words(text, &words, index));
-            }
-            if MESSAGES.iter().any(|k| low.starts_with(k)) {
-                return (Some(Channel::Messages), cut_words(text, &words, index));
-            }
-        }
-        (None, text.to_string())
-    }
-
-    /// Канал по имени из аргументов инструмента.
-    pub fn parse(name: &str) -> Option<Channel> {
-        let lower = name.trim().to_lowercase();
-        if lower.is_empty() {
-            return None;
-        }
-        if lower.contains("телеграм") || lower.contains("telegram") || lower == "tg" {
-            Some(Channel::Telegram)
-        } else if lower.contains("мессендж")
-            || lower.contains("сообщени")
-            || lower.contains("imessage")
-            || lower.contains("sms")
-            || lower.contains("apple")
-        {
-            Some(Channel::Messages)
-        } else {
-            None
-        }
-    }
-}
 
 /// Чего не хватает для отправки.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,635 +39,32 @@ impl Missing {
     }
 }
 
-/// Разобранная просьба «напиши Ивану что завтра в десять».
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SendRequest {
-    /// Получатель, если он назван и не общий («другу» — это не имя).
-    pub contact: Option<String>,
-    /// Текст сообщения, если он назван.
-    pub text: Option<String>,
-    /// Канал, если он назван («в телеграме»).
-    pub channel: Option<Channel>,
-}
 
-/// Глаголы отправки.
-const SEND_VERBS: &[&str] = &[
-    "напиши",
-    "напишите",
-    "напиши-ка",
-    "отправь",
-    "отправьте",
-    "отправ",
-    "сообщи",
-    "сообщите",
-    "перешли",
-    "перешлите",
-];
 
-/// Слова-объекты: за ними идут детали («напиши сообщение Вове»).
-const MESSAGE_OBJECTS: &[&str] = &[
-    "сообщение",
-    "сообщения",
-    "сообщению",
-    "сообщений",
-    "письмо",
-    "письма",
-    "письму",
-    "смс",
-    "sms",
-    "аймес",
-    "imessage",
-    "мессенджер",
-    "мессенджера",
-    "мессенджеру",
-];
 
-/// Маркеры, которые открывают текст сообщения.
-const TEXT_MARKERS: &[&str] = &["что", "чтобы", "про", "текст", "сообщение", "сообщения"];
 
-/// Общие слова вместо имени: «другу», «коллеге» — имя ещё не названо.
-const GENERIC_RECIPIENTS: &[&str] = &[
-    "друг",
-    "другу",
-    "друзьям",
-    "коллега",
-    "коллеге",
-    "кому",
-    "всем",
-    "все",
-    "ему",
-    "ей",
-    "им",
-    "человек",
-    "человеку",
-];
 
-/// Родственники в косвенных падежах: «маме» → «мама».
-///
-/// Общее правило урезания падежа тут не работает: «маме» → «мам», а контакт
-/// в списке называется «Мама». Поэтому частые обращения известны списком.
-const KINSHIP: &[(&str, &str)] = &[
-    ("маме", "мама"),
-    ("маму", "мама"),
-    ("мама", "мама"),
-    ("папе", "папа"),
-    ("папу", "папа"),
-    ("папа", "папа"),
-    ("жене", "жена"),
-    ("жену", "жена"),
-    ("мужу", "муж"),
-    ("брату", "брат"),
-    ("сестре", "сестра"),
-    ("сестру", "сестра"),
-    ("сыну", "сын"),
-    ("дочери", "дочь"),
-];
 
-/// Слоты команды «сообщение»: кому писать и что написать.
-///
-/// Разбор общий с остальными командами (см. `crate::request`): глагол,
-/// объект, детали по слотам. Благодаря этому «напиши сообщение Вове»
-/// разбирается как получатель «Вове» — и Джарвис не спрашивает имя заново.
-pub const MESSAGE_SPEC: crate::request::Spec = crate::request::Spec {
-    verbs: SEND_VERBS,
-    objects: MESSAGE_OBJECTS,
-    slots: &[
-        crate::request::SlotSpec {
-            key: "получатель",
-            markers: &[],
-            check: Some(is_recipient),
-            split: Some(split_leading_name),
-        },
-        crate::request::SlotSpec {
-            key: "текст",
-            markers: TEXT_MARKERS,
-            check: None,
-            split: None,
-        },
-    ],
-};
 
-/// Семейство команд «сообщение» для общего реестра запросов.
-pub const MESSAGE_FAMILY: crate::request::Family = crate::request::Family {
-    key: "сообщение",
-    spec: MESSAGE_SPEC,
-};
 
-/// Разобрать просьбу на отправку сообщения.
-///
-/// «напиши Ивану что завтра в десять» → получатель «Иван», текст «завтра в
-/// десять». Падежи урезаются: «Ивану» → «Иван» (дальше контакт ищется по
-/// началу имени).
-pub fn parse_send_request(prompt: &str) -> Option<SendRequest> {
-    // 1. Канал: упоминание вырезается — «в телеграме» это канал, а не имя.
-    let (channel, cleaned) = Channel::detect(prompt);
-    // 2. Детали запроса: кто и что. Тот же разбор, что у любой команды.
-    //    Нет глагола отправки — это не отправка («сообщение Вове привет»).
-    let details = crate::request::extract(&cleaned, &MESSAGE_SPEC)?;
-    let contact = details
-        .get("получатель")
-        .map(resolve_contact)
-        .filter(|c| !c.is_empty());
-    let text = details
-        .get("текст")
-        .map(|t| t.trim().trim_end_matches('.').trim().to_string())
-        .filter(|t| !t.is_empty());
-    // 3. Без признака сообщения это не отправка: «напиши код на питоне» —
-    //    просьба написать код, а не отправить его кому-то.
-    if !looks_like_message(&cleaned, contact.as_deref()) {
-        return None;
-    }
-    Some(SendRequest {
-        contact,
-        text,
-        channel,
-    })
-}
 
-/// Признак того, что речь про сообщение.
-fn looks_like_message(text: &str, contact: Option<&str>) -> bool {
-    if contact.is_some() {
-        return true;
-    }
-    let lower = text.to_lowercase();
-    [
-        "сообщени",
-        "письм",
-        "поздрав",
-        "смс",
-        "sms",
-        "imessage",
-        "аймес",
-    ]
-    .iter()
-    .any(|w| lower.contains(w))
-}
 
-/// Похоже ли значение на имя получателя.
-fn is_recipient(value: &str) -> bool {
-    let value = value.trim();
-    if value.is_empty() {
-        return false;
-    }
-    let lower = value.to_lowercase();
-    // Известный контакт — точно получатель.
-    if is_known_contact(value) {
-        return true;
-    }
-    // Родственник в косвенном падеже: «маме» → «мама».
-    if KINSHIP.iter().any(|(from, _)| *from == lower) {
-        return true;
-    }
-    // Общее слово вместо имени — имя ещё не названо.
-    if GENERIC_RECIPIENTS.contains(&lower.as_str()) {
-        return false;
-    }
-    let words: Vec<&str> = value.split_whitespace().collect();
-    if words.is_empty() || words.len() > 3 {
-        return false;
-    }
-    // Приветствие — это текст сообщения, а не имя.
-    if words.len() == 1 && is_greeting(words[0]) {
-        return false;
-    }
-    // Имя: с заглавной буквы. Из нескольких слов — все с заглавной
-    // («Вова Афанасьев»): иначе это имя и текст в одной куче.
-    words.iter().all(|w| {
-        w.chars()
-            .find(|c| c.is_alphanumeric())
-            .is_some_and(|c| c.is_uppercase())
-    })
-}
 
-/// Отделить имя от хвоста: «Вове привет» → («Вове», «привет»).
-///
-/// Имя — это начало фразы из заглавных слов: «Вова Афанасьев привет» →
-/// («Вова Афанасьев», «привет»). Приветствия, местоимения и короткие слова
-/// именем не считаются.
-fn split_leading_name(value: &str) -> Option<(String, String)> {
-    let words: Vec<&str> = value.split_whitespace().collect();
-    let mut count = 0usize;
-    for word in words.iter().take(3) {
-        let clean: String = word.chars().filter(|c| c.is_alphanumeric()).collect();
-        // Имя — не меньше двух букв: «Я приду» — это текст, а не имя.
-        if clean.chars().count() < 2 {
-            break;
-        }
-        if !clean.chars().next().is_some_and(|c| c.is_uppercase()) {
-            break;
-        }
-        // Приветствие именем не считается.
-        if count == 0 && is_greeting(&clean) {
-            break;
-        }
-        count += 1;
-    }
-    if count == 0 {
-        return None;
-    }
-    let name = words[..count].join(" ");
-    let rest = words[count..].join(" ");
-    Some((name, rest))
-}
 
-/// Приветствия и общие слова: это текст сообщения, а не имя адресата.
-fn is_greeting(word: &str) -> bool {
-    const WORDS: &[&str] = &[
-        "привет",
-        "приветик",
-        "здравствуй",
-        "здравствуйте",
-        "здорово",
-        "спасибо",
-        "пока",
-        "прощай",
-        "извини",
-        "поздравляю",
-        "люблю",
-        "доброе",
-        "добрый",
-        "добрые",
-        "я",
-        "мы",
-        "ты",
-        "вы",
-    ];
-    let lower = word.to_lowercase();
-    WORDS.contains(&lower.as_str())
-}
 
-/// Имя контакта в виде, по которому его ищет система: «маме» → «мама»,
-/// «Ивану» → «Иван».
-fn resolve_contact(name: &str) -> String {
-    let trimmed = clean_name(name.trim());
-    let lower = trimmed.to_lowercase();
-    let canonical = match KINSHIP.iter().find(|(from, _)| *from == lower) {
-        Some((_, canon)) => canon.to_string(),
-        None => strip_case(&trimmed),
-    };
-    // Контакт из списка — точнее названного: «Вове» → «Вова Афанасьев».
-    // Если подходит несколько — оставляем как сказали: молча выбирать нельзя.
-    if let Some(names) = known_names_cached() {
-        let hits = match_contacts(&canonical, names);
-        if hits.len() == 1 {
-            return hits[0].clone();
-        }
-    }
-    canonical
-}
 
-/// Известный контакт из кэша — без обращения к системе.
-fn is_known_contact(value: &str) -> bool {
-    let Some(names) = known_names_cached() else {
-        return false;
-    };
-    !match_contacts(value, names).is_empty()
-}
 
-/// Слова текста с их позициями в байтах.
-fn words_with_pos(text: &str) -> Vec<(usize, &str)> {
-    let mut out: Vec<(usize, &str)> = Vec::new();
-    let mut start = 0usize;
-    for (i, ch) in text.char_indices() {
-        if ch.is_whitespace() {
-            if i > start {
-                out.push((start, &text[start..i]));
-            }
-            start = i + ch.len_utf8();
-        }
-    }
-    if start < text.len() {
-        out.push((start, &text[start..]));
-    }
-    out
-}
 
-/// Убрать из текста слово с указанным индексом и предшествующий предлог.
-fn cut_words(text: &str, words: &[(usize, &str)], index: usize) -> String {
-    const PREPOSITIONS: &[&str] = &["в", "во", "через", "по", "на", "из", "к"];
-    let mut from = words[index].0;
-    let to = words[index].0 + words[index].1.len();
-    // Предлог перед названием канала — часть упоминания («в телеграме»).
-    if index > 0 {
-        let prev = words[index - 1];
-        if PREPOSITIONS.contains(&prev.1.to_lowercase().as_str()) {
-            from = prev.0;
-        }
-    }
-    let head = text[..from].trim_end();
-    let tail = text[to..].trim_start();
-    let mut out = String::with_capacity(text.len());
-    if !head.is_empty() {
-        out.push_str(head);
-        out.push(' ');
-    }
-    out.push_str(tail);
-    out
-}
 
-/// Убрать падежное окончание: «Ивану» → «Иван».
-///
-/// Окончания «ов»/«ев» убраны: «Иванова» и «Иванов» — это фамилии, и срез
-/// превращал бы их в «Иван» — то есть в другого человека.
-///
-/// Слишком короткие слова не режем: у «маме» окончание «е» даёт «мам», а
-/// контакт в списке называется «Мама». Такие имена находятся сравнением по
-/// лексеме (см. [same_lemma]).
-pub fn strip_case(word: &str) -> String {
-    // Только падежные окончания: именительный не трогаем («Маша» → «Маша»).
-    const ENDINGS: &[&str] = &[
-        "ому", "ему", "ами", "ями", "ой", "ей", "ий", "ый", "ом", "ем", "ах", "ях", "у", "ю", "е",
-    ];
-    for ending in ENDINGS {
-        // Слово должно быть заметно длиннее окончания: иначе срезается
-        // половина имени.
-        if word.ends_with(ending) && word.chars().count() >= ending.chars().count() + 4 {
-            let cut = word.len() - ending.len();
-            return word[..cut].to_string();
-        }
-    }
-    word.to_string()
-}
 
-/// Буква, которой имя в косвенном падеже отличается от имени в списке.
-const CASE_TAILS: &[char] = &['а', 'е', 'у', 'ю', 'ы', 'и', 'о', 'я'];
 
-/// Окончания, которые не могут начать новое имя: ими имя в списке отличается
-/// от имени в речи, но фамилию из них не собрать.
-const SAFE_TAILS: &[&str] = &["ом", "ем", "ах", "ях", "ам", "ям", "ами", "ями", "его"];
 
-/// Одно ли это слово по смыслу: «маме» и «мама» — одно имя в разных падежах.
-fn same_lemma(a: &str, b: &str) -> bool {
-    let a = a.to_lowercase().replace('ё', "е");
-    let b = b.to_lowercase().replace('ё', "е");
-    if a == b {
-        return true;
-    }
-    let ac: Vec<char> = a.chars().collect();
-    let bc: Vec<char> = b.chars().collect();
-    let common = ac.iter().zip(bc.iter()).take_while(|(x, y)| x == y).count();
-    // Слишком короткое общее начало — это разные слова, а не падеж.
-    if common < 3 {
-        return false;
-    }
-    let longer = if ac.len() >= bc.len() { &ac } else { &bc };
-    let tail: String = longer[common..].iter().collect();
-    match tail.chars().count() {
-        1 => CASE_TAILS.contains(&tail.chars().next().unwrap()),
-        2 => SAFE_TAILS.contains(&tail.as_str()),
-        _ => false,
-    }
-}
 
-/// Совпадает ли названное имя с именем из списка с точностью до падежа.
-///
-/// Названное имя может быть короче (без фамилии) — тогда сравниваются только
-/// его слова.
-fn name_matches_lemma(query: &str, contact: &str) -> bool {
-    let q: Vec<&str> = query.split_whitespace().collect();
-    let c: Vec<&str> = contact.split_whitespace().collect();
-    if q.is_empty() || q.len() > c.len() {
-        return false;
-    }
-    q.iter().zip(c.iter()).all(|(a, b)| same_lemma(a, b))
-}
 
-/// Найти контакт по имени среди известных.
-///
-/// Строго: точное совпадение, «имя + фамилия» и «фамилия». Нечёткое
-/// совпадение по началу слова НЕ подходит — «Иван» не должен попасть в
-/// «Иванова», а сообщение уйдёт не тому.
-pub fn match_contact<'a>(query: &str, names: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
-    let want = clean_name(query).to_lowercase();
-    if want.is_empty() {
-        return None;
-    }
-    let names: Vec<&str> = names.into_iter().collect();
-    // 1. Точное совпадение.
-    if let Some(hit) = names.iter().find(|n| n.to_lowercase() == want) {
-        return Some(hit);
-    }
-    // 2. «Иван» → «Иван Петров».
-    let prefix = format!("{want} ");
-    if let Some(hit) = names.iter().find(|n| n.to_lowercase().starts_with(&prefix)) {
-        return Some(hit);
-    }
-    // 3. Пользователь назвал полнее, чем в списке: «Иван Петров» → «Иван».
-    if let Some(hit) = names.iter().find(|n| {
-        let low = n.to_lowercase();
-        want.starts_with(&format!("{low} "))
-    }) {
-        return Some(hit);
-    }
-    // 4. То же, но с убранным падежом: «Ивану» → «Иван».
-    let base = strip_case(&want).to_lowercase();
-    if base != want && !base.is_empty() {
-        let prefix = format!("{base} ");
-        if let Some(hit) = names.iter().find(|n| n.to_lowercase().starts_with(&prefix)) {
-            return Some(hit);
-        }
-    }
-    // 5. Имя в косвенном падеже: «маме» → «Мама», «Вове» → «Вова».
-    //    Разница только в окончании — фамилии («Иванова») так не ловятся.
-    if let Some(hit) = names.iter().find(|n| name_matches_lemma(&want, n)) {
-        return Some(hit);
-    }
-    None
-}
 
-/// Имя контакта без хвостовой пунктуации: распознавание речи ставит точку
-/// в конце фразы ("Вова Афанасьев."), и с точкой контакт не находится.
-pub fn clean_name(raw: &str) -> String {
-    raw.trim()
-        .trim_end_matches(['.', ',', '!', '?', ':', ';', '"', '\''])
-        .trim()
-        .to_string()
-}
 
-/// Все контакты, подходящие под запрос: точное совпадение, "имя + фамилия"
-/// и совпадение с убранным падежом. Нечёткое совпадение по началу слова не
-/// подходит: "Иван" не должен попасть в "Иванова".
-pub fn match_contacts(query: &str, names: impl IntoIterator<Item = String>) -> Vec<String> {
-    let want = clean_name(query).to_lowercase();
-    if want.is_empty() {
-        return Vec::new();
-    }
-    let names: Vec<String> = names.into_iter().map(|n| clean_name(&n)).collect();
-    let mut out: Vec<String> = Vec::new();
-    // 1. Точное совпадение.
-    for n in &names {
-        if n.to_lowercase() == want {
-            push_unique(&mut out, n.clone());
-        }
-    }
-    if !out.is_empty() {
-        return out;
-    }
-    // 2. "Иван" -> "Иван Петров".
-    let prefix = format!("{want} ");
-    for n in &names {
-        if n.to_lowercase().starts_with(&prefix) {
-            push_unique(&mut out, n.clone());
-        }
-    }
-    if !out.is_empty() {
-        return out;
-    }
-    // 3. Пользователь назвал полнее, чем в списке: "Иван Петров" -> "Иван".
-    for n in &names {
-        if want.starts_with(&format!("{} ", n.to_lowercase())) {
-            push_unique(&mut out, n.clone());
-        }
-    }
-    if !out.is_empty() {
-        return out;
-    }
-    // 4. То же, но с убранным падежом: "Ивану" -> "Иван".
-    let base = strip_case(&want).to_lowercase();
-    if base != want {
-        let prefix = format!("{base} ");
-        for n in &names {
-            if n.to_lowercase().starts_with(&prefix) {
-                push_unique(&mut out, n.clone());
-            }
-        }
-    }
-    if !out.is_empty() {
-        return out;
-    }
-    // 5. Имя в косвенном падеже: "маме" -> "Мама", "Вове" -> "Вова".
-    //    Разница только в окончании — фамилии ("Иванова") так не ловятся.
-    for n in &names {
-        if name_matches_lemma(&want, n) {
-            push_unique(&mut out, n.clone());
-        }
-    }
-    out
-}
 
-fn push_unique(out: &mut Vec<String>, hit: String) {
-    if !out.iter().any(|x| x.eq_ignore_ascii_case(&hit)) {
-        out.push(hit);
-    }
-}
 
-/// Сколько живёт кэш списка контактов: «Сообщения» и «Контакты»
-/// достаются AppleScript-ом и занимают время, а список меняется редко.
-const CONTACTS_TTL: Duration = Duration::from_secs(300);
-
-/// Кэш известных контактов: [Telegram, «Сообщения», оба сразу].
-type NamesCache = Option<(Instant, [Vec<String>; 3])>;
-
-/// Кэш известных контактов: [Telegram, «Сообщения», оба сразу].
-static NAMES_CACHE: OnceLock<Mutex<NamesCache>> = OnceLock::new();
-
-/// Подмена списка известных контактов — только для тестов.
-#[cfg(test)]
-static TEST_NAMES: OnceLock<Mutex<Option<Vec<String>>>> = OnceLock::new();
-
-/// Задать список известных контактов для тестов.
-#[cfg(test)]
-pub fn set_test_names(names: Vec<String>) {
-    let mut guard = TEST_NAMES
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    *guard = Some(names);
-}
-
-/// Известные контакты из кэша — без обращения к системе.
-///
-/// `None` — кэша нет или он протух: тогда на контакты опираться нельзя, и
-/// разбор опирается только на форму слова. Обновление кэша тянет системные
-/// вызовы, поэтому в разборе запроса их быть не должно.
-pub fn known_names_cached() -> Option<Vec<String>> {
-    let guard = NAMES_CACHE
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let (at, lists) = guard.as_ref()?;
-    if at.elapsed() >= CONTACTS_TTL {
-        return None;
-    }
-    Some(lists[2].clone())
-}
-
-/// Обновить кэш контактов в фоне: первый запрос не ждёт систему.
-///
-/// Список контактов меняется редко, а читать его — секунды (AppleScript по
-/// «Сообщениям» и «Контактам»). Поэтому он обновляется не в пути разбора,
-/// а отдельным потоком: следующий запрос уже знает контакты.
-pub fn warm_contacts_background() {
-    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        return;
-    }
-    std::thread::spawn(|| {
-        let _ = known_names(None);
-    });
-}
-
-/// Известные контакты канала: Telegram — те, кто писал боту; «Сообщения» —
-/// переписки и контакты macOS.
-fn known_names(channel: Option<Channel>) -> Vec<String> {
-    // Тесты подставляют свой список контактов.
-    #[cfg(test)]
-    {
-        let guard = TEST_NAMES
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(names) = guard.as_ref() {
-            return names.clone();
-        }
-    }
-    let slot = match channel {
-        Some(Channel::Telegram) => 0,
-        Some(Channel::Messages) => 1,
-        None => 2,
-    };
-    let mut guard = NAMES_CACHE
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let fresh = guard
-        .as_ref()
-        .is_some_and(|(at, _)| at.elapsed() < CONTACTS_TTL);
-    if !fresh {
-        let telegram: Vec<String> = crate::telegram::contacts()
-            .into_iter()
-            .map(|(n, _)| n)
-            .collect();
-        let messages = crate::platform::known_contacts();
-        let mut lists: [Vec<String>; 3] = std::array::from_fn(|_| Vec::new());
-        lists[0] = telegram.clone();
-        lists[1] = messages.clone();
-        lists[2] = telegram.into_iter().chain(messages).collect();
-        *guard = Some((Instant::now(), lists));
-    }
-    let Some((_, lists)) = guard.as_ref() else {
-        return Vec::new();
-    };
-    lists[slot].clone()
-}
-
-/// Контакты, подходящие под названное имя. Ноль — это не имя из списка
-/// (телефон или почта), один — подходит единственный, несколько — нужно
-/// выбрать номер.
-fn candidate_contacts(name: &str, channel: Option<Channel>) -> Vec<String> {
-    if looks_like_address(name) {
-        return Vec::new();
-    }
-    match_contacts(name, known_names(channel))
-}
-
-/// Телефон или почта вместо имени.
-fn looks_like_address(name: &str) -> bool {
-    name.contains('@')
-        || name
-            .chars()
-            .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | ' ' | '(' | ')' | '.'))
-}
 
 /// Похоже на вопрос Джарвису, а не на текст сообщения: начинается со
 /// вопросительного слова ("а что нового?"), а не с имени или приветствия.
@@ -974,7 +293,7 @@ pub fn send(channel: Option<Channel>, contact: &str, text: &str) -> Result<Strin
         None => {
             // Канал не назван: если бот знает этого человека — Telegram,
             // иначе пробуем «Сообщения» (контакт есть в системе).
-            if crate::telegram::contact_chat_id(contact).is_some() {
+            if crate::telegram_api::contact_chat_id(contact).is_some() {
                 Some(Channel::Telegram)
             } else {
                 None
@@ -982,20 +301,20 @@ pub fn send(channel: Option<Channel>, contact: &str, text: &str) -> Result<Strin
         }
     };
     match channel {
-        Some(Channel::Telegram) => crate::telegram::send_to_contact(contact, text),
+        Some(Channel::Telegram) => crate::telegram_api::send_to_contact(contact, text),
         Some(Channel::Messages) => crate::platform::send_message(contact, text),
         None => {
             #[cfg(target_os = "macos")]
             {
                 match crate::platform::send_message(contact, text) {
                     Ok(msg) => Ok(msg),
-                    Err(mac_err) => crate::telegram::send_to_contact(contact, text)
+                    Err(mac_err) => crate::telegram_api::send_to_contact(contact, text)
                         .map_err(|tg| format!("{mac_err}. Telegram тоже не получилось: {tg}")),
                 }
             }
             #[cfg(not(target_os = "macos"))]
             {
-                crate::telegram::send_to_contact(contact, text)
+                crate::telegram_api::send_to_contact(contact, text)
             }
         }
     }
@@ -1277,4 +596,60 @@ mod tests {
         }
         clear();
     }
+}
+
+
+
+
+
+
+/// Признак того, что речь про сообщение.
+pub fn looks_like_message(text: &str, contact: Option<&str>) -> bool {
+    if contact.is_some() {
+        return true;
+    }
+    let lower = text.to_lowercase();
+    [
+        "сообщени",
+        "письм",
+        "поздрав",
+        "смс",
+        "sms",
+        "imessage",
+        "аймес",
+    ]
+    .iter()
+    .any(|w| lower.contains(w))
+}
+
+
+/// Разобрать просьбу на отправку сообщения.
+///
+/// «напиши Ивану что завтра в десять» → получатель «Иван», текст «завтра в
+/// десять». Падежи урезаются: «Ивану» → «Иван» (дальше контакт ищется по
+/// началу имени).
+pub fn parse_send_request(prompt: &str) -> Option<SendRequest> {
+    // 1. Канал: упоминание вырезается — «в телеграме» это канал, а не имя.
+    let (channel, cleaned) = Channel::detect(prompt);
+    // 2. Детали запроса: кто и что. Тот же разбор, что у любой команды.
+    //    Нет глагола отправки — это не отправка («сообщение Вове привет»).
+    let details = crate::request::extract(&cleaned, &MESSAGE_SPEC)?;
+    let contact = details
+        .get("получатель")
+        .map(resolve_contact)
+        .filter(|c| !c.is_empty());
+    let text = details
+        .get("текст")
+        .map(|t| t.trim().trim_end_matches('.').trim().to_string())
+        .filter(|t| !t.is_empty());
+    // 3. Без признака сообщения это не отправка: «напиши код на питоне» —
+    //    просьба написать код, а не отправить его кому-то.
+    if !looks_like_message(&cleaned, contact.as_deref()) {
+        return None;
+    }
+    Some(SendRequest {
+        contact,
+        text,
+        channel,
+    })
 }

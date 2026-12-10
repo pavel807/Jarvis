@@ -243,7 +243,7 @@ fn is_due(task: &Task, now: chrono::DateTime<chrono::Local>) -> bool {
 fn run_task(
     task: &Task,
     shared: &crate::llm::SharedLlm,
-    audio_tx: &std::sync::mpsc::Sender<crate::tts::AudioMessage>,
+    audio_tx: &std::sync::mpsc::Sender<crate::speech::AudioMessage>,
     events: &crate::events::EventTx,
 ) {
     println!("⏰ Расписание №{}: {}", task.id, task.prompt);
@@ -264,7 +264,7 @@ fn run_task(
             return;
         }
     };
-    let _ = audio_tx.send(crate::tts::AudioMessage::SynthesizeAndPlay(answer.clone()));
+    let _ = audio_tx.send(crate::speech::AudioMessage::SynthesizeAndPlay(answer.clone()));
     // Уведомление на рабочий стол — тот же механизм, что у tool-вызова Notify.
     let _ = crate::platform::notify(
         "Джарвис по расписанию",
@@ -278,7 +278,7 @@ fn run_task(
 /// Фоновый поллер: раз в 20 секунд — что пора, то выполняем.
 pub fn spawn(
     shared: crate::llm::SharedLlm,
-    audio_tx: std::sync::mpsc::Sender<crate::tts::AudioMessage>,
+    audio_tx: std::sync::mpsc::Sender<crate::speech::AudioMessage>,
     events: crate::events::EventTx,
 ) {
     std::thread::Builder::new()

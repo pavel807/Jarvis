@@ -7,9 +7,15 @@
 //! settings.toml (`telegram_bot_token`, `telegram_chat_ids` — список через
 //! запятую). Пустой токен — канал просто не запускается.
 
-use anyhow::{Context, Result};
+use crate::telegram_api::{
+    Admit, admit, api, can_execute, chat_policy, confirmation_reply, confirm_pending,
+    get_updates_query, is_confirmation, remember_seen_channel, remember_seen_chat, send_message,
+    settings_token,
+};
+// Разбор канала и приём контакта нужны только тестам.
+#[cfg(test)]
+use crate::telegram_api::{admit_contact, parse_channel_html};
 use serde::Deserialize;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -23,6 +29,8 @@ struct Updates {
 struct Update {
     update_id: u64,
     message: Option<Message>,
+    /// Пост канала: приходит, когда бот добавлен в канал.
+    channel_post: Option<Message>,
 }
 
 #[derive(Deserialize)]
@@ -43,76 +51,32 @@ struct Chat {
 /// Смещение long-poll: следующий update_id, который ждём.
 static OFFSET: AtomicU64 = AtomicU64::new(0);
 
-/// Свой агент: long-poll живёт 25 секунд — глобальный таймаут с запасом.
-fn agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(35)))
-            .build()
-            .new_agent()
-    })
-}
 
-fn settings_token() -> String {
-    crate::settings::Settings::load(&crate::paths::settings_file())
-        .map(|s| s.telegram_bot_token)
-        .unwrap_or_default()
-}
 
-fn allowed_chats() -> Vec<i64> {
-    crate::settings::Settings::load(&crate::paths::settings_file())
-        .map(|s| {
-            s.telegram_chat_ids
-                .split(',')
-                .filter_map(|p| p.trim().parse().ok())
-                .collect()
-        })
-        .unwrap_or_default()
-}
 
-/// Может ли Telegram исполнять команды Джарвиса. Читаем на каждое сообщение:
-/// переключение в настройках действует без перезапуска канала.
-fn can_execute() -> bool {
-    crate::settings::Settings::load(&crate::paths::settings_file())
-        .map(|s| s.telegram_execute)
-        .unwrap_or(true)
-}
 
-/// GET-вызов Bot API, ответ — сырой JSON.
-fn api(token: &str, method: &str, query: &str) -> Result<String> {
-    let url = format!("https://api.telegram.org/bot{token}/{method}?{query}");
-    agent()
-        .get(&url)
-        .call()
-        .context("Telegram Bot API недоступен")?
-        .body_mut()
-        .read_to_string()
-        .context("пустой ответ Telegram Bot API")
-}
 
-/// Отправить текст в чат. Пишем в stderr, ошибки не поднимаем: канал не
-/// должен ронять движок из-за сетевой секунды.
-fn send_message(token: &str, chat_id: i64, text: &str) {
-    let query = format!("chat_id={}&text={}", chat_id, urlencoding::encode(text));
-    if let Err(e) = api(token, "sendMessage", &query) {
-        eprintln!("⚠️ Telegram sendMessage: {e:#}");
-    }
-}
+
+
+
+
+
+
 
 /// Один цикл long-poll: ждём апдейты до 25 с, обрабатываем сообщения.
 /// true — были апдейты (сразу идём за следующими), false — пауза.
 fn poll_once(
     token: &str,
-    allowed: &[i64],
     shared: &crate::llm::SharedLlm,
-    audio_tx: &std::sync::mpsc::Sender<crate::tts::AudioMessage>,
+    audio_tx: &std::sync::mpsc::Sender<crate::speech::AudioMessage>,
     events: &crate::events::EventTx,
     llm_cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     llm_history: &std::sync::Arc<std::sync::Mutex<Vec<crate::llm::ChatTurn>>>,
 ) -> bool {
     let offset = OFFSET.load(Ordering::Relaxed);
-    let query = format!("timeout=25&offset={offset}&allowed_updates=[\"message\"]");
+    // Список апдейтов кодируется: сырые кавычки в адресе недопустимы, и
+    // запрос до Telegram просто не доходит.
+    let query = get_updates_query(offset);
     let body = match api(token, "getUpdates", &query) {
         Ok(b) => b,
         Err(e) => {
@@ -129,14 +93,38 @@ fn poll_once(
             return false;
         }
     };
+    // Политика чатов перечитывается каждый опрос: смена списков в
+    // настройках действует без перезапуска канала.
+    let (allowed, blocked) = chat_policy();
     for update in &updates.result {
         OFFSET.store(update.update_id + 1, Ordering::Relaxed);
+
+        // Пост канала: бот его видит — запоминаем канал и сам пост. Отвечать
+        // в канале не надо: там постят люди, а не спрашивают бота.
+        if let Some(post) = &update.channel_post {
+            let chat_id = post.chat.id;
+            let title = post.chat.title.clone().or_else(|| post.chat.username.clone());
+            let username = post.chat.username.clone();
+            remember_seen_channel(chat_id, title.as_deref(), username.as_deref());
+            // Запрещённый канал не виден вообще: его посты не сохраняются.
+            if !blocked.contains(&chat_id)
+                && let Some(text) = &post.text
+            {
+                crate::telegram_channels::remember_channel_post(
+                    chat_id,
+                    title.as_deref(),
+                    username.as_deref(),
+                    text,
+                );
+            }
+            continue;
+        }
+
         let Some(message) = &update.message else {
             continue;
         };
         let chat_id = message.chat.id;
-        // Бот запоминает, кто ему пишет: Telegram не даёт написать тому, кто
-        // боту не писал. Имя контакта — из чата.
+        // Имя контакта — из чата.
         let chat_name = message
             .chat
             .title
@@ -150,24 +138,51 @@ fn poll_once(
                 },
             )
             .or_else(|| message.chat.username.clone());
-        if let Some(name) = chat_name {
-            remember_contact(&name, chat_id);
-        }
+        // Реестр известных чатов: бот видит, кто пишет, — даже если не
+        // отвечает. Из него интерфейс собирает список на выбор.
+        remember_seen_chat(
+            chat_id,
+            chat_name.as_deref(),
+            message.chat.username.as_deref(),
+        );
         // Whitelist: без разрешённых чатов бот молчит — чужие не обслуживаем.
-        if !allowed.contains(&chat_id) {
-            println!("🚫 Telegram: чат {chat_id} не в telegram_chat_ids");
-            continue;
-        }
+        // Проверка идёт до запоминания контакта: иначе любой, кто пишет
+        // боту, назвался бы «Мамой» и получал бы адресованные ей сообщения.
+        let new_contact = match admit(chat_id, &allowed, &blocked, chat_name.as_deref()) {
+            Admit::Allowed { new_contact } => new_contact,
+            Admit::Blocked => {
+                println!("🚫 Telegram: чат {chat_id} в списке запрещённых — бот его не видит");
+                continue;
+            }
+            Admit::Denied => {
+                println!("🚫 Telegram: чат {chat_id} не в telegram_chat_ids");
+                continue;
+            }
+        };
         let Some(text) = message.text.clone() else {
             continue;
         };
+        // «Да» — подтверждение новых контактов, а не ответ модели.
+        if is_confirmation(&text) {
+            let confirmed = confirm_pending();
+            if !confirmed.is_empty() {
+                send_message(token, chat_id, &confirmation_reply(&confirmed));
+                continue;
+            }
+        }
         // Сначала действие (команды, «открой …»), иначе — разговор с моделью.
-        let reply = if can_execute() {
+        let mut reply = if can_execute() {
             act(&text, audio_tx, events, shared, llm_cancel, llm_history)
                 .unwrap_or_else(|| answer(shared, &text))
         } else {
             answer(shared, &text)
         };
+        // Новое имя не становится адресатом молча — его надо подтвердить.
+        if let Some(name) = &new_contact {
+            reply.push_str(&format!(
+                "\n\nЗапомнил контакт «{name}» — подтверди, что это он: ответь «да»."
+            ));
+        }
         send_message(token, chat_id, &reply);
     }
     !updates.result.is_empty()
@@ -200,7 +215,7 @@ fn answer(shared: &crate::llm::SharedLlm, text: &str) -> String {
 /// None — это не действие, дальше отвечает модель.
 fn act(
     text: &str,
-    audio_tx: &std::sync::mpsc::Sender<crate::tts::AudioMessage>,
+    audio_tx: &std::sync::mpsc::Sender<crate::speech::AudioMessage>,
     events: &crate::events::EventTx,
     llm: &crate::llm::SharedLlm,
     llm_cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -244,7 +259,7 @@ fn act(
 /// не ошибка, а «канал не настроен».
 pub fn spawn(
     shared: crate::llm::SharedLlm,
-    audio_tx: std::sync::mpsc::Sender<crate::tts::AudioMessage>,
+    audio_tx: std::sync::mpsc::Sender<crate::speech::AudioMessage>,
     events: crate::events::EventTx,
     llm_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     llm_history: std::sync::Arc<std::sync::Mutex<Vec<crate::llm::ChatTurn>>>,
@@ -253,22 +268,25 @@ pub fn spawn(
     if token.trim().is_empty() {
         return;
     }
-    let allowed = allowed_chats();
+    let (allowed, _) = chat_policy();
     if allowed.is_empty() {
-        eprintln!("⚠️ Telegram: токен есть, но telegram_chat_ids пуст — бот никому не отвечает");
-        return;
+        // Канал всё равно опрашивается: так реестр известных чатов наполняется,
+        // и в настройках появляется список, из которого можно выбрать.
+        println!(
+            "📨 Telegram-канал запущен (ответов пока нет: telegram_chat_ids пуст) — вижу, кто пишет"
+        );
+    } else {
+        println!(
+            "📨 Telegram-канал запущен (чатов в whitelist: {})",
+            allowed.len()
+        );
     }
-    println!(
-        "📨 Telegram-канал запущен (чатов в whitelist: {})",
-        allowed.len()
-    );
     std::thread::Builder::new()
         .name("telegram-channel".into())
         .spawn(move || {
             loop {
                 let went_busy = poll_once(
                     &token,
-                    &allowed,
                     &shared,
                     &audio_tx,
                     &events,
@@ -288,216 +306,36 @@ pub fn spawn(
 // Исходящие: отправка сообщений и чтение каналов
 // =========================================================================
 
-/// Контакты, которые писали боту: имя → chat_id.
-///
-/// Telegram не даёт боту начать переписку: писать можно только тому, кто уже
-/// написал боту. Поэтому имена контактов бот запоминает сам — по входящим
-/// сообщениям.
-fn contacts_file() -> std::path::PathBuf {
-    crate::paths::app_data_dir().join("telegram_contacts.json")
-}
 
-/// Прочитать сохранённые контакты.
-fn load_contacts() -> Vec<(String, i64)> {
-    let Ok(text) = std::fs::read_to_string(contacts_file()) else {
-        return Vec::new();
-    };
-    serde_json::from_str(&text).unwrap_or_default()
-}
 
-/// Запомнить контакт: имя и его chat_id.
-pub fn remember_contact(name: &str, chat_id: i64) {
-    let name = name.trim();
-    if name.is_empty() {
-        return;
-    }
-    let mut contacts = load_contacts();
-    if contacts
-        .iter()
-        .any(|(n, id)| n.eq_ignore_ascii_case(name) && *id == chat_id)
-    {
-        return;
-    }
-    contacts.retain(|(n, id)| !(n.eq_ignore_ascii_case(name) && *id == chat_id));
-    contacts.push((name.to_string(), chat_id));
-    contacts.truncate(200);
-    if let Some(dir) = contacts_file().parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Ok(text) = serde_json::to_string_pretty(&contacts) {
-        let _ = std::fs::write(contacts_file(), text);
-    }
-}
 
-/// Известные контакты бота.
-pub fn contacts() -> Vec<(String, i64)> {
-    load_contacts()
-}
 
-/// Найти чат контакта по имени: сначала точное совпадение, потом по началу
-/// имени («Иван» → «Иван Петров»).
-pub fn contact_chat_id(name: &str) -> Option<i64> {
-    let want = name.trim().to_lowercase();
-    if want.is_empty() {
-        return None;
-    }
-    let contacts = load_contacts();
-    // Строгий подбор: «Иван» — это «Иван Петров», но не «Иванова».
-    let hit = crate::messaging::match_contact(&want, contacts.iter().map(|(n, _)| n.as_str()))?;
-    contacts.iter().find(|(n, _)| n == hit).map(|(_, id)| *id)
-}
 
-/// Отправить сообщение контакту по имени.
-pub fn send_to_contact(name: &str, text: &str) -> Result<String, String> {
-    let Some(chat_id) = contact_chat_id(name) else {
-        return Err(format!(
-            "не знаю, кто это «{name}»: пусть он напишет боту — и я запомню контакт"
-        ));
-    };
-    send_to_chat(chat_id, text)
-}
 
-/// Отправить сообщение в чат по его идентификатору.
-pub fn send_to_chat(chat_id: i64, text: &str) -> Result<String, String> {
-    let token = settings_token();
-    if token.trim().is_empty() {
-        return Err("не задан токен Telegram-бота (settings.toml → telegram_bot_token)".into());
-    }
-    let query = format!("chat_id={chat_id}&text={}", urlencoding::encode(text));
-    let body = api(&token, "sendMessage", &query).map_err(|e| format!("{e:#}"))?;
-    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
-    let ok = parsed
-        .get("ok")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    if !ok {
-        let description = parsed
-            .get("description")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("ответ без описания");
-        return Err(format!(
-            "Telegram не принял сообщение: {}",
-            description.chars().take(160).collect::<String>()
-        ));
-    }
-    Ok("Отправил в Telegram".into())
-}
 
-/// Агент для чтения публичных страниц каналов.
-fn page_agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(20)))
-            .build()
-            .new_agent()
-    })
-}
 
-/// Скачать страницу канала.
-fn fetch_page(url: &str) -> Result<String, String> {
-    page_agent()
-        .get(url)
-        .header(
-            "User-Agent",
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Jarvis/1.0",
-        )
-        .call()
-        .map_err(|e| format!("страница не открылась: {e}"))?
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| format!("не удалось прочитать страницу: {e}"))
-}
 
-/// Имя канала из того, что назвал пользователь.
-fn normalize_channel(channel: &str) -> String {
-    let mut name = channel.trim();
-    for prefix in ["https://t.me/", "http://t.me/", "t.me/", "@"] {
-        if let Some(rest) = name.strip_prefix(prefix) {
-            name = rest;
-            break;
-        }
-    }
-    name.trim_end_matches('/')
-        .split('?')
-        .next()
-        .unwrap_or(name)
-        .to_string()
-}
 
-/// Последние посты публичного канала.
-///
-/// Читается публичное превью канала (t.me/s/<канал>): бот в канале быть не
-/// должен, иначе канал закрытый.
-pub fn channel_posts(channel: &str, limit: usize) -> Result<Vec<String>, String> {
-    let name = normalize_channel(channel);
-    if name.is_empty() {
-        return Err("не указан канал".into());
-    }
-    let html = fetch_page(&format!("https://t.me/s/{name}"))?;
-    let posts = parse_channel_html(&html, limit);
-    if posts.is_empty() {
-        return Err(format!(
-            "в канале {name} не нашлось постов: он приватный, пустой или имя указано неверно"
-        ));
-    }
-    Ok(posts)
-}
 
-/// Тексты постов из HTML-превью канала.
-pub fn parse_channel_html(html: &str, limit: usize) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let mut rest = html;
-    while let Some(pos) = rest.find("tgme_widget_message_text") {
-        let after = &rest[pos..];
-        let Some(gt) = after.find('>') else { break };
-        let body = &after[gt + 1..];
-        let Some((raw, tail)) = take_div(body) else {
-            break;
-        };
-        let text = crate::web::strip_tags(&raw);
-        let text = text.trim();
-        if !text.is_empty() && !out.iter().any(|t| t == text) {
-            out.push(text.to_string());
-        }
-        rest = tail;
-        if out.len() >= limit {
-            break;
-        }
-    }
-    out
-}
 
-/// Взять содержимое div (с учётом вложенных) и остаток HTML после него.
-fn take_div(html: &str) -> Option<(String, &str)> {
-    let mut depth = 0usize;
-    let mut idx = 0usize;
-    while idx < html.len() {
-        let next_open = html[idx..].find("<div").map(|p| idx + p);
-        let next_close = html[idx..].find("</div>").map(|p| idx + p);
-        match (next_open, next_close) {
-            (Some(open), Some(close)) if open < close => {
-                depth += 1;
-                idx = open + 4;
-            }
-            (_, Some(close)) => {
-                if depth == 0 {
-                    return Some((html[..close].to_string(), &html[close + "</div>".len()..]));
-                }
-                depth -= 1;
-                idx = close + "</div>".len();
-            }
-            (Some(open), None) => {
-                idx = open + 4;
-            }
-            (None, None) => return None,
-        }
-    }
-    None
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 #[cfg(test)]
 mod tests {
+    use crate::telegram_api::*;
     use super::*;
 
     #[test]
@@ -514,6 +352,35 @@ mod tests {
     }
 
     #[test]
+    fn channel_post_is_parsed_as_a_post() {
+        let body = r#"{"ok":true,"result":[
+            {"update_id":12,"channel_post":{"message_id":5,"chat":{"id":-100123,"title":"Новости","username":"news"},"text":"свежий пост"}}
+        ]}"#;
+        let updates: Updates = serde_json::from_str(body).unwrap();
+        let post = updates.result[0].channel_post.as_ref().expect("пост канала");
+        assert_eq!(post.chat.id, -100123);
+        assert_eq!(post.chat.title.as_deref(), Some("Новости"));
+        assert_eq!(post.chat.username.as_deref(), Some("news"));
+        assert_eq!(post.text.as_deref(), Some("свежий пост"));
+        // Пост канала — не сообщение: отвечать в канале бот не будет.
+        assert!(updates.result[0].message.is_none());
+    }
+
+    #[test]
+    fn a_seen_channel_is_marked_in_the_registry() {
+        let mut chats: Vec<SeenChat> = Vec::new();
+        remember_seen_channel_in(&mut chats, -100123, Some("Новости"), Some("news"), 100);
+        assert_eq!(chats.len(), 1);
+        assert!(chats[0].is_channel, "канал помечен в реестре");
+        // Обычное сообщение канала не снимает пометку.
+        remember_seen_chat_in(&mut chats, -100123, Some("Новости"), Some("news"), 200);
+        assert!(chats[0].is_channel);
+        // Личный чат каналом не является.
+        remember_seen_chat_in(&mut chats, 42, Some("Мама"), Some("mama"), 300);
+        assert!(!chats.iter().find(|c| c.chat_id == 42).unwrap().is_channel);
+    }
+
+    #[test]
     fn channel_html_is_parsed() {
         let html = r##"<div class="tgme_widget_message_text js-widget_message_text">Первый &amp; пост</div>
 <div class="tgme_widget_message_text">Второй <a href="#">пост</a></div>"##;
@@ -523,6 +390,143 @@ mod tests {
         assert_eq!(posts[1], "Второй пост");
         // Лимит соблюдается.
         assert_eq!(parse_channel_html(html, 1).len(), 1);
+    }
+
+    #[test]
+    fn contact_from_a_denied_chat_is_not_remembered() {
+        let mut contacts: Vec<Contact> = Vec::new();
+        let result = admit_contact(&mut contacts, 999, &[42], &[], Some("Мама"));
+        assert_eq!(result, Admit::Denied);
+        // Чужой чат не должен оставить след: иначе «Мама» уехала бы к нему.
+        assert!(contacts.is_empty());
+    }
+
+    #[test]
+    fn contact_from_an_allowed_chat_is_remembered() {
+        let mut contacts: Vec<Contact> = Vec::new();
+        let result = admit_contact(&mut contacts, 42, &[42], &[], Some("Мама"));
+        assert_eq!(
+            result,
+            Admit::Allowed {
+                new_contact: Some("Мама".into())
+            }
+        );
+        assert_eq!(contacts.len(), 1);
+        assert_eq!(contacts[0].name, "Мама");
+        assert_eq!(contacts[0].chat_id, 42);
+        // Новое имя ждёт подтверждения — молча адресатом оно не станет.
+        assert!(!contacts[0].confirmed);
+    }
+
+    #[test]
+    fn blocked_chat_is_never_served_even_if_allowed() {
+        let mut contacts: Vec<Contact> = Vec::new();
+        // Запрет сильнее разрешения: чат остался в белом списке, но
+        // добавлен в запрещённые — значит его не обслуживают.
+        let result = admit_contact(&mut contacts, 42, &[42], &[42], Some("Мама"));
+        assert_eq!(result, Admit::Blocked);
+        // И контакт не запоминается: запрещённый чат не адресат.
+        assert!(contacts.is_empty());
+    }
+
+    #[test]
+    fn seen_chat_keeps_name_nick_and_time() {
+        let mut chats: Vec<SeenChat> = Vec::new();
+        remember_seen_chat_in(&mut chats, 42, Some("Мама"), Some("mama"), 100);
+        remember_seen_chat_in(&mut chats, 42, Some("Мама Новая"), None, 200);
+        assert_eq!(chats.len(), 1);
+        // Имя обновилось, ник остался прежним — пустое имя не затирает его.
+        assert_eq!(chats[0].name, "Мама Новая");
+        assert_eq!(chats[0].username.as_deref(), Some("mama"));
+        assert_eq!(chats[0].last_seen, 200);
+    }
+
+    #[test]
+    fn chat_ids_are_read_from_a_comma_separated_list() {
+        assert_eq!(parse_ids("42, -100123  ,77"), vec![42, -100123, 77]);
+        // Мусор не превращается в ноль и не ломает разбор.
+        assert_eq!(parse_ids("abc, 42"), vec![42]);
+        assert!(parse_ids("").is_empty());
+    }
+
+    #[test]
+    fn get_updates_url_is_a_valid_uri() {
+        // Сырые кавычки и скобки в адресе недопустимы: с ними запрос до
+        // Telegram не доходит («http: invalid uri character») — и бот молча
+        // повторяет его каждые пять секунд.
+        let url = api_url("getUpdates", &get_updates_query(0));
+        let invalid = ['"', '[', ']', ' ', '{', '}', '<', '>', '\\', '^', '|'];
+        assert!(
+            !url.chars().any(|c| invalid.contains(&c)),
+            "в адресе есть недопустимые символы: {url}"
+        );
+        // Список апдейтов на месте — и закодирован.
+        assert!(
+            url.contains("allowed_updates=%5B%22message%22%2C%22channel_post%22%5D"),
+            "{url}"
+        );
+    }
+
+    #[test]
+    fn api_request_keeps_the_token_out_of_the_url() {
+        let token = "123456:SECRET-TOKEN";
+        let url = api_url("sendMessage", "chat_id=42&text=привет");
+        assert!(!url.contains(token));
+        assert!(!url.contains("SECRET"));
+        assert!(url.starts_with("https://api.telegram.org/sendMessage"));
+        // Токен живёт в заголовке — там ему и место.
+        assert!(auth_header_value(token).contains(token));
+    }
+
+    #[test]
+    fn ambiguous_names_do_not_resolve_to_an_arbitrary_chat() {
+        let contacts = vec![
+            Contact {
+                name: "Мама".into(),
+                chat_id: 42,
+                confirmed: true,
+            },
+            Contact {
+                name: "Мама".into(),
+                chat_id: 77,
+                confirmed: true,
+            },
+        ];
+        // Молча выбирать нельзя — ни один из чатов.
+        assert_eq!(contact_chat_id_in(&contacts, "Мама"), None);
+        match lookup_in(&contacts, "Мама") {
+            Lookup::Ambiguous(variants) => {
+                assert_eq!(variants.len(), 2);
+                assert!(variants.iter().any(|(_, id)| *id == 42));
+                assert!(variants.iter().any(|(_, id)| *id == 77));
+            }
+            other => panic!("ожидали неоднозначность, получили {other:?}"),
+        }
+        // Уточнение чатом снимает неоднозначность.
+        assert_eq!(contact_chat_id_in(&contacts, "Мама 42"), Some(42));
+    }
+
+    #[test]
+    fn unconfirmed_name_is_never_a_send_target() {
+        let contacts = vec![Contact {
+            name: "Мама".into(),
+            chat_id: 42,
+            confirmed: false,
+        }];
+        assert_eq!(contact_chat_id_in(&contacts, "Мама"), None);
+        assert!(matches!(
+            lookup_in(&contacts, "Мама"),
+            Lookup::Unconfirmed(_)
+        ));
+    }
+
+    #[test]
+    fn only_exact_confirmation_words_count() {
+        assert!(is_confirmation("да"));
+        assert!(is_confirmation("Да, это я"));
+        assert!(is_confirmation("подтверждаю"));
+        assert!(!is_confirmation("да, открой ютуб"));
+        assert!(!is_confirmation("привет"));
     }
 
     #[test]

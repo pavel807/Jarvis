@@ -128,6 +128,13 @@ fn main() -> Result<()> {
                 JarvisEvent::Reply { text } => println!("💬 {}", text),
                 JarvisEvent::Log { message } => println!("{}", message),
                 JarvisEvent::ReactorIntro => println!("⚛️ Реактор приветствует"),
+                JarvisEvent::UiAction { action, target } => println!(
+                    "🖥 Интерфейс: {}{}",
+                    action,
+                    target
+                        .map(|t| format!(" → {t}"))
+                        .unwrap_or_default()
+                ),
                 JarvisEvent::RouterVerdict {
                     intent,
                     confidence,
@@ -245,6 +252,7 @@ fn main() -> Result<()> {
         wakeword_reload,
         llm_cancel,
         llm_history: Arc::new(Mutex::new(Vec::new())),
+        voice_history: Arc::new(Mutex::new(Vec::new())),
         llm: shared_llm,
         events: events_tx,
         speaker_tx,

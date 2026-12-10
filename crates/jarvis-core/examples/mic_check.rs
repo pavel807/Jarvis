@@ -2,7 +2,7 @@
 //! Запуск: cargo run -p jarvis-core --example mic_check
 fn main() {
     #[cfg(target_os = "macos")]
-    match jarvis_core::audio::mic_authorized() {
+    match jarvis_core::mic_access::authorized() {
         Some(true) => println!("✅ Доступ к микрофону разрешён"),
         Some(false) => println!(
             "⏳ Доступа пока нет: запрещён или системный запрос не отвечен.\n\

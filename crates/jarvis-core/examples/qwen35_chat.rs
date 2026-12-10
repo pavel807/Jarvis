@@ -141,6 +141,81 @@ impl Runner {
         let ms_per_token = t_decode.elapsed().as_secs_f64() * 1e3 / decoded.max(1) as f64;
         Ok((text, prefill_ms, ms_per_token))
     }
+
+    /// Выгрузить логиты слоёв и финальные логиты на диск.
+    ///
+    /// Метод, а не свободная функция: модель и токенизатор — внутреннее
+    /// дело загрузчика, наружу они не выходят.
+    fn dump(&self) -> Result<()> {
+        let prompt = qwen35::build_chat_prompt(SYSTEM_PROMPT, &[], "Привет");
+        let encoding = self
+            .tokenizer
+            .encode(prompt.as_str(), false)
+            .map_err(|e| anyhow::anyhow!("Ошибка токенизации: {e}"))?;
+        let ids: Vec<u32> = encoding.get_ids().to_vec();
+        println!("ids ({}){:?}...", ids.len(), &ids[..ids.len().min(12)]);
+
+        type LayerDumps = std::sync::Arc<std::sync::Mutex<Vec<(usize, Vec<f32>)>>>;
+
+        let mut cache = self.model.new_cache();
+        let dumps: LayerDumps = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let d = std::sync::Arc::clone(&dumps);
+        let logits = self
+            .model
+            .forward_with_inspector(&ids, 0, &mut cache, &mut |i, t| {
+                let v: Vec<f32> = t
+                    .clone()
+                    .cast(burn::tensor::DType::F32)
+                    .flatten::<1>(0, 1)
+                    .into_data()
+                    .try_to_vec::<f32>()
+                    .unwrap_or_default();
+                d.lock().unwrap().push((i, v));
+            })?;
+        {
+            let dumps = dumps.lock().unwrap();
+            for (i, v) in dumps.iter() {
+                let name = if *i == usize::MAX {
+                    "embed".to_string()
+                } else if *i == usize::MAX - 1 {
+                    "final".to_string()
+                } else {
+                    format!("layer{i:02}")
+                };
+                let bytes: Vec<u8> = v.iter().flat_map(|f: &f32| f.to_le_bytes()).collect();
+                std::fs::write(format!("/tmp/qwen35_rust_{name}.bin"), &bytes)?;
+            }
+            println!("слоёв сохранено: {}", dumps.len());
+        }
+        let _ = self.model.device().sync();
+        let rows: Vec<f32> = logits
+            .clone()
+            .cast(burn::tensor::DType::F32)
+            .into_data()
+            .try_to_vec::<f32>()
+            .map_err(|e| anyhow::anyhow!("Не удалось прочитать логиты: {e}"))?;
+        let bytes: Vec<u8> = rows.iter().flat_map(|f: &f32| f.to_le_bytes()).collect();
+        std::fs::write("/tmp/qwen35_rust_logits.bin", &bytes)?;
+        println!(
+            "сохранено /tmp/qwen35_rust_logits.bin: {} значений",
+            rows.len()
+        );
+
+        let mut idx: Vec<u32> = (0..rows.len() as u32).collect();
+        idx.select_nth_unstable_by(9, |&a, &b| rows[b as usize].total_cmp(&rows[a as usize]));
+        idx.truncate(10);
+        idx.sort_unstable_by(|&a, &b| rows[b as usize].total_cmp(&rows[a as usize]));
+        for &i in &idx {
+            println!(
+                "   top {}: {:.4} {:?}",
+                i,
+                rows[i as usize],
+                self.tokenizer.decode(&[i], true).unwrap_or_default()
+            );
+        }
+        let _ = TensorData::new(vec![0f32], [1]);
+        Ok(())
+    }
 }
 
 /// Простейшее отсечение рассуждений, если модель начала их писать
@@ -239,75 +314,7 @@ fn chat() -> Result<()> {
 /// Отладка: логиты префилла на фиксированном промпте → /tmp/qwen35_rust_logits.bin
 /// (f32) для сверки с python-референсом.
 fn dump_logits() -> Result<()> {
-    let runner = Runner::load()?;
-    let prompt = qwen35::build_chat_prompt(SYSTEM_PROMPT, &[], "Привет");
-    let encoding = runner
-        .tokenizer
-        .encode(prompt.as_str(), false)
-        .map_err(|e| anyhow::anyhow!("Ошибка токенизации: {e}"))?;
-    let ids: Vec<u32> = encoding.get_ids().to_vec();
-    println!("ids ({}){:?}...", ids.len(), &ids[..ids.len().min(12)]);
-
-    type LayerDumps = std::sync::Arc<std::sync::Mutex<Vec<(usize, Vec<f32>)>>>;
-
-    let mut cache = runner.model.new_cache();
-    let dumps: LayerDumps = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let d = std::sync::Arc::clone(&dumps);
-    let logits = runner
-        .model
-        .forward_with_inspector(&ids, 0, &mut cache, &mut |i, t| {
-            let v: Vec<f32> = t
-                .clone()
-                .cast(burn::tensor::DType::F32)
-                .flatten::<1>(0, 1)
-                .into_data()
-                .try_to_vec::<f32>()
-                .unwrap_or_default();
-            d.lock().unwrap().push((i, v));
-        })?;
-    {
-        let dumps = dumps.lock().unwrap();
-        for (i, v) in dumps.iter() {
-            let name = if *i == usize::MAX {
-                "embed".to_string()
-            } else if *i == usize::MAX - 1 {
-                "final".to_string()
-            } else {
-                format!("layer{i:02}")
-            };
-            let bytes: Vec<u8> = v.iter().flat_map(|f: &f32| f.to_le_bytes()).collect();
-            std::fs::write(format!("/tmp/qwen35_rust_{name}.bin"), &bytes)?;
-        }
-        println!("слоёв сохранено: {}", dumps.len());
-    }
-    let _ = runner.model.device().sync();
-    let rows: Vec<f32> = logits
-        .clone()
-        .cast(burn::tensor::DType::F32)
-        .into_data()
-        .try_to_vec::<f32>()
-        .map_err(|e| anyhow::anyhow!("Не удалось прочитать логиты: {e}"))?;
-    let bytes: Vec<u8> = rows.iter().flat_map(|f: &f32| f.to_le_bytes()).collect();
-    std::fs::write("/tmp/qwen35_rust_logits.bin", &bytes)?;
-    println!(
-        "сохранено /tmp/qwen35_rust_logits.bin: {} значений",
-        rows.len()
-    );
-
-    let mut idx: Vec<u32> = (0..rows.len() as u32).collect();
-    idx.select_nth_unstable_by(9, |&a, &b| rows[b as usize].total_cmp(&rows[a as usize]));
-    idx.truncate(10);
-    idx.sort_unstable_by(|&a, &b| rows[b as usize].total_cmp(&rows[a as usize]));
-    for &i in &idx {
-        println!(
-            "   top {}: {:.4} {:?}",
-            i,
-            rows[i as usize],
-            runner.tokenizer.decode(&[i], true).unwrap_or_default()
-        );
-    }
-    let _ = TensorData::new(vec![0f32], [1]);
-    Ok(())
+    Runner::load()?.dump()
 }
 
 fn main() -> Result<()> {

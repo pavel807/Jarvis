@@ -8,6 +8,64 @@
 use std::fs;
 use std::process::Stdio;
 
+// ── Возможности плагина ────────────────────────────────────────────────
+// Плагин — чужой исполняемый код, и он не должен получить больше, чем
+// разрешил владелец. Исполнитель (Джарвис) выдаёт плагину список
+// возможностей: интерпретатору — через set_capabilities(), бинарнику —
+// переменной окружения JARVIS_PLUGIN_CAPS (окружение бинарника
+// очищается до белого списка, поэтому подделать её извне нельзя).
+// Пока возможность не выдана, встроенная функция отказывает, а не
+// работает «как раньше»: иначе плагин получил бы оболочку в обход
+// настроек, где владелец её сознательно выключил.
+
+/// Список выданных возможностей (интерпретатор живёт в процессе
+/// Джарвиса — там список выдаёт исполнитель плагинов).
+#[allow(dead_code)]
+static SPARK_CAPS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Флаг «список выдан явно». В бинарнике плагина он не поднимается:
+/// там список приходит из очищенного окружения.
+#[allow(dead_code)]
+static SPARK_CAPS_SET: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Выдать плагину возможности. Пустой список — не выдано ничего: плагин
+/// остаётся в безопасном минимуме.
+#[allow(dead_code)]
+pub fn set_capabilities(caps: &[&str]) {
+    let list: Vec<String> = caps
+        .iter()
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+        .collect();
+    if let Ok(mut g) = SPARK_CAPS.lock() {
+        *g = list;
+    }
+    SPARK_CAPS_SET.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Разрешена ли возможность (имя — как в манифесте плагина: «shell», «net»).
+#[allow(dead_code)]
+fn cap_allowed(name: &str) -> bool {
+    let hit = |entry: &str| entry == name || entry.starts_with(&format!("{name}:"));
+    if SPARK_CAPS_SET.load(std::sync::atomic::Ordering::Relaxed) {
+        return SPARK_CAPS.lock().map(|g| g.iter().any(|e| hit(e))).unwrap_or(false);
+    }
+    std::env::var("JARVIS_PLUGIN_CAPS")
+        .map(|v| v.split(';').any(|e| hit(e.trim())))
+        .unwrap_or(false)
+}
+
+/// Честный отказ: что закрыто и почему.
+#[allow(dead_code)]
+fn cap_denied(name: &str) -> String {
+    match name {
+        "shell" => "отказ: capability shell не выдана (команды терминала выключены)".to_string(),
+        "net" => "отказ: capability net не выдана (сетевой доступ выключен)".to_string(),
+        other => format!("отказ: capability {other} не выдана"),
+    }
+}
+
 #[allow(dead_code)]
 pub(crate) fn spark_arg(n: i64) -> String {
     std::env::args().nth(n.max(1) as usize).unwrap_or_default()
@@ -18,6 +76,11 @@ pub(crate) fn spark_env(name: impl AsRef<str>) -> String {
 }
 #[allow(dead_code)]
 pub(crate) fn spark_run(cmd: impl AsRef<str>) -> String {
+    // Оболочка — самая широкая привилегия плагина. Раньше `sh -c` был
+    // доступен любому .sk-файлу: плагин получал права шире, чем модель.
+    if !cap_allowed("shell") {
+        return cap_denied("shell");
+    }
     // Вывод пишем во временный ФАЙЛ, а не в пайп: команда вида
     // `gtk-launch …` заменяет себя запускаемым приложением, которое живёт
     // долго — пайп никогда не закроется и чтение зависнет навсегда.
@@ -55,6 +118,10 @@ pub(crate) fn spark_run(cmd: impl AsRef<str>) -> String {
 /// (`launch("gtk-launch org.gnome.Calculator")`).
 #[allow(dead_code)]
 pub(crate) fn spark_launch(cmd: impl AsRef<str>) -> String {
+    // Тоже `sh -c`: та же capability shell, тот же отказ по умолчанию.
+    if !cap_allowed("shell") {
+        return cap_denied("shell");
+    }
     let _ = std::process::Command::new("sh")
         .arg("-c")
         .arg(cmd.as_ref())
@@ -842,6 +909,10 @@ pub(crate) fn spark_clip_get() -> String {
 /// HTTP GET: spark_http_get("https://api.example.com/data") → тело ответа.
 #[allow(dead_code)]
 pub(crate) fn spark_http_get(url: impl AsRef<str>) -> String {
+    // Сеть — отдельная возможность: без неё плагин не ходит наружу.
+    if !cap_allowed("net") {
+        return cap_denied("net");
+    }
     spark_out("curl", &["-s", "-L", "--max-time", "12", url.as_ref()])
 }
 /// Открыть приложение: spark_app_open("firefox").
@@ -974,4 +1045,34 @@ pub(crate) fn spark_screen_size() -> String {
 pub(crate) fn spark_sleep_ms(ms: i64) -> String {
     std::thread::sleep(std::time::Duration::from_millis(ms.max(0) as u64));
     "ok".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capabilities_are_refused_by_default() {
+        // Плагин без выданной capability не получает оболочку и сеть:
+        // именно этот отказ закрывает обход модели разрешений.
+        assert!(!cap_allowed("shell"));
+        assert!(!cap_allowed("net"));
+        let refused = spark_run("echo подмена");
+        assert!(refused.contains("отказ"), "{refused}");
+        assert!(!refused.contains("подмена"), "{refused}");
+        let refused_net = spark_http_get("https://example.com");
+        assert!(refused_net.contains("отказ"), "{refused_net}");
+    }
+
+    #[test]
+    fn granted_capability_is_allowed() {
+        // Исполнитель выдаёт возможность явно — тогда встроенная функция
+        // работает. Список статический, поэтому после проверки возвращаем
+        // пустой: иначе следующий тест увидит чужую выдачу.
+        set_capabilities(&["shell"]);
+        assert!(cap_allowed("shell"));
+        assert!(!cap_allowed("net"));
+        set_capabilities(&[]);
+        assert!(!cap_allowed("shell"));
+    }
 }

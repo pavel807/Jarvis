@@ -1,6 +1,9 @@
 //! Нормализация и сопоставление текста: чистка, fuzzy-метрики, валидация.
 
 /// Нормализация: только буквы/цифры/пробелы, lowercase, схлопнутые пробелы.
+///
+/// Это нормализатор ДЛЯ СРАВНЕНИЯ: всё, что не буква и не цифра, отбрасывается.
+/// Для промпта он не годится — см. [clean_prompt].
 pub fn clean_text(input: &str) -> String {
     input
         .chars()
@@ -10,6 +13,98 @@ pub fn clean_text(input: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Нормализация для сравнения: буквы, цифры, пробелы и дефис внутри слова.
+///
+/// clean_text срезает дефис, и «Telegram-каналов» превращается в
+/// «telegramканалов» — такого слова нет, и ни поиск, ни модель его не
+/// понимают. Здесь дефис (а также @, _ и точка внутри слова) остаётся, а
+/// регистр сохраняется: «Какие последние новости» читается и ищется лучше,
+/// чем «какие последние новости».
+///
+/// Для промпта модели этот вариант НЕ подходит: он срезает пунктуацию,
+/// а вопрос и утверждение модель читает по-разному. Промпт собирает
+/// [clean_prompt_text].
+pub fn clean_prompt(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c.is_whitespace() || matches!(c, '-' | '@' | '_' | '.') {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Слова-вопросы без содержания: в начале поискового запроса они только
+/// мешают. «Какие последние новости из Telegram-каналов» ищется как
+/// «последние новости из Telegram-каналов».
+///
+/// Режем только ведущее слово-вопрос. В середине фразы оно несёт смысл:
+/// «на каком этапе» → без «каком» остаётся «на этапе», и запрос ломается.
+pub const QUESTION_WORDS: &[&str] = &[
+    "какие",
+    "какой",
+    "какая",
+    "какое",
+    "каких",
+    "каким",
+    "какими",
+    "каком",
+    "какого",
+    "чей",
+    "чьи",
+    "чье",
+    "чью",
+];
+
+/// Убрать ведущие слова-вопросы (см. [QUESTION_WORDS]).
+///
+/// Регистр и дефисы сохраняются: запрос — это то, что пользователь назвал,
+/// а не набор ключевых слов.
+pub fn strip_question_words(text: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut seen_content = false;
+    for word in text.split_whitespace() {
+        let key = word
+            .trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '@' && c != '_')
+            .to_lowercase();
+        let leading_filler = matches!(key.as_str(), "а" | "и" | "ну" | "да");
+        if !seen_content && QUESTION_WORDS.contains(&key.as_str()) {
+            continue;
+        }
+        if !leading_filler || seen_content {
+            seen_content = true;
+        }
+        kept.push(word);
+    }
+    kept.join(" ")
+}
+
+/// Обрезать текст до `limit` символов по границе слова, с пометкой обрезки.
+///
+/// Символы, а не байты: кириллица по байтам рвётся посреди слова. Отступ до
+/// границы слова нужен, чтобы модель не достраивала вырезанный хвост.
+pub fn truncate_with_marker(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(limit).collect();
+    let head = match cut.char_indices().rev().find(|(_, c)| c.is_whitespace()) {
+        // Отступаем до границы слова, но только если не теряем больше
+        // четверти текста: иначе лучше оставить рез на месте.
+        Some((pos, _)) if cut[..pos].chars().count() * 4 >= limit * 3 => {
+            cut[..pos].trim_end().to_string()
+        }
+        _ => cut.trim_end().to_string(),
+    };
+    format!("{head}\n…обрезано")
 }
 
 /// Отсекаем обращения "джарвис", "джавиз" и вводные фразы для получения чистого промпта.
@@ -29,12 +124,124 @@ const WAKE_VARIANTS: &[&str] = &[
 ];
 
 pub fn clean_wakewords_and_prompt(text: &str) -> String {
-    let cleaned = clean_text(text);
+    strip_wake_words(&clean_text(text))
+}
+
+/// Сравнительный текст фразы: wake-слова сняты, знаки срезаны.
+///
+/// Это то, по чему мы СРАВНИВАЕМ фразу: роутер решает по словам, команды
+/// ищутся по триггерам, кэш сайтов — по содержательным словам. Знаки
+/// препинания тут только мешают: «Открыть YouTube?» и «Открыть YouTube» —
+/// одна команда, а вопросительный знак в e2e-фразе появляется от
+/// интонации.
+///
+/// Модели фраза уходит другой: [prompt_for_llm].
+pub fn clean_prompt_text(text: &str) -> String {
+    strip_wake_words(&clean_prompt(text))
+}
+
+/// Знаки, которые в промпте остаются: пунктуация e2e-головы GigaAM-v4,
+/// скобки, кавычки, тире и спецсимволы имён (адреса, почта, теги).
+///
+/// Всё остальное — мусор, который модель читать не должна: управляющие
+/// символы, эмодзи-обломки и маркеры шаблона чата.
+fn is_prompt_char(c: char) -> bool {
+    c.is_alphanumeric()
+        || c.is_whitespace()
+        || matches!(
+            c,
+            '.' | ',' | '!' | '?' | ';' | ':' | '\'' | '"' | '(' | ')' | '[' | ']' | '-' | '_' | '@'
+                | '/' | '%' | '+' | '=' | '#' | '&' | '*' | '~' | '$'
+                | '—' | '–' | '…' | '«' | '»' | '„' | '“' | '”' | '‘' | '’'
+        )
+}
+
+/// Промпт без мусора, но со знаками: e2e-голова GigaAM-v4 сами ставит
+/// пунктуацию и заглавные буквы — это её главное отличие от raw-головы.
+/// Раньше промпт чистился по-старому ([clean_prompt]) и знаки терялись:
+/// модель получала «открыть ютуб» вместо «Открыть YouTube?» и не различала
+/// вопрос с утверждением.
+fn keep_punctuation(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| if is_prompt_char(c) { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Маркеры шаблона чата: `<|im_start|>`, `<s>` и подобные.
+///
+/// Это служебный мусор: в модель он уходить не должен, иначе она видит
+/// не фразу пользователя, а обвязку промпта. Режем маркер целиком,
+/// вместе со скобками.
+fn strip_service_marks(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '<' && let Some(end) = service_mark_end(&chars, i) {
+            i = end;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Конец маркера шаблона, если он начинается в `start`.
+///
+/// Узнаём только служебные виды (`<|...|>`, `<s>`, `</s>`): одиночный
+/// «<» в обычной речи — это знак сравнения, и его терять нельзя.
+fn service_mark_end(chars: &[char], start: usize) -> Option<usize> {
+    let head: String = chars[start..].iter().take(4).collect();
+    let is_mark = head.starts_with("<|") || head.starts_with("<s>") || head.starts_with("</s>");
+    if !is_mark {
+        return None;
+    }
+    let mut j = start + 1;
+    while j < chars.len() {
+        if chars[j] == '>' {
+            return Some(j + 1);
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Фраза для модели — как её назвал пользователь.
+///
+/// e2e-голова GigaAM-v4 ставит пунктуацию и регистры сама, и модель должна
+/// видеть вопрос именно вопросом: «Какие последние новости?» и «какие
+/// последние новости» — разные реплики. Wake-слова убираются, мусор —
+/// тоже, а вот знаки остаются.
+///
+/// Сравнительный вариант для роутинга и команд — [clean_prompt_text].
+pub fn prompt_for_llm(text: &str) -> String {
+    let cleaned = keep_punctuation(&strip_service_marks(text));
+    // Wake-слово снимаем здесь же, а не через strip_wake_words: та
+    // возвращает исходную фразу, если wake-слово было единственным
+    // содержимым, а модели отправлять нечего.
+    let words: Vec<&str> = cleaned.split_whitespace().collect();
+    let mut start = 0;
+    while start < words.len() && is_wake_word(words[start]) {
+        start += 1;
+    }
+    words[start..].join(" ")
+}
+
+/// Снять wake-слова с начала уже нормализованной фразы.
+///
+/// Сравнение идёт по буквам слова: «Джарвис,» — то же wake-слово, что и
+/// «Джарвис», а знак после него остаётся в следующем слове.
+fn strip_wake_words(cleaned: &str) -> String {
     let words: Vec<&str> = cleaned.split_whitespace().collect();
 
     let mut start_idx = 0;
     while start_idx < words.len() {
-        if WAKE_VARIANTS.contains(&words[start_idx]) {
+        if is_wake_word(words[start_idx]) {
             start_idx += 1;
         } else {
             break;
@@ -44,8 +251,17 @@ pub fn clean_wakewords_and_prompt(text: &str) -> String {
     if start_idx < words.len() {
         words[start_idx..].join(" ")
     } else {
-        cleaned
+        cleaned.to_string()
     }
+}
+
+/// Wake-слово с учётом знаков вокруг: «Джарвис,» и «джарвис» — одно слово.
+fn is_wake_word(word: &str) -> bool {
+    let core: String = word
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '\'')
+        .collect();
+    WAKE_VARIANTS.contains(&core.to_lowercase().as_str())
 }
 
 /// Фраза состоит только из wake-слов («Джарвис», даже записанный STT как
@@ -396,6 +612,8 @@ pub fn today_russian() -> String {
 /// Разряд: 0 — единицы/десятки (прибавляем), 1 — сотни (прибавляем),
 /// 2 — тысячи (умножаем накопленное 1..=999). Цифры тоже принимаем.
 fn ru_number_word(w: &str) -> Option<(f64, u8)> {
+    // Знаки вокруг числа не часть числа: «2400?» — это 2400.
+    let w = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '.' && c != '-');
     if let Ok(d) = w.parse::<f64>() {
         return Some((d, 0));
     }

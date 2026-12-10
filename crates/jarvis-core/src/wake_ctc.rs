@@ -204,6 +204,11 @@ impl EnergyTracker {
         self.speech
     }
 
+    /// Начало текущей речи — если речь идёт.
+    fn speech_start(&self) -> Option<usize> {
+        self.speech_start
+    }
+
     /// Начало последней фразы — даже если она уже закончилась.
     ///
     /// Это «слепок» высказывания: одинаковый слепок — та же фраза, и
@@ -1167,7 +1172,7 @@ impl CtcWakeEngine {
         let now = self.total_samples;
         let hard = now.saturating_sub(self.samples_per_window);
         // Начало фразы - по энергии: речь началась там, где поднялся уровень.
-        let utt = self.energy.speech_start.unwrap_or(now);
+        let utt = self.energy.speech_start().unwrap_or(now);
         let soft = now.saturating_sub(self.samples_per_min_window);
         utt.min(soft).max(hard)
     }

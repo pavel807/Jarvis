@@ -18,6 +18,8 @@ extern "C" fn on_log(
     if level < LEVEL_ERROR || text.is_null() {
         return;
     }
+    // SAFETY: выше проверено, что указатель не null; библиотека передаёт
+    // C-строку, живущую только на время вызова колбэка.
     let message = unsafe { std::ffi::CStr::from_ptr(text) };
     eprintln!("[audio.cpp] {}", message.to_string_lossy());
 }
@@ -26,6 +28,8 @@ extern "C" fn on_log(
 /// больше не сыпет мусором в консоль, а ошибки остаются видны.
 #[cfg(audiocpp_linked)]
 pub fn install() {
+    // SAFETY: колбэк — обычная extern "C" fn без Rust-типов на границе,
+    // user_data — null, и колбэк его не читает.
     unsafe {
         crate::audiocpp_ffi::audiocpp_log_set(Some(on_log), std::ptr::null_mut());
     }

@@ -9,6 +9,102 @@ fn clean_text_strips_punctuation_and_case() {
 }
 
 #[test]
+fn clean_prompt_keeps_the_hyphen_and_the_case() {
+    // Дефис внутри слова — часть слова: «Telegram-каналов» не «telegramканалов».
+    assert_eq!(
+        clean_prompt("Какие последние новости из Telegram-каналов?"),
+        "Какие последние новости из Telegram-каналов"
+    );
+    assert_eq!(
+        clean_prompt("пиши в @mama_ru и на test@example.com"),
+        "пиши в @mama_ru и на test@example.com"
+    );
+}
+
+#[test]
+fn prompt_text_drops_wake_words_but_keeps_the_word() {
+    assert_eq!(
+        clean_prompt_text("Джарвис, какие новости из Telegram-каналов?"),
+        "какие новости из Telegram-каналов"
+    );
+}
+
+#[test]
+fn prompt_for_llm_keeps_punctuation_and_case() {
+    // e2e-голова GigaAM-v4 ставит пунктуацию и регистр сама: модель должна
+    // видеть вопрос именно вопросом.
+    assert_eq!(
+        prompt_for_llm("Джарвис, какие последние новости из Telegram-каналов?"),
+        "какие последние новости из Telegram-каналов?"
+    );
+    // Точка в конце фразы — часть предложения, а не мусор.
+    assert_eq!(
+        prompt_for_llm("Открыть YouTube."),
+        "Открыть YouTube."
+    );
+}
+
+#[test]
+fn prompt_for_llm_drops_wake_word_with_punctuation() {
+    // Знак после wake-слова не мешает его опознать.
+    assert_eq!(prompt_for_llm("Джарвис, погода"), "погода");
+    assert_eq!(prompt_for_llm("Джарвис! Погода"), "Погода");
+    // Только wake-слово — фразы нет.
+    assert_eq!(prompt_for_llm("Джарвис,"), "");
+}
+
+#[test]
+fn prompt_for_llm_drops_service_marks() {
+    // Маркеры шаблона чата и управляющие символы модели видеть не должны.
+    assert_eq!(
+        prompt_for_llm("<|im_start|>погода<|im_end|>"),
+        "погода"
+    );
+}
+
+#[test]
+fn comparison_form_still_drops_punctuation() {
+    // Сравнительная форма — для роутинга и команд: знаки тут только мешают.
+    assert_eq!(
+        clean_prompt_text("Джарвис, какие новости из Telegram-каналов?"),
+        "какие новости из Telegram-каналов"
+    );
+}
+
+#[test]
+fn numbers_survive_trailing_punctuation() {
+    // Знак после числа — не часть числа: «2400?» — это 2400.
+    assert_eq!(
+        percent_answer("сколько будет 15 процентов от 2400?").as_deref(),
+        Some("15 процентов от 2400 — это 360.")
+    );
+}
+
+#[test]
+fn question_words_are_dropped_from_a_query() {
+    assert_eq!(
+        strip_question_words("какие последние новости из Telegram-каналов"),
+        "последние новости из Telegram-каналов"
+    );
+    // Смысл слова не трогаем: «чей» — вопрос, «чего» — нет.
+    assert_eq!(strip_question_words("чей это канал"), "это канал");
+}
+
+#[test]
+fn question_word_in_the_middle_is_content() {
+    // «На каком этапе» — целый вопрос. Вырезание «каком» превращало его в
+    // «на этапе» и ломало поисковый запрос.
+    assert_eq!(
+        strip_question_words("на каком этапе находится язык раст"),
+        "на каком этапе находится язык раст"
+    );
+    assert_eq!(
+        strip_question_words("а какие последние новости"),
+        "а последние новости"
+    );
+}
+
+#[test]
 fn levenshtein_basic() {
     assert_eq!(levenshtein_distance("", "abc"), 3);
     assert_eq!(levenshtein_distance("abc", "abc"), 0);
@@ -209,6 +305,11 @@ fn percent_answer_computes_deterministically() {
         percent_answer("двадцать пять процентов от 80").as_deref(),
         Some("25 процентов от 80 — это 20.")
     );
+    // Десятичная запятая: «15,5» — это 15.5, а не «15 5» (то есть 20).
+    assert_eq!(
+        percent_answer("сколько будет 15,5 процентов от 2400").as_deref(),
+        Some("15.50 процентов от 2400 — это 372.")
+    );
     // Не проценты — None (вопрос уходит в LLM).
     assert_eq!(percent_answer("расскажи про проценты в банке"), None);
 }
@@ -264,4 +365,20 @@ fn calendar_year_ignores_day_offset() {
     let a = calendar_answer("какой завтра год").expect("ответ");
     // «Завтра 2026 год» — абсурд: завтра год тот же самый.
     assert_ne!(a, format!("Завтра {this_year} год."), "получено: {a}");
+}
+
+/// Наблюдение обрезается по символам, по границе слова, с пометкой.
+#[test]
+fn truncate_keeps_words_and_marks_cut() {
+    let text = "МЭШ это московская электронная школа. ".repeat(200);
+    let cut = truncate_with_marker(&text, 100);
+    assert!(cut.ends_with("…обрезано"), "нет пометки об обрезке: {cut}");
+    assert!(cut.chars().count() <= 100 + 12, "обрезка длиннее лимита");
+    // Кириллица не порезана посреди слова.
+    assert!(!cut.contains("МЭШэ"), "срез внутри слова: {cut}");
+}
+
+#[test]
+fn truncate_keeps_short_text_untouched() {
+    assert_eq!(truncate_with_marker("коротко", 100), "коротко");
 }

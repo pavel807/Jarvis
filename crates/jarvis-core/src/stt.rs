@@ -93,6 +93,25 @@ impl Stt {
             .trim()
             .to_string())
     }
+
+    /// Потоковое распознавание GigaAM-v4: аудио уходит чанками, модель
+    /// декодирует чанк по мере его готовности.
+    ///
+    /// Отличие от офлайна — не в тексте, а в моменте ответа: при потоке
+    /// фраза распознаётся, пока пользователь ещё говорит, и конец реплики
+    /// не ждёт. Ценой становится урезанный контекст: `future_context_ms` —
+    /// сколько будущего аудио ждёт модель (160, 320 или 640 мс).
+    pub fn transcribe_streaming(
+        &mut self,
+        samples: &[f32],
+        future_context_ms: u32,
+    ) -> Result<String> {
+        Ok(self
+            .model
+            .transcribe_streaming(samples, future_context_ms)?
+            .trim()
+            .to_string())
+    }
 }
 
 /// Имя бэкенда audio.cpp для ASR: Metal на macOS, CPU на остальных.

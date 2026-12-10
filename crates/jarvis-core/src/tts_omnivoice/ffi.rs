@@ -59,7 +59,11 @@ pub struct AudioCppModel {
 }
 
 // Хендлы C-библиотеки не хранят Rust-данных; доступ сериализуем снаружи.
+// SAFETY: Send — структура хранит только хендлы C-библиотеки, Rust-данных
+// в ней нет: перемещение между потоками допустимо.
 unsafe impl Send for AudioCppModel {}
+// SAFETY: Sync — доступ сериализуется владельцем (мьютекс сессии TTS в
+// движке): одновременных вызовов audio.cpp по одной сессии не бывает.
 unsafe impl Sync for AudioCppModel {}
 
 impl AudioCppModel {
@@ -72,6 +76,7 @@ impl AudioCppModel {
         // Мажорная часть ABI должна совпасть: минорные обновления
         // совместимы, мажорные ломают раскладку вызовов.
         const EXPECTED_MAJOR: u32 = 0;
+        // SAFETY: функция не принимает указателей и не имеет побочных эффектов.
         let abi = unsafe { audiocpp_abi_version() };
         if (abi >> 16) != EXPECTED_MAJOR {
             bail!(
@@ -100,6 +105,8 @@ impl AudioCppModel {
         // заставляла бы держать вторую копию модели ради обычного синтеза.
         let mode = CStrPtr::new("streaming");
 
+        // SAFETY: вызовы — audio.cpp с нулевыми out-указателями; при ошибке хендлы
+        // освобождаются вручную, и указатели после free не используются.
         unsafe {
             let mut registry: *mut Registry = std::ptr::null_mut();
             check(
@@ -146,6 +153,8 @@ impl AudioCppModel {
 
     /// Собрать запрос из параметров синтеза.
     fn build_request(&self, req: &SynthRequest) -> Result<RequestGuard> {
+        // SAFETY: хендл запроса создан библиотекой и живёт до free; строки и аудио
+        // — из Rust, валидны на время вызова.
         unsafe {
             let request = audiocpp_request_create();
             if request.is_null() {
@@ -251,8 +260,15 @@ impl AudioCppModel {
 
     /// Прочитать всё аудио из результата: сначала основной выход, затем
     /// именованные (у OmniVoice чанки приходят как `chunk_N`).
+    ///
+    /// # Safety
+    ///
+    /// `result` должен быть живым указателем на результат audio.cpp: все
+    /// указатели на аудио копируются до выхода из функции.
     unsafe fn result_audio(result: *const AbiResult) -> Vec<f32> {
         let mut out = Vec::new();
+        // SAFETY: результат передан вызывающим и живёт до конца функции; указатели
+        // на аудио заимствованы у него и копируются сразу.
         unsafe {
             let mut samples: *const c_float = std::ptr::null();
             let mut frames: usize = 0;
@@ -294,6 +310,8 @@ impl AudioCppModel {
     /// просто дожидаемся результата.
     pub fn synthesize(&self, req: &SynthRequest) -> Result<Vec<f32>> {
         let request = self.build_request(req)?;
+        // SAFETY: сессия и запрос живут до конца вызова; результат освобождается
+        // guard'ом.
         unsafe {
             check(
                 audiocpp_stream_start(self.session, request.0),
@@ -329,6 +347,8 @@ impl AudioCppModel {
         emit: &mut dyn FnMut(Vec<f32>, bool),
     ) -> Result<()> {
         let request = self.build_request(req)?;
+        // SAFETY: сессия и запрос живут до конца вызова; события освобождаются
+        // через audiocpp_event_free.
         unsafe {
             check(
                 audiocpp_stream_start(self.session, request.0),
@@ -419,6 +439,7 @@ struct RequestGuard(*mut Request);
 impl Drop for RequestGuard {
     fn drop(&mut self) {
         if !self.0.is_null() {
+            // SAFETY: освобождение хендла, созданного библиотекой.
             unsafe { audiocpp_request_free(self.0) };
         }
     }
@@ -428,6 +449,7 @@ struct ResultGuard(*mut AbiResult);
 impl Drop for ResultGuard {
     fn drop(&mut self) {
         if !self.0.is_null() {
+            // SAFETY: освобождение хендла, созданного библиотекой.
             unsafe { audiocpp_result_free(self.0) };
         }
     }
@@ -435,6 +457,8 @@ impl Drop for ResultGuard {
 
 impl Drop for AudioCppModel {
     fn drop(&mut self) {
+        // SAFETY: освобождаются хендлы, созданные библиотекой, каждый ровно один
+        // раз и в обратном порядке (сессия → модель → реестр).
         unsafe {
             if !self.session.is_null() {
                 audiocpp_session_free(self.session);

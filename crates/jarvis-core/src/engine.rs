@@ -9,8 +9,10 @@ use crate::router;
 use crate::settings::Settings;
 use crate::speaker::{SpeakerQuery, SpeakerReply, Verdict};
 use crate::stt::Stt;
-use crate::text::{clean_wakewords_and_prompt, extract_repeat_text, is_valid};
-use crate::tts::AudioMessage;
+use crate::text::{
+    clean_prompt_text, clean_wakewords_and_prompt, extract_repeat_text, is_valid, prompt_for_llm,
+};
+use crate::speech::AudioMessage;
 use crate::wake;
 use crate::{text, topic};
 use anyhow::{Context, Result};
@@ -57,6 +59,12 @@ pub struct EngineHandles {
     pub wakeword_reload: Arc<AtomicBool>,
     pub llm_cancel: Arc<AtomicBool>,
     pub llm_history: Arc<Mutex<Vec<ChatTurn>>>,
+    /// Голосовая ветка истории: собственный буфер.
+    ///
+    /// Общий буфер видно и в интерфейсе, и в Telegram, и в голосе. Раньше
+    /// голос очищал его при пробуждении — и вместе с ним стирал транскрипт
+    /// пользователя посреди выполнения задачи (LG-9).
+    pub voice_history: Arc<Mutex<Vec<ChatTurn>>>,
     pub llm: SharedLlm,
     pub events: EventTx,
     /// Голосовой воркер: запросы верификации и ответы.
@@ -181,6 +189,7 @@ pub fn say_once(text: &str, h: &EngineHandles) {
         println!("⚠️ LLM не готова — фраза пойдёт без неё");
     }
     let mut rng = rand::thread_rng();
+    // Текстовый ввод без микрофона: акустики нет, тон не передаём.
     handle_transcript(text, h, &mut rng);
     // ask() ведёт действие в фоне: ждём его конца — иначе CLI выйдет
     // посреди действия и эффект не случится.
@@ -200,6 +209,12 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
     // Прогреваем соединение с поисковиком заранее: тогда первый запрос
     // пользователя не платит за DNS и TLS-рукопожатие.
     crate::web::warm_up();
+
+    // Токен отмены движка регистрируем в общем списке: «стоп» и «замолчи»
+    // гасят не только голосовую генерацию, но и запросы из интерфейса.
+    // Движок живёт до конца процесса, поэтому токен остаётся
+    // зарегистрированным: «стоп» из интерфейса должен доставать до него.
+    let _cancel_id = llm::register_cancel(Arc::clone(&h.llm_cancel));
 
     // Каналы и планировщик (по логике OpenJarvis): Telegram-бот и задачи
     // по расписанию живут в фоновых потоках движка и молчат, если не
@@ -230,7 +245,7 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
         loop {
             #[cfg(target_os = "macos")]
             {
-                if !crate::audio::mic_access_step() {
+                if !crate::mic_access::access_step() {
                     if !told_user {
                         told_user = true;
                         let _ = h.events.send(JarvisEvent::MicPermission { granted: false });
@@ -325,6 +340,9 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
     let mut last_near_miss_log = Instant::now() - Duration::from_secs(1);
     let mut command_buffer = Vec::new();
     let mut followup_deadline: Option<Instant> = None;
+    // Дедлайн начала команды после фразы-активации: пока пользователь не
+    // заговорил, движок ждёт короткое окно, а не всё окно прямого слушания.
+    let mut command_start_deadline: Option<Instant> = None;
     // Сколько секунд открыто текущее окно прямого слушания (для журнала).
     let mut listen_window_secs: u64 = 8;
 
@@ -536,6 +554,12 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                             listen_window_secs = settings_snap.followup_window_secs;
                             followup_deadline =
                                 Some(Instant::now() + Duration::from_secs(listen_window_secs));
+                            // Как и после обычного срабатывания: ждём начала
+                            // команды недолго, иначе второе «Джарвис» уйдёт в
+                            // команду.
+                            command_start_deadline =
+                                command_start_window(settings_snap.command_start_window_secs)
+                                    .map(|d| Instant::now() + d);
                             let _ = h.events.send(JarvisEvent::StateChanged {
                                 state: "listening".into(),
                             });
@@ -677,7 +701,7 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                             last_outcome_followup = false;
                             audio_history.clear();
                             wake_worker.reset();
-                            h.llm_history
+                            h.voice_history
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .clear();
@@ -865,6 +889,7 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                 // что у голосовой команды «замолчи».
                 h.stop_audio_flag.store(true, Ordering::SeqCst);
                 h.llm_cancel.store(true, Ordering::SeqCst);
+                llm::cancel_all();
                 let _ = h.audio_tx.send(AudioMessage::Stop);
                 // Сказанное до триггера — начало фразы пользователя.
                 command_buffer = barge.take_preroll();
@@ -939,6 +964,31 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
             continue;
         }
 
+        // Окно начала команды: после фразы-активации ждём, пока владелец
+        // заговорит. Не заговорил — возвращаемся в режим активации: иначе
+        // второе «Джарвис» подряд уходило в команду и терялось.
+        if command_start_expired(command_start_deadline, Instant::now(), has_speech_started) {
+            command_start_deadline = None;
+            if state == AppState::WaitingForCommand {
+                println!(
+                    "⏳ Пользователь не начал говорить за {} сек — возвращаюсь в режим активации",
+                    settings_snap.command_start_window_secs
+                );
+                state = AppState::WaitingForWakeWord;
+                followup_deadline = None;
+                command_buffer.clear();
+                wake_worker.reset();
+                audio_history.clear();
+                has_speech_started = false;
+                silence_samples = 0;
+                voiced_samples = 0;
+                quiet_streak = 0;
+                let _ = h.events.send(JarvisEvent::StateChanged {
+                    state: "wake_word".into(),
+                });
+            }
+        }
+
         if let Some(deadline) = followup_deadline
             && Instant::now() > deadline
         {
@@ -972,7 +1022,7 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                 command_buffer.clear();
                 wake_worker.reset();
                 audio_history.clear();
-                h.llm_history
+                h.voice_history
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
@@ -1068,6 +1118,11 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                     listen_window_secs = settings_snap.followup_window_secs;
                     followup_deadline =
                         Some(Instant::now() + Duration::from_secs(listen_window_secs));
+                    // Окно начала команды: ждём, пока владелец заговорит.
+                    // Не заговорил — возвращаемся в режим активации.
+                    command_start_deadline =
+                        command_start_window(settings_snap.command_start_window_secs)
+                            .map(|d| Instant::now() + d);
 
                     command_buffer.clear();
                     has_speech_started = false;
@@ -1134,6 +1189,12 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                         // в движке нет: фразу закрывает только пауза.
                         silence_samples += chunk_16k.len();
                     }
+                }
+
+                // Пользователь заговорил — окно начала команды закрыто:
+                // дальше работает обычное окно прямого слушания.
+                if has_speech_started {
+                    command_start_deadline = None;
                 }
 
                 if has_speech_started {
@@ -1511,6 +1572,33 @@ fn followup_deadline_after(settings_secs: u64) -> Option<Instant> {
     }
 }
 
+/// Окно начала команды после фразы-активации.
+///
+/// Короткое окно намеренно меньше окна прямого слушания: пока владелец не
+/// заговорил, второе «Джарвис» — это новый вызов, а не продолжение команды.
+/// Ноль или мусор в настройке означают «окно выключено».
+fn command_start_window(secs: f32) -> Option<Duration> {
+    if !secs.is_finite() || secs <= 0.0 {
+        return None;
+    }
+    Some(Duration::from_secs_f32(secs))
+}
+
+/// Истекло ли окно начала команды: пора вернуться в режим активации.
+///
+/// `now` передаётся снаружи — проверка обязана тестироваться без ожидания
+/// реальных секунд.
+fn command_start_expired(
+    deadline: Option<Instant>,
+    now: Instant,
+    has_speech_started: bool,
+) -> bool {
+    match deadline {
+        Some(dl) => !has_speech_started && now >= dl,
+        None => false,
+    }
+}
+
 /// Фразы-триггеры детерминированного пути к агенту зрения.
 const SCREEN_QUESTION_PATTERNS: &[&str] = &[
     "что на экране",
@@ -1641,7 +1729,7 @@ fn resume_topic(spoken: &str, h: &EngineHandles) -> Outcome {
         ));
     }
 
-    llm::ask(
+    crate::agent_loop::ask(
         Arc::clone(&h.llm),
         llm::CHAT_SYSTEM_PROMPT,
         prompt,
@@ -1652,6 +1740,47 @@ fn resume_topic(spoken: &str, h: &EngineHandles) -> Outcome {
     );
 
     Outcome::Followup
+}
+
+/// Подготовить голосовую ветку истории: свой буфер, скопированный с общего
+/// контекста, чтобы «а теперь закрой вкладку» продолжало разговор.
+///
+/// Возвращает буфер и индекс, с которого считаются новые ходы: их надо
+/// перенести в общий буфер, иначе интерфейс не покажет диалог.
+fn voice_branch(h: &EngineHandles) -> (Arc<Mutex<Vec<ChatTurn>>>, usize) {
+    let voice = Arc::clone(&h.voice_history);
+    let from = {
+        let mut v = voice.lock().unwrap_or_else(|e| e.into_inner());
+        if v.is_empty() {
+            let shared = h.llm_history.lock().unwrap_or_else(|e| e.into_inner());
+            let tail: Vec<ChatTurn> = shared.iter().rev().take(6).rev().cloned().collect();
+            *v = tail;
+        }
+        v.len()
+    };
+    (voice, from)
+}
+
+/// Перенести новые ходы голосовой ветки в общий буфер: диалог должен быть
+/// виден в интерфейсе, но очистка голосовой ветки его не стирает.
+fn mirror_voice_turns(
+    voice: &Arc<Mutex<Vec<ChatTurn>>>,
+    shared: &Arc<Mutex<Vec<ChatTurn>>>,
+    from: usize,
+) {
+    let turns: Vec<ChatTurn> = {
+        let v = voice.lock().unwrap_or_else(|e| e.into_inner());
+        v.iter().skip(from).cloned().collect()
+    };
+    if turns.is_empty() {
+        return;
+    }
+    let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+    for turn in turns {
+        if s.last() != Some(&turn) {
+            s.push(turn);
+        }
+    }
 }
 
 fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> Outcome {
@@ -1856,6 +1985,9 @@ fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> Outco
         if cmd.action_type == "stop" {
             h.stop_audio_flag.store(true, Ordering::SeqCst);
             h.llm_cancel.store(true, Ordering::SeqCst);
+            // Гасим и запросы, пришедшие из интерфейса: «стоп» должно
+            // останавливать ассистента независимо от того, откуда шёл вопрос.
+            llm::cancel_all();
             // «Стоп» прерывает и автоматизацию экрана: цикл останавливается
             // между действиями, экран больше не трогается.
             crate::auto::request_cancel();
@@ -1941,6 +2073,7 @@ fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> Outco
     if crate::commands::is_silence_request(text) {
         h.stop_audio_flag.store(true, Ordering::SeqCst);
         h.llm_cancel.store(true, Ordering::SeqCst);
+        llm::cancel_all();
         // Останавливаем и автоматизацию экрана: цикл встаёт между действиями.
         crate::auto::request_cancel();
         let _ = h.audio_tx.send(AudioMessage::Stop);
@@ -1951,7 +2084,18 @@ fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> Outco
         return Outcome::Wake;
     }
 
-    let prompt = clean_wakewords_and_prompt(text);
+    // Две формы одной фразы.
+    //
+    // `prompt` — сравнительная: роутер решает по ней, команды ищутся по
+    // ней, кэш сайтов — тоже. Знаки препинания тут только мешают.
+    //
+    // `llm_prompt` — то, как фразу назвал пользователь: e2e-голова
+    // GigaAM-v4 ставит пунктуацию и регистр сама, и модель должна видеть
+    // вопрос именно вопросом. Раньше знаки срезались по дороге, и «Открыть
+    // YouTube?» приходил к модели как «открыть ютуб» — вопрос не отличить
+    // от утверждения.
+    let prompt = clean_prompt_text(text);
+    let llm_prompt = prompt_for_llm(text);
 
     if !prompt.trim().is_empty() {
         // Голый wake word в окне слушания («Джарвис», даже записанный STT как
@@ -1984,10 +2128,67 @@ fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> Outco
             return Outcome::Followup;
         }
 
+        let intent = router::classify(&prompt);
+
+        // Вопрос о Telegram-каналах — это вопрос о постах, а не о вебе.
+        // «Какие последние новости из Telegram-каналов» уходил в поиск и
+        // приносил каталоги каналов (tgstat, list.tg): ответ получался на
+        // другой вопрос — «какие каналы вообще бывают». Теперь ответ — посты
+        // каналов, которые бот видит, а если их нет — честное «не знаю».
+        if intent == router::Intent::Chat
+            && crate::telegram_channels::wants_channel_posts(&prompt)
+        {
+            // Вопрос уходит в модель как есть — со знаками: «Какие
+            // новости?» и «какие новости» — разные реплики.
+            let question = llm_prompt.clone();
+            let audio_tx = h.audio_tx.clone();
+            let events = h.events.clone();
+            let llm = Arc::clone(&h.llm);
+            let (voice, from) = voice_branch(h);
+            let shared = Arc::clone(&h.llm_history);
+            let cancel = Arc::clone(&h.llm_cancel);
+
+            std::thread::spawn(move || {
+                match crate::telegram_channels::gather(&question) {
+                    Some(ctx) => {
+                        println!(
+                            "📰 Каналов: {}, постов: {}",
+                            ctx.channels.len(),
+                            ctx.post_count()
+                        );
+                        let channel_prompt =
+                            crate::telegram_channels::build_prompt(&question, &ctx);
+                        crate::agent_loop::ask(
+                            llm,
+                            llm::CHANNEL_SYSTEM_PROMPT,
+                            channel_prompt,
+                            Arc::clone(&voice),
+                            audio_tx,
+                            events,
+                            cancel,
+                        );
+                    }
+                    None => {
+                        println!("📰 Каналы не нашлись — честный ответ");
+                        llm::speak(
+                            &audio_tx,
+                            &events,
+                            "Не вижу постов из ваших Telegram-каналов: добавьте бота в канал или назовите его.",
+                        );
+                    }
+                }
+                // Ответ voice-ветки показываем в общем буфере: интерфейс
+                // должен видеть диалог, даже если голосовая ветка будет
+                // очищена при следующем пробуждении.
+                mirror_voice_turns(&voice, &shared, from);
+            });
+
+            return Outcome::Followup;
+        }
+
         // Авто-поиск только для обычных вопросов. Команды действия («открой
         // сейчас дипсик») не должны перехватываться, даже если в тексте есть
         // «сейчас», «цена» и т.п.
-        let intent = router::classify(&prompt);
         // Явная просьба «посмотри в интернете» — прямая команда.
         let explicit_web = intent == router::Intent::Chat && router::explicit_web_request(&prompt);
         let fresh_info = intent == router::Intent::Chat
@@ -2033,10 +2234,24 @@ fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> Outco
             return Outcome::Followup;
         }
 
+        // «Прочитай вслух: …» — озвучиваем указанный текст: искать и
+        // открывать тут нечего, а быстрый обработчик статьи озвучивал бы
+        // искажённую фразу пользователя.
+        if intent == router::Intent::Chat
+            && let Some(aloud) = crate::web::read_aloud_target(&prompt)
+        {
+            println!("🗣 Озвучиваю текст по просьбе");
+            llm::speak(&h.audio_tx, &h.events, &aloud);
+            return Outcome::Followup;
+        }
+
         // «Почитай статью про X» / «прочитай по ссылке» — явное чтение вслух.
         // Страница качается секундами, поэтому всё в фоне: поиск топ-статьи,
         // извлечение текста, первый кусок в озвучку; «дальше» продолжает.
+        // «Прочитай на странице, что такое …» — не сюда: там нужен текст
+        // страницы и ответ модели, а не озвучка фразы пользователя.
         if intent == router::Intent::Chat
+            && !crate::web::is_page_read_request(&prompt)
             && let Some(target) = crate::web::read_article_target(&prompt)
         {
             let audio_tx = h.audio_tx.clone();
@@ -2125,48 +2340,82 @@ fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> Outco
             let audio_tx = h.audio_tx.clone();
             let events = h.events.clone();
             let llm = Arc::clone(&h.llm);
-            let history = Arc::clone(&h.llm_history);
+            let (voice, from) = voice_branch(h);
+            let shared = Arc::clone(&h.llm_history);
             let cancel = Arc::clone(&h.llm_cancel);
+            // Исходный вопрос уходит в промпт отдельно от поискового
+            // запроса: запрос — ключевые слова, вопрос — то, на что надо
+            // ответить. Раньше модель видела только запрос и отвечала на
+            // «соседний» вопрос.
+            let question = llm_prompt.clone();
 
-            std::thread::spawn(move || match crate::web::search(&query, 5) {
-                Ok(hits) => {
-                    // Пока искали, пользователь мог сказать новое слово или
-                    // «стоп»: вчерашний курс доллара вслух посреди нового
-                    // разговора звучит как бред.
-                    if !llm::is_current_request(req_id) || cancel.load(Ordering::SeqCst) {
-                        println!("🚫 Поиск устарел — отвечаю молча");
-                        return;
-                    }
-                    match crate::web::build_summary_prompt(&query, &hits) {
-                        Some(web_prompt) => {
-                            llm::ask(
-                                llm,
-                                llm::WEB_SYSTEM_PROMPT,
-                                web_prompt,
-                                history,
-                                audio_tx,
-                                events,
-                                cancel,
-                            );
+            std::thread::spawn(move || {
+                let _ = match crate::web::search(&query, 5) {
+                    Ok(hits) => {
+                        // Пока искали, пользователь мог сказать новое слово
+                        // или «стоп»: вчерашний курс доллара вслух посреди
+                        // нового разговора звучит как бред.
+                        if !llm::is_current_request(req_id) || cancel.load(Ordering::SeqCst) {
+                            println!("🚫 Поиск устарел — отвечаю молча");
+                            return;
                         }
-                        None => {
-                            // Пустая выдача (анти-бот заглушка, блокировка).
-                            // Явная просьба «посмотри в интернете» — честный
-                            // отказ; для авто-фактов честнее ответить своими
-                            // знаниями, чем отказываться на ровном месте.
+                        match crate::web::build_summary_prompt_with_question(
+                            &query, &question, &hits,
+                        ) {
+                            Some(web_prompt) => {
+                                crate::agent_loop::ask(
+                                    llm,
+                                    llm::WEB_SYSTEM_PROMPT,
+                                    web_prompt,
+                                    Arc::clone(&voice),
+                                    audio_tx,
+                                    events,
+                                    cancel,
+                                );
+                            }
+                            None => {
+                                // Пустая выдача (анти-бот заглушка, блокировка).
+                                // Явная просьба «посмотри в интернете» —
+                                // честный отказ; для авто-фактов честнее
+                                // ответить своими знаниями, чем отказываться
+                                // на ровном месте.
+                                if explicit_web {
+                                    println!("🌐 Выдача пуста — честный отказ");
+                                    let _ = events.send(JarvisEvent::Log {
+                                        message: "Поиск не дал результатов — честный отказ".into(),
+                                    });
+                                    llm::speak(&audio_tx, &events, "Не нашёл ответа в интернете.");
+                                } else {
+                                    println!("🌐 Выдача пуста — отвечаю из своих знаний");
+                                    crate::agent_loop::ask(
+                                        llm,
+                                        llm::CHAT_SYSTEM_PROMPT,
+                                        question,
+                                        Arc::clone(&voice),
+                                        audio_tx,
+                                        events,
+                                        cancel,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("⚠️ Веб-поиск не удался: {e}");
+                        if llm::is_current_request(req_id) && !cancel.load(Ordering::SeqCst) {
                             if explicit_web {
-                                println!("🌐 Выдача пуста — честный отказ");
-                                let _ = events.send(JarvisEvent::Log {
-                                    message: "Поиск не дал результатов — честный отказ".into(),
-                                });
-                                llm::speak(&audio_tx, &events, "Не нашёл ответа в интернете.");
+                                llm::speak(
+                                    &audio_tx,
+                                    &events,
+                                    "Интернет не отвечает, не смог найти.",
+                                );
                             } else {
-                                println!("🌐 Выдача пуста — отвечаю из своих знаний");
-                                llm::ask(
+                                println!("🌐 Поиск не удался — отвечаю из своих знаний");
+                                crate::agent_loop::ask(
                                     llm,
                                     llm::CHAT_SYSTEM_PROMPT,
-                                    query,
-                                    history,
+                                    question,
+                                    Arc::clone(&voice),
                                     audio_tx,
                                     events,
                                     cancel,
@@ -2174,26 +2423,11 @@ fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> Outco
                             }
                         }
                     }
-                }
-                Err(e) => {
-                    eprintln!("⚠️ Веб-поиск не удался: {e}");
-                    if llm::is_current_request(req_id) && !cancel.load(Ordering::SeqCst) {
-                        if explicit_web {
-                            llm::speak(&audio_tx, &events, "Интернет не отвечает, не смог найти.");
-                        } else {
-                            println!("🌐 Поиск не удался — отвечаю из своих знаний");
-                            llm::ask(
-                                llm,
-                                llm::CHAT_SYSTEM_PROMPT,
-                                query,
-                                history,
-                                audio_tx,
-                                events,
-                                cancel,
-                            );
-                        }
-                    }
-                }
+                };
+                // Ответ voice-ветки показываем в общем буфере: интерфейс
+                // должен видеть диалог, даже если голосовая ветка будет
+                // очищена при следующем пробуждении.
+                mirror_voice_turns(&voice, &shared, from);
             });
 
             return Outcome::Followup;
@@ -2219,15 +2453,19 @@ fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> Outco
             ));
         }
 
-        llm::ask(
+        // Голос работает со своей веткой истории: её очистка при
+        // пробуждении не задевает транскрипт интерфейса.
+        let (voice, from) = voice_branch(h);
+        crate::agent_loop::ask(
             Arc::clone(&h.llm),
             llm::CHAT_SYSTEM_PROMPT,
-            prompt,
-            Arc::clone(&h.llm_history),
+            llm_prompt,
+            Arc::clone(&voice),
             h.audio_tx.clone(),
             h.events.clone(),
             Arc::clone(&h.llm_cancel),
         );
+        mirror_voice_turns(&voice, &h.llm_history, from);
     } else {
         println!("❓ Команда не найдена: \"{}\"", text);
         let _ = h.events.send(JarvisEvent::CommandNotFound {
@@ -2242,6 +2480,39 @@ fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> Outco
     Outcome::Followup
 }
 
+#[cfg(test)]
+mod command_start_tests {
+    use super::*;
+
+    #[test]
+    fn command_start_window_length() {
+        assert_eq!(
+            command_start_window(3.0),
+            Some(Duration::from_secs(3)),
+            "окно начала команды"
+        );
+        // Ноль, отрицательное и мусор означают «окно выключено».
+        assert_eq!(command_start_window(0.0), None);
+        assert_eq!(command_start_window(-1.0), None);
+        assert_eq!(command_start_window(f32::NAN), None);
+    }
+
+    #[test]
+    fn command_start_expires_only_without_speech() {
+        let now = Instant::now();
+        let past = Some(now - Duration::from_secs(1));
+        let future = Some(now + Duration::from_secs(1));
+
+        // Окно выключено — истекать нечему.
+        assert!(!command_start_expired(None, now, false));
+        // Пользователь не начал говорить — возвращаемся в режим активации.
+        assert!(command_start_expired(past, now, false));
+        // Пользователь заговорил — окно больше не мешает.
+        assert!(!command_start_expired(past, now, true));
+        // Окно ещё не истекло.
+        assert!(!command_start_expired(future, now, false));
+    }
+}
 #[cfg(test)]
 mod vad_tests {
     use super::*;

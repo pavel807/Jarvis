@@ -9,293 +9,6 @@ use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// macOS-разрешение на микрофон (TCC).
-///
-/// При запрете macOS не возвращает ошибку cpal: HAL молча отдаёт тишину —
-/// wake word не срабатывает, индикатор микрофона не горит, интерфейс выглядит
-/// живым. Проверяем статус через AVFoundation, при первом запуске сами
-/// показываем системный запрос, при запрете падаем с внятным сообщением.
-#[cfg(target_os = "macos")]
-mod mic_permission {
-    // Грузим фреймворк в процесс, иначе класса AVCaptureDevice в рантайме нет.
-    #[link(name = "AVFoundation", kind = "framework")]
-    unsafe extern "C" {}
-
-    use block2::RcBlock;
-    use objc2::runtime::{AnyClass, Bool};
-    use objc2_foundation::NSString;
-    use std::ffi::c_void;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    // GCD: системный TCC-диалог надёжно показывается только из главного
-    // потока GUI-приложения — запрос из фонового потока может молча не
-    // появиться (наблюдалось на macOS 26). dispatch живёт в libSystem.
-    unsafe extern "C" {
-        static _dispatch_main_q: u8;
-        fn dispatch_async(queue: *mut c_void, work: *mut c_void);
-    }
-
-    /// AVAuthorizationStatus.
-    const NOT_DETERMINED: isize = 0;
-    const RESTRICTED: isize = 1;
-    const DENIED: isize = 2;
-    const AUTHORIZED: isize = 3;
-
-    /// Запрос уже отправляли: системный диалог показывается один раз,
-    /// дальше только опрашиваем статус.
-    static REQUEST_FIRED: AtomicBool = AtomicBool::new(false);
-
-    fn status() -> Option<isize> {
-        let cls = AnyClass::get(c"AVCaptureDevice")?;
-        // AVMediaTypeAudio — FourCC "soun" в виде NSString.
-        let media = NSString::from_str("soun");
-        Some(unsafe { objc2::msg_send![cls, authorizationStatusForMediaType: &*media] })
-    }
-
-    /// Показывает системный диалог «разрешить доступ к микрофону?».
-    /// Ответ читаем опросом статуса — блок нужен только формально.
-    /// Уходит в главный поток через GCD.
-    fn fire_request() {
-        let Some(cls) = AnyClass::get(c"AVCaptureDevice") else {
-            return;
-        };
-        let media = NSString::from_str("soun");
-        let block = RcBlock::new(move || {
-            let handler = RcBlock::new(|_granted: Bool| {});
-            unsafe {
-                let _: () = objc2::msg_send![
-                    cls,
-                    requestAccessForMediaType: &*media,
-                    completionHandler: &*handler
-                ];
-            }
-        });
-        unsafe {
-            dispatch_async(
-                std::ptr::addr_of!(_dispatch_main_q) as *mut c_void,
-                &*block as *const _ as *mut c_void,
-            );
-        }
-    }
-
-    /// Шаг конечного автомата доступа: true — доступ есть, false — ждём
-    /// ответа пользователя или запрещено. Вызывается из цикла запуска
-    /// движка; при первом notDetermined показывает системный запрос.
-    pub fn access_step() -> bool {
-        let Some(st) = status() else {
-            return true; // не смогли определить — не блокируем запуск
-        };
-        match st {
-            AUTHORIZED => true,
-            NOT_DETERMINED => {
-                if !REQUEST_FIRED.swap(true, Ordering::SeqCst) {
-                    fire_request();
-                }
-                false
-            }
-            DENIED | RESTRICTED => false,
-            _ => false, // новые значения статуса трактует консервативно
-        }
-    }
-
-    /// Для диагностики: true — authorized, false — denied или ждём ответа,
-    /// None — статус не определился.
-    pub fn authorized() -> Option<bool> {
-        status().map(|st| st == AUTHORIZED)
-    }
-
-    /// Статус строкой для UI: authorized | denied | pending | unknown.
-    pub fn status_str() -> &'static str {
-        match status() {
-            Some(AUTHORIZED) => "authorized",
-            Some(NOT_DETERMINED) => "pending",
-            Some(DENIED | RESTRICTED) => "denied",
-            _ => "unknown",
-        }
-    }
-
-    /// Повторный запрос из Настроек: не завязан на REQUEST_FIRED, поэтому
-    /// показывает системный диалог снова, если статус notDetermined.
-    /// После отказа macOS диалог не показывает — вернётся "denied",
-    /// и вызывающий откроет Системные настройки.
-    pub fn request_access() -> &'static str {
-        if status() == Some(NOT_DETERMINED) {
-            fire_request();
-            "pending"
-        } else {
-            status_str()
-        }
-    }
-}
-
-/// Гейт перед открытием входного потока: при явном запрете — ошибка с
-/// инструкцией, а не тишина в канале.
-#[cfg(target_os = "macos")]
-fn ensure_mic_permission() -> Result<()> {
-    match mic_permission::authorized() {
-        Some(true) => Ok(()),
-        Some(false) => bail!(
-            "Нет доступа к микрофону — macOS запрещает запись. Открой Системные настройки → \
-             Конфиденциальность и безопасность → Микрофон, включи Jarvis (или свой терминал), \
-             затем перезапусти приложение."
-        ),
-        None => Ok(()),
-    }
-}
-
-/// Шаг автомата доступа к микрофону для цикла запуска движка: true —
-/// доступ есть, false — ждём ответа пользователя (системный запрос
-/// показан) или запрещено.
-#[cfg(target_os = "macos")]
-pub fn mic_access_step() -> bool {
-    mic_permission::access_step()
-}
-
-/// Текущий статус доступа к микрофону: Some(true) — разрешён,
-/// Some(false) — запрещён или ждём ответа, None — не удалось определить.
-/// Публичный для диагностики (пример mic_check).
-#[cfg(target_os = "macos")]
-pub fn mic_authorized() -> Option<bool> {
-    mic_permission::authorized()
-}
-
-/// Статус доступа для UI настроек: "authorized" | "denied" | "pending" |
-/// "unknown" (pending — системный запрос показан и не отвечен).
-#[cfg(target_os = "macos")]
-pub fn mic_status() -> &'static str {
-    mic_permission::status_str()
-}
-
-/// Повторный запрос доступа из Настроек. При notDetermined показывает
-/// системный диалог снова; после отказа macOS диалог уже не показывает —
-/// вызывающий открывает Системные настройки.
-#[cfg(target_os = "macos")]
-pub fn mic_request_access() -> &'static str {
-    mic_permission::request_access()
-}
-
-/// iOS: аудио-сессия (AVAudioSession) и разрешение на микрофон.
-///
-/// На iPhone cpal-стрим без активной сессии открывается, но маршрут система
-/// не выдаёт: запись молчит, вывод не слышен. Перед входным и выходным
-/// потоком выставляем категорию PlayAndRecord (динамик вместо телефонного
-/// наушника, Bluetooth-гарнитуры разрешены) и активируем сессию.
-#[cfg(target_os = "ios")]
-mod ios_session {
-    #![allow(deprecated)] // recordPermission устарел в пользу AVAudioApplication (iOS 17+);
-    // старый путь работает на всех поддерживаемых версиях iOS, а не только свежих.
-
-    use anyhow::{Context, Result, bail};
-    use objc2::rc::Retained;
-    use objc2::runtime::Bool;
-    use objc2_avf_audio::{
-        AVAudioSession, AVAudioSessionCategoryOptions, AVAudioSessionRecordPermission,
-    };
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    /// Запрос уже отправляли: системный диалог показывается один раз,
-    /// дальше только опрашиваем статус.
-    static REQUEST_FIRED: AtomicBool = AtomicBool::new(false);
-
-    fn session() -> Retained<AVAudioSession> {
-        unsafe { AVAudioSession::sharedInstance() }
-    }
-
-    /// Активирует сессию: запись + воспроизведение, вывод на динамик.
-    /// Повторные вызовы безопасны — setCategory/setActive идемпотентны.
-    pub fn activate() -> Result<()> {
-        let session = session();
-        unsafe {
-            let Some(category) = objc2_avf_audio::AVAudioSessionCategoryPlayAndRecord else {
-                bail!("категория PlayAndRecord недоступна в этой версии iOS");
-            };
-            session
-                .setCategory_withOptions_error(
-                    &category,
-                    AVAudioSessionCategoryOptions::DefaultToSpeaker
-                        | AVAudioSessionCategoryOptions::AllowBluetoothHFP,
-                )
-                .context("не задать категорию аудио-сессии")?;
-            session
-                .setActive_error(true)
-                .context("не активировать аудио-сессию")?;
-        }
-        Ok(())
-    }
-
-    /// Статус разрешения на микрофон: "authorized" | "denied" | "pending" |
-    /// "unknown" (pending — системный запрос ещё не отвечен).
-    pub fn status_str() -> &'static str {
-        let permission = unsafe { session().recordPermission() };
-        match permission {
-            AVAudioSessionRecordPermission::Granted => "authorized",
-            AVAudioSessionRecordPermission::Undetermined => "pending",
-            AVAudioSessionRecordPermission::Denied => "denied",
-            _ => "unknown",
-        }
-    }
-
-    /// Показывает системный диалог «Разрешить Jarvis доступ к микрофону?»,
-    /// если статус ещё не определён. Ответ приходит асинхронно — вызывающий
-    /// опрашивает [`status_str`], как на macOS.
-    pub fn request() -> &'static str {
-        if unsafe { session().recordPermission() } == AVAudioSessionRecordPermission::Undetermined
-            && !REQUEST_FIRED.swap(true, Ordering::SeqCst)
-        {
-            let session = session();
-            let block = block2::RcBlock::new(|_granted: Bool| {
-                // Ответ читаем опросом статуса — здесь делать нечего.
-            });
-            unsafe { session.requestRecordPermission(&block) };
-        }
-        status_str()
-    }
-}
-
-/// Статус доступа к микрофону для UI: "authorized" | "denied" | "pending".
-#[cfg(target_os = "ios")]
-pub fn mic_status() -> &'static str {
-    ios_session::status_str()
-}
-
-/// Запрос доступа к микрофону (системный диалог iOS). После отказа iOS
-/// диалог не показывает — вернётся "denied", вызывающий откроет Настройки.
-#[cfg(target_os = "ios")]
-pub fn mic_request_access() -> &'static str {
-    ios_session::request()
-}
-
-/// На Linux системного диалога доступа нет: «разрешён» = есть устройство
-/// ввода. Запрос доступа — та же проверка: спрашивать нечего, кроме
-/// наличия самого микрофона.
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
-pub fn mic_status() -> &'static str {
-    mic_probe()
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
-pub fn mic_request_access() -> &'static str {
-    mic_probe()
-}
-
-/// Есть ли микрофон: pactl (PipeWire/PulseAudio), исключая источники
-/// `.monitor` — это петля вывода, а не вход. Отсутствие pactl — «не
-/// удалось определить», не ложное «разрешён».
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
-fn mic_probe() -> &'static str {
-    let Ok(out) = std::process::Command::new("sh")
-        .arg("-c")
-        .arg("pactl list sources short 2>/dev/null")
-        .output()
-    else {
-        return "unknown";
-    };
-    let has_mic = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .any(|l| !l.trim().is_empty() && !l.contains(".monitor"));
-    if has_mic { "authorized" } else { "unknown" }
-}
-
 pub fn calculate_rms(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return 0.0;
@@ -482,18 +195,18 @@ pub fn spawn_stream(tx: SyncSender<Vec<f32>>) -> Result<(cpal::Stream, usize)> {
     println!("🔍 Поиск аудиоустройств...");
 
     #[cfg(target_os = "macos")]
-    ensure_mic_permission()?;
+    crate::mic_access::ensure_permission()?;
     // iOS: при явном запрете — честная ошибка (система отдала бы тишину),
     // затем активация сессии без неё cpal-стрим не получает маршрут.
     #[cfg(target_os = "ios")]
     {
-        if ios_session::status_str() == "denied" {
+        if crate::mic_access::session_status() == "denied" {
             bail!(
                 "Нет доступа к микрофону — iOS запрещает запись. Открой Настройки → \
                  Jarvis → Микрофон и включи доступ, затем вернись в приложение."
             );
         }
-        ios_session::activate().context("аудио-сессия iOS не активировалась")?;
+        crate::mic_access::activate_session().context("аудио-сессия iOS не активировалась")?;
     }
 
     let host = cpal::default_host();
@@ -695,7 +408,7 @@ impl OutputPlayer {
     pub fn new() -> Result<Self> {
         // iOS: без активной сессии выходной стрим не играет (маршрут не выдан).
         #[cfg(target_os = "ios")]
-        ios_session::activate().context("аудио-сессия iOS не активировалась")?;
+        crate::mic_access::activate_session().context("аудио-сессия iOS не активировалась")?;
 
         let host = cpal::default_host();
         let device = host

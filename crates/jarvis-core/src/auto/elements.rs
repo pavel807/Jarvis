@@ -13,6 +13,8 @@
 //! Один и тот же матч работает для macOS (Accessibility) и Linux (AT-SPI):
 //! платформенный слой отдаёт элементы, решение принимает здесь.
 
+use anyhow::{Result, anyhow};
+
 use crate::platform::ru_stem;
 
 /// Элемент интерфейса, прочитанный из дерева доступности.
@@ -60,14 +62,22 @@ impl Element {
             self.value.clone(),
         ]
     }
+
+    /// Пометить элемент приложением, которому он принадлежит.
+    pub fn set_app(&mut self, app: &str) {
+        self.app = app.to_string();
+    }
 }
 
 /// Снимок экрана: приложение, окно и плоский список элементов.
+///
+/// Поля закрыты: снимок — это данные одного снимка, и решать по нему
+/// должен сам снимок, а не кто угодно снаружи.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ScreenSnapshot {
-    pub app: String,
-    pub window: String,
-    pub elements: Vec<Element>,
+    app: String,
+    window: String,
+    elements: Vec<Element>,
 }
 
 impl ScreenSnapshot {
@@ -79,9 +89,90 @@ impl ScreenSnapshot {
         }
     }
 
+    /// Приложение, из которого снят экран.
+    pub fn app(&self) -> &str {
+        &self.app
+    }
+
+    /// Окно, из которого снят экран.
+    pub fn window(&self) -> &str {
+        &self.window
+    }
+
+    /// Элементы снимка — для обхода и подсчёта.
+    pub fn elements(&self) -> impl Iterator<Item = &Element> {
+        self.elements.iter()
+    }
+
     /// Элемент по номеру из снимка.
     pub fn by_id(&self, id: usize) -> Option<&Element> {
         self.elements.iter().find(|e| e.id == id)
+    }
+
+    /// Пометить снимок и все его элементы именем приложения.
+    ///
+    /// Приложение знает все свои элементы: снимок, собранный одним
+    /// приложением, иначе оказался бы с элементами чужого.
+    pub fn stamp_app(&mut self, app: &str) {
+        self.app = app.to_string();
+        for element in self.elements.iter_mut() {
+            element.set_app(app);
+        }
+    }
+
+    /// Выбрать элемент по роли и имени: сначала точное имя, потом нечёткое.
+    pub fn pick(&self, role: &str, name: &str, window: Option<&str>) -> Result<Element> {
+        let mut candidates: Vec<&Element> = self
+            .elements
+            .iter()
+            .filter(|el| el.role == role)
+            .filter(|el| match window {
+                Some(w) if !w.trim().is_empty() => el.window.to_string() == w.trim(),
+                _ => true,
+            })
+            .collect();
+        // Роль может прийти словом на русском — тогда роль элемента не совпадёт.
+        if candidates.is_empty() {
+            candidates = self
+                .elements
+                .iter()
+                .filter(|el| match window {
+                    Some(w) if !w.trim().is_empty() => el.window.to_string() == w.trim(),
+                    _ => true,
+                })
+                .collect();
+        }
+        let want = strip_role_words(name);
+        let want = if want.trim().is_empty() {
+            name
+        } else {
+            want.as_str()
+        };
+        let mut scored: Vec<(u32, &Element)> = candidates
+            .iter()
+            .map(|el| (score_element(el, want), *el))
+            .filter(|(score, _)| *score > 0)
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.id.cmp(&b.1.id)));
+        match scored.first() {
+            Some((score, el)) if *score >= 50 => Ok((*el).clone()),
+            Some(_) | None => {
+                // Не нашли — показываем, что есть, чтобы модель выбрала другое имя.
+                let names: Vec<String> = candidates
+                    .iter()
+                    .take(8)
+                    .map(|el| format!("{} «{}»", el.role, el.label()))
+                    .collect();
+                Err(anyhow!(
+                    "элемент «{name}» не найден. Похожее на экране: {}",
+                    if names.is_empty() {
+                        "ничего похожего нет".to_string()
+                    } else {
+                        names.join(", ")
+                    }
+                ))
+            }
+        }
     }
 
     /// Текст для модели: элементы с номерами, чтобы кликать по номеру.
@@ -407,9 +498,12 @@ pub fn same_address(a: &Element, b: &Element) -> bool {
 ///
 /// Нужен, чтобы после снимка экрана найти *тот самый* элемент: у дерева нет
 /// устойчивых идентификаторов, но есть порядок обхода — он и есть адрес.
-pub fn occurrence_of(elements: &[Element], target: &Element) -> u32 {
+pub fn occurrence_of<'a>(
+    elements: impl IntoIterator<Item = &'a Element>,
+    target: &Element,
+) -> u32 {
     elements
-        .iter()
+        .into_iter()
         .filter(|e| same_address(e, target))
         .position(|e| e.id == target.id)
         .unwrap_or(0) as u32

@@ -124,6 +124,16 @@ pub enum LayerType {
 }
 
 impl Qwen35Config {
+    /// Тип слоя по номеру.
+    pub fn layer_type(&self, index: usize) -> LayerType {
+        self.layer_types[index]
+    }
+
+    /// Сколько слоёв такого типа.
+    pub fn count_layers(&self, kind: LayerType) -> usize {
+        self.layer_types.iter().filter(|t| **t == kind).count()
+    }
+
     pub fn parse(json: &str) -> Result<Self> {
         let raw: RawConfig = serde_json::from_str(json)
             .context("config.json: ожидалась секция text_config (qwen3_5)")?;
@@ -697,7 +707,7 @@ impl Qwen35Model {
                 .tensor::<1>(&format!("{prefix}.post_attention_layernorm.weight"), device)
                 .with_context(|| format!("Слой {i}: post_attention_layernorm"))?;
 
-            let kind = match cfg.layer_types[i] {
+            let kind = match cfg.layer_type(i) {
                 LayerType::LinearAttention => {
                     let key_dim = cfg.linear_num_heads * cfg.linear_head_k_dim;
                     let value_dim = cfg.linear_num_heads * cfg.linear_head_v_dim;
@@ -873,14 +883,8 @@ impl Qwen35Model {
             "✅ Qwen3.5-0.8B загружена за {:.1?} ({} слоёв: {} delta-net + {} attention, vocab={})",
             started.elapsed(),
             cfg.num_hidden_layers,
-            cfg.layer_types
-                .iter()
-                .filter(|t| **t == LayerType::LinearAttention)
-                .count(),
-            cfg.layer_types
-                .iter()
-                .filter(|t| **t == LayerType::FullAttention)
-                .count(),
+            cfg.count_layers(LayerType::LinearAttention),
+            cfg.count_layers(LayerType::FullAttention),
             cfg.vocab_size,
         );
 
@@ -895,8 +899,12 @@ impl Qwen35Model {
         })
     }
 
-    pub fn device(&self) -> &Device {
-        &self.device
+    /// Устройство, на котором считает модель.
+    ///
+    /// Копией, а не ссылкой: устройство — часть состояния модели, и
+    /// вызывающий не должен получить на него указатель.
+    pub fn device(&self) -> Device {
+        self.device.clone()
     }
 
     pub fn rope_len(&self) -> usize {

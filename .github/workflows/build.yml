@@ -32,10 +32,11 @@ on:
 
 env:
   # Минимальная версия audio.cpp: GigaAM-v4 и стриминг OmniVoice нужны
-  # с v0.9.7. Саму версию каждый job определяет сам (tools/audiocpp_version.sh
+  # с v0.9.7, потоковое распознавание GigaAM-v4 — с v0.9.8. Саму версию
+  # каждый job определяет сам (tools/audiocpp_version.sh
   # берёт последний релизный тег) — версия в коде не зашита, новый релиз
   # audio.cpp подхватывается автоматически.
-  AUDIOCPP_MIN_VERSION: v0.9.7
+  AUDIOCPP_MIN_VERSION: v0.9.8
 
 jobs:
   linux-x64:
@@ -45,6 +46,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
       - uses: dtolnay/rust-toolchain@stable
       - name: Версия audio.cpp
         run: |
@@ -76,45 +80,43 @@ jobs:
           echo "$HOME/slang/bin" >> "$GITHUB_PATH"
       - name: Системные библиотеки
         # Ровно тот набор, который раньше ставился в Docker-образ:
-        # ALSA и OpenSSL — для аудио и TLS, X11/wayland/xkbcommon/fontconfig —
-        # для окна GPUI, libclang — для bindgen в shader-slang-sys.
+        # ALSA и OpenSSL — для аудио и TLS, WebKit — для окна Tauri,
+        # libclang — для bindgen в shader-slang-sys.
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config clang libclang-dev libssl-dev libasound2-dev \
-            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
-            libxcb1-dev libfontconfig-dev
-      - name: Build (native, GUI + CLI)
+            libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - name: Build (native, CLI)
         env:
           AUDIOCPP_LIB_DIR: ${{ github.workspace }}/out/audiocpp
-        run: cargo build --release -p jarvis -p jarvis-cli
+        run: cargo build --release -p jarvis-cli
       - name: Payload (ассеты интерфейса для первого запуска)
         # Приложение распаковывает этот архив в JARVIS_HOME при старте:
-        # звуки, иконки, 3D-модель реактора, команды. Без него окно
-        # открылось бы пустым.
+        # звуки, иконки, команды. Без него окно открылось бы пустым.
+        # Payload — вход бандла Tauri: ресурсы из tauri.conf.json должны
+        # существовать до начала сборки, иначе она падает.
         run: bash scripts/make_payload.sh
+      - name: Сборка окна (Tauri)
+        # Окно собирает сам Tauri: фронтенд (bun) + оболочка (Rust).
+        # Без --no-bundle не нужен: в Linux архив кладём бинарник.
+        env:
+          AUDIOCPP_LIB_DIR: ${{ github.workspace }}/out/audiocpp
+        run: |
+          cd app
+          bun install --frozen-lockfile
+          bun run tauri build --no-bundle
       - name: Bundle
         run: |
           mkdir -p out/linux-x64
           mkdir -p out/linux-x64/payload
           cp payload/jarvis-data.tar.gz out/linux-x64/payload/
-          cp target/release/jarvis out/linux-x64/
+          # Окно — бинарник Tauri-оболочки; имя в архиве прежнее.
+          cp target/release/jarvis-app out/linux-x64/jarvis
           cp target/release/jarvis-cli out/linux-x64/
           # Библиотека audio.cpp: имя может быть версионным
           # (libaudiocpp.so.0.1.0), поэтому берём всё, что нашлось.
           find out/audiocpp -name 'libaudiocpp*.so*' -exec cp -P {} out/linux-x64/ \;
-          # Системные библиотеки GPUI — свои копии рядом с бинарником
-          # (rpath $ORIGIN): сборка работает без установки пакетов.
-          # Системные libc/libstdc++ не копируем: они у пользователя свои.
-          ldd target/release/jarvis \
-            | awk '{for (i=1;i<=NF;i++) if ($i ~ /^\//) print $i}' | sort -u \
-            | while read -r so; do
-                case "$(basename "$so")" in
-                  libc.so*|libm.so*|libpthread.so*|libdl.so*|librt.so*|ld-linux*|\
-                  libgcc_s.so*|libstdc++.so*|libresolv.so*) continue ;;
-                esac
-                cp -L "$so" out/linux-x64/ 2>/dev/null || true
-              done
           ls -la out/linux-x64 | head -40
       - name: Проверка состава архива
         run: |
@@ -158,6 +160,9 @@ jobs:
       CXXFLAGS: /MT
     steps:
       - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
@@ -215,16 +220,24 @@ jobs:
       - name: Build (native, MSVC)
         env:
           AUDIOCPP_LIB_DIR: ${{ github.workspace }}\out\audiocpp
-        # jarvis — GUI (gpui-kit), jarvis-cli — headless-режим. В релизный
-        # архив должны попасть оба: раньше собирался только CLI, и на Windows
-        # пользователь видел терминал вместо окна.
-        run: cargo build --release --target x86_64-pc-windows-msvc -p jarvis -p jarvis-cli
+        # jarvis-cli — headless-режим; окно собирает Tauri отдельным шагом.
+        run: cargo build --release --target x86_64-pc-windows-msvc -p jarvis-cli
       - name: Payload (ассеты интерфейса для первого запуска)
         # Приложение распаковывает этот архив в JARVIS_HOME при старте:
-        # звуки, иконки, 3D-модель реактора, команды. Без него окно
-        # открылось бы пустым. Скрипт на bash — в windows-latest он есть.
+        # звуки, иконки, команды. Без него окно открылось бы пустым.
+        # Payload — вход бандла Tauri: ресурсы из tauri.conf.json должны
+        # существовать до начала сборки. Скрипт на bash — в windows-latest
+        # он есть.
         shell: bash
         run: bash scripts/make_payload.sh
+      - name: Сборка окна (Tauri)
+        # Окно собирает сам Tauri: фронтенд (bun) + оболочка (Rust).
+        env:
+          AUDIOCPP_LIB_DIR: ${{ github.workspace }}\out\audiocpp
+        run: |
+          cd app
+          bun install --frozen-lockfile
+          bun run tauri build --no-bundle
       - name: Проверка совместимости audio.cpp
         shell: pwsh
         env:
@@ -241,7 +254,8 @@ jobs:
           New-Item -ItemType Directory -Force -Path out\windows-x64 | Out-Null
           New-Item -ItemType Directory -Force -Path out\windows-x64\payload | Out-Null
           Copy-Item payload\jarvis-data.tar.gz out\windows-x64\payload\
-          Copy-Item target\x86_64-pc-windows-msvc\release\jarvis.exe out\windows-x64\
+          # Окно — бинарник Tauri-оболочки; имя в архиве прежнее.
+          Copy-Item target\x86_64-pc-windows-msvc\release\jarvis-app.exe out\windows-x64\jarvis.exe
           Copy-Item target\x86_64-pc-windows-msvc\release\jarvis-cli.exe out\windows-x64\
           # Библиотека audio.cpp и её зависимости (ggml-*.dll, рантайм MSVC) —
           # рядом с exe: загрузчик ищет их в каталоге приложения.
@@ -273,6 +287,9 @@ jobs:
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
       - uses: dtolnay/rust-toolchain@stable
       - name: Версия audio.cpp
         # Последний релизный тег: версия в коде не зашита, новый релиз
@@ -297,24 +314,37 @@ jobs:
         # его в текущем (корневом) пакете не находит.
         env:
           AUDIOCPP_LIB_DIR: ${{ github.workspace }}/out/audiocpp
-        run: cargo build --release -p jarvis -p jarvis-cli
+        run: cargo build --release -p jarvis-cli
         # build.rs сам скачает prebuilt-библиотеку audio.cpp (macos-arm64-metal).
+      - name: Payload (ассеты интерфейса для первого запуска)
+        # Внутри архива — ассеты, звуки, иконки, commands.toml и пример
+        # настроек. Приложение распаковывает их в JARVIS_HOME при старте,
+        # поэтому скачанный .app сразу открывается с готовым интерфейсом.
+        # Payload — вход бандла Tauri: ресурсы из tauri.conf.json должны
+        # существовать до начала сборки.
+        run: bash scripts/make_payload.sh
+      - name: Сборка окна (Tauri)
+        # Tauri собирает .app сам: фронтенд (bun) + оболочка (Rust). Payload и
+        # библиотеку audio.cpp в бандл кладёт хук beforeBundleCommand.
+        env:
+          AUDIOCPP_LIB_DIR: ${{ github.workspace }}/out/audiocpp
+        run: |
+          cd app
+          bun install --frozen-lockfile
+          bun run tauri build --bundles app
       - name: Проверка совместимости audio.cpp
         # Библиотека загружается и отдаёт тот ABI, на котором написан FFI.
         # Несовместимая сборка audio.cpp падает здесь, а не у пользователя.
         env:
           AUDIOCPP_LIB_DIR: ${{ github.workspace }}/out/audiocpp
         run: cargo test -p jarvis-core --test audiocpp_compat -- --nocapture
-      - name: Payload (ассеты интерфейса для первого запуска)
-        # Внутри архива — ассеты, звуки, иконки, commands.toml и пример
-        # настроек. Приложение распаковывает их в JARVIS_HOME при старте,
-        # поэтому скачанный .app сразу открывается с готовым интерфейсом.
-        run: bash scripts/make_payload.sh
       - name: Сборка Jarvis.app
-        # Тот же скрипт, что и локально: бинарник + Info.plist + иконка +
-        # библиотека audio.cpp + payload. Отдельный .app нужен, чтобы при
-        # запуске из Finder не появлялось окно Терминала.
-        run: bash scripts/make_macos_app.sh out/macos-arm64
+        # Tauri уже собрал .app — переносим его в каталог релиза. Отдельный
+        # .app нужен, чтобы при запуске из Finder не появлялось окно
+        # Терминала.
+        run: |
+          mkdir -p out/macos-arm64
+          cp -R target/release/bundle/macos/Jarvis.app out/macos-arm64/
       - name: Ad-hoc подпись
         # Без нотаризации Gatekeeper всё равно спросит, но ad-hoc подпись
         # убирает сообщение «приложение повреждено» и даёт нормальный

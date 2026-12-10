@@ -9,8 +9,16 @@
 //! # плагин: уведомление
 //! # описание: показывает системное уведомление с заданным текстом
 //! # аргументы: текст
+//! # capabilities: fs.read:нет, fs.write:нет, net:нет, shell:нет
 //! ```
 //! Строка `SAY: …` на stdout плагина — то, что Джарвис озвучит.
+//!
+//! МАНИФЕСТ ВОЗМОЖНОСТЕЙ: плагин — исполняемый чужой код, поэтому он
+//! получает ровно то, что объявил в шапке (и то, что разрешил владелец),
+//! а не права всей машины. Без строки `capabilities` плагин работает в
+//! безопасном минимуме — ни одной возможности. Объявление `shell`, `net`
+//! или записи куда угодно поднимает риск инструмента и упирается в гейт
+//! команд терминала: тот же тумблер, что и у модели.
 
 use crate::agent::ToolSpec;
 use crate::paths;
@@ -33,6 +41,9 @@ pub struct Plugin {
     pub binary: PathBuf,
     /// Ошибка компиляции: плагин сломан — модель об этом честно предупреждена.
     pub error: Option<String>,
+    /// Возможности, объявленные плагином в шапке: он получает ровно их
+    /// (и то, что разрешил владелец), а не права всей машины.
+    pub capabilities: Capabilities,
 }
 
 /// Префикс инструмента плагина в реестре.
@@ -71,6 +82,299 @@ pub fn dirs_for_prompt() -> String {
 /// сохраняется — модель вызывает ровно то, что видит в промпте.
 fn tool_name(name: &str) -> String {
     format!("{TOOL_PREFIX}{}", name.trim().replace(' ', "_"))
+}
+
+/// Возможности, объявленные плагином в шапке.
+///
+/// Плагин — исполняемый чужой код. Модель разрешений не должна быть шире
+/// того, что дал пользователь: плагин получает ровно то, что объявил сам
+/// (и то, что разрешил владелец), а не всё, что есть на машине. Пустой
+/// список — безопасный минимум: плагин работает, но не получает ни файла,
+/// ни сети, ни оболочки.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Capabilities {
+    /// Откуда плагину разрешено читать.
+    pub fs_read: Vec<PathBuf>,
+    /// Читать откуда угодно (`fs.read:да`).
+    pub fs_read_all: bool,
+    /// Куда плагину разрешено писать.
+    pub fs_write: Vec<PathBuf>,
+    /// Писать куда угодно (`fs.write:да`).
+    pub fs_write_all: bool,
+    /// Сетевой доступ (`net:да`).
+    pub net: bool,
+    /// Команды оболочки (`shell:да`).
+    pub shell: bool,
+    /// Почему возможностей нет: манифест не объявлен или не разобран.
+    pub note: Option<String>,
+}
+
+impl Capabilities {
+    /// Ни одной возможности — безопасный минимум.
+    pub fn is_empty(&self) -> bool {
+        self.fs_read.is_empty()
+            && !self.fs_read_all
+            && self.fs_write.is_empty()
+            && !self.fs_write_all
+            && !self.net
+            && !self.shell
+    }
+
+    /// Нужен ли гейт команд терминала: оболочка или запись куда угодно —
+    /// это ровно то, что владелец закрывает тумблером.
+    pub fn requires_shell_gate(&self) -> bool {
+        self.shell || self.fs_write_all
+    }
+
+    /// Есть ли у плагина побочные эффекты, которых код выхода не доказывает.
+    pub fn has_side_effects(&self) -> bool {
+        self.shell || self.net || self.fs_write_all || !self.fs_write.is_empty()
+    }
+
+    /// Выданные возможности списком имён — так их понимает прелюдия Spark
+    /// (`shell`, `net`, `fs.read:/путь`).
+    pub fn granted(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.shell {
+            out.push("shell".to_string());
+        }
+        if self.net {
+            out.push("net".to_string());
+        }
+        for p in &self.fs_read {
+            out.push(format!("fs.read:{}", p.display()));
+        }
+        if self.fs_read_all {
+            out.push("fs.read:*".to_string());
+        }
+        for p in &self.fs_write {
+            out.push(format!("fs.write:{}", p.display()));
+        }
+        if self.fs_write_all {
+            out.push("fs.write:*".to_string());
+        }
+        out
+    }
+
+    /// Короткое описание для промпта и диагностики.
+    pub fn describe(&self) -> String {
+        if self.is_empty() {
+            return "без возможностей".to_string();
+        }
+        self.granted().join(", ")
+    }
+}
+
+/// Имя переменной окружения, через которую исполнитель выдаёт плагину
+/// разрешённые возможности. Окружение бинарника и так очищается до белого
+/// списка, поэтому подделать переменную извне нельзя.
+pub const CAPS_ENV: &str = "JARVIS_PLUGIN_CAPS";
+
+/// Значение возможности в манифесте: «нет», «да» (вся ФС) или путь.
+enum Grant {
+    No,
+    All,
+    Path(PathBuf),
+}
+
+/// Разобрать манифест возможностей из шапки плагина.
+///
+/// Строка шапки:
+/// ```text
+/// # capabilities: fs.read:~/Downloads, fs.write:нет, net:нет, shell:нет
+/// ```
+/// Значения — «да»/«нет» (ещё yes/no/true/false), а для `fs.read`/`fs.write`
+/// вместо «да» можно указать путь: `~` разворачивается в домашний каталог.
+///
+/// Три исхода, и все три честные:
+/// - манифеста нет — плагин получает безопасный минимум (ни одной
+///   возможности) и работает;
+/// - манифест есть, но разобрать его нельзя (мусор в значении) —
+///   возможностей не выдаётся, плагин работает в минимуме;
+/// - в манифесте неизвестная возможность — отказ: непонятно, что именно
+///   плагин просит, а молча превращать это в «разрешено» нельзя.
+pub fn parse_capabilities(source: &str) -> Result<Capabilities, String> {
+    let Some(raw) = capabilities_line(source) else {
+        return Ok(Capabilities {
+            note: Some("манифест возможностей не объявлен".into()),
+            ..Default::default()
+        });
+    };
+    let mut caps = Capabilities::default();
+    for item in raw.split(',') {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = item.split_once(':') else {
+            return Ok(unparsed("элемент без значения"));
+        };
+        let name = name.trim();
+        let value = value.trim();
+        match name {
+            "fs.read" => match grant_of(value) {
+                Some(Grant::No) => {}
+                Some(Grant::All) => caps.fs_read_all = true,
+                Some(Grant::Path(p)) => caps.fs_read.push(p),
+                None => return Ok(unparsed("значение fs.read")),
+            },
+            "fs.write" => match grant_of(value) {
+                Some(Grant::No) => {}
+                Some(Grant::All) => caps.fs_write_all = true,
+                Some(Grant::Path(p)) => caps.fs_write.push(p),
+                None => return Ok(unparsed("значение fs.write")),
+            },
+            "net" => match truthy(value) {
+                Some(v) => caps.net = v,
+                None => return Ok(unparsed("значение net")),
+            },
+            "shell" => match truthy(value) {
+                Some(v) => caps.shell = v,
+                None => return Ok(unparsed("значение shell")),
+            },
+            other => {
+                return Err(format!(
+                    "неизвестная возможность «{other}» (допустимы: fs.read, fs.write, net, shell)"
+                ));
+            }
+        }
+    }
+    Ok(caps)
+}
+
+/// Манифест без выданных возможностей: плагин работает, но ничего не получает.
+fn unparsed(reason: &str) -> Capabilities {
+    Capabilities {
+        note: Some(format!("манифест не разобран ({reason}) — возможности не выданы")),
+        ..Default::default()
+    }
+}
+
+/// «да»/«нет» в любой форме.
+fn truthy(value: &str) -> Option<bool> {
+    match value.trim().to_lowercase().as_str() {
+        "нет" | "no" | "false" | "0" | "off" | "-" => Some(false),
+        "да" | "yes" | "true" | "1" | "on" => Some(true),
+        _ => None,
+    }
+}
+
+/// Значение возможности: нет / да / конкретный путь.
+fn grant_of(value: &str) -> Option<Grant> {
+    match truthy(value) {
+        Some(false) => Some(Grant::No),
+        Some(true) => Some(Grant::All),
+        None if value.trim().is_empty() => None,
+        None => Some(Grant::Path(expand_home(value.trim()))),
+    }
+}
+
+/// Развернуть `~` в домашний каталог: пути в манифесте пишутся руками.
+fn expand_home(path: &str) -> PathBuf {
+    if path == "~" {
+        return home_dir().unwrap_or_else(|| PathBuf::from(path));
+    }
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Some(home) = home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(path)
+}
+
+/// Домашний каталог пользователя (для разворачивания `~`).
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
+/// Строка шапки с манифестом возможностей.
+fn capabilities_line(source: &str) -> Option<String> {
+    for line in source.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some(comment) = line.strip_prefix('#') else {
+            break; // шапка закончилась — пошёл код
+        };
+        let comment = comment.trim();
+        for key in ["capabilities", "возможности", "доступ"] {
+            if let Some(rest) = comment
+                .strip_prefix(key)
+                .and_then(|r| r.strip_prefix(':'))
+            {
+                let v = rest.trim();
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Разрешён ли плагин при текущих настройках владельца: плагину с
+/// оболочкой или записью куда угодно нужен тот же тумблер, что и модели.
+pub fn permitted(caps: &Capabilities, shell_allowed: bool) -> bool {
+    !caps.requires_shell_gate() || shell_allowed
+}
+
+/// Риск инструмента по объявленным возможностям — не «средний на всё».
+fn risk_of(caps: &Capabilities) -> crate::agent::RiskLevel {
+    if caps.shell || caps.net || caps.fs_write_all {
+        crate::agent::RiskLevel::High
+    } else if !caps.fs_write.is_empty() {
+        crate::agent::RiskLevel::Medium
+    } else {
+        crate::agent::RiskLevel::Low
+    }
+}
+
+/// Постусловие: код выхода — весь контракт только там, где нет побочных
+/// эффектов. У плагина, который что-то меняет, выход 0 ничего не доказывает.
+fn postcondition_of(caps: &Capabilities) -> crate::agent::Postcondition {
+    if caps.has_side_effects() {
+        crate::agent::Postcondition::None
+    } else {
+        crate::agent::Postcondition::ExitCode
+    }
+}
+
+/// Переменные окружения, которые плагину действительно нужны.
+pub const ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "TMPDIR"];
+
+/// Очистить окружение: оставить белый список и выданные возможности.
+///
+/// Полное окружение пользователя плагину не нужно, а его утечка — это
+/// утечка ключей и токенов в процесс, который владелец не проверял.
+pub fn scrub_env(source: &[(String, String)], caps: &Capabilities) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for key in ENV_ALLOWLIST {
+        if let Some((_, value)) = source.iter().find(|(k, _)| k == key) {
+            out.push(((*key).to_string(), value.clone()));
+        }
+    }
+    let granted = caps.granted();
+    if !granted.is_empty() {
+        out.push((CAPS_ENV.to_string(), granted.join(";")));
+    }
+    out
+}
+
+/// Окружение текущего процесса — источник для очистки.
+fn parent_env() -> Vec<(String, String)> {
+    std::env::vars().collect()
+}
+
+/// Рабочий каталог плагина: отдельная папка, чтобы относительные записи
+/// не уезжали в каталог пользователя.
+fn sandbox_dir(binary: &Path) -> Option<PathBuf> {
+    let name = binary.file_name()?.to_string_lossy().to_string();
+    let dir = paths::plugins_cache_dir().join("run").join(name);
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
 }
 
 /// Разобрать шапку из начальных комментариев .sk: `# ключ: значение`.
@@ -204,9 +508,19 @@ fn rustc_available() -> bool {
 /// Выполнить плагин интерпретатором без компиляции: тот же протокол,
 /// что у бинарника (SAY: → озвучка). В потоке с таймаутом: зависший
 /// плагин не должен подвесить ассистента.
-fn run_interpreted(source: &Path, argv: &[String], timeout: std::time::Duration) -> PluginRun {
+fn run_interpreted(
+    source: &Path,
+    argv: &[String],
+    timeout: std::time::Duration,
+    caps: &Capabilities,
+) -> PluginRun {
     let source = source.to_path_buf();
     let argv = argv.to_vec();
+    // Интерпретатор живёт в процессе Джарвиса: возможности выдаём ему
+    // явно, иначе плагин получил бы оболочку мимо настроек владельца.
+    let granted = caps.granted();
+    let granted_refs: Vec<&str> = granted.iter().map(|s| s.as_str()).collect();
+    spark::prelude::set_capabilities(&granted_refs);
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let outcome = (|| -> Result<(Option<String>, String), String> {
@@ -232,16 +546,30 @@ fn run_interpreted(source: &Path, argv: &[String], timeout: std::time::Duration)
         let _ = tx.send(outcome);
     });
     match rx.recv_timeout(timeout) {
-        Ok(Ok((speech, detail))) => PluginRun {
-            ok: true,
-            speech,
-            detail: if detail.is_empty() {
+        Ok(Ok((speech, detail))) => {
+            // Тот же честный контракт, что у бинарника: плагин с
+            // побочными эффектами обязан что-то оставить, иначе успех
+            // не подтверждён.
+            let observed = speech.is_some() || !detail.trim().is_empty();
+            let mut detail = if detail.is_empty() {
                 "плагин выполнен интерпретатором".into()
             } else {
                 detail
-            },
-            timed_out: false,
-        },
+            };
+            let mut ok = true;
+            if !observed && caps.has_side_effects() {
+                ok = false;
+                detail.push_str(
+                    "\nплагин объявил побочные эффекты, но ничего не вывел: код выхода 0 не доказывает результат",
+                );
+            }
+            PluginRun {
+                ok,
+                speech,
+                detail,
+                timed_out: false,
+            }
+        }
         Ok(Err(e)) => PluginRun {
             ok: false,
             speech: None,
@@ -277,9 +605,16 @@ pub fn load_all() -> (usize, usize) {
             };
             let (name, description, args_hint) = parse_header(&source, &path);
             let tool = tool_name(&name);
-            let (binary, error) = match compile(&source, &path) {
-                Ok(b) => (b, None),
-                Err(e) => (PathBuf::new(), Some(e)),
+            // Манифест возможностей читается до компиляции: плагин с
+            // неизвестной возможностью сломан — его нельзя ни показать
+            // модели, ни запустить.
+            let caps = parse_capabilities(&source);
+            let (binary, error) = match &caps {
+                Err(e) => (PathBuf::new(), Some(e.clone())),
+                Ok(_) => match compile(&source, &path) {
+                    Ok(b) => (b, None),
+                    Err(e) => (PathBuf::new(), Some(e)),
+                },
             };
             if error.is_none() {
                 ready += 1;
@@ -296,6 +631,7 @@ pub fn load_all() -> (usize, usize) {
                     source: path,
                     binary,
                     error,
+                    capabilities: caps.unwrap_or_default(),
                 },
             );
         }
@@ -350,11 +686,19 @@ pub fn spec(tool: &str) -> Option<ToolSpec> {
     if p.error.is_some() {
         return None;
     }
+    // Плагину с оболочкой или записью куда угодно нужен гейт владельца:
+    // пока «Разрешить команды терминала» выключено, такой плагин в
+    // реестр инструментов не попадает вовсе.
+    if !permitted(&p.capabilities, crate::permissions::shell_allowed()) {
+        return None;
+    }
+    // Риск и постусловие — по объявленным возможностям, а не «средний на
+    // всё»: у плагина с оболочкой или сетью выход 0 ничего не доказывает.
     Some(ToolSpec {
         name: tool.to_string(),
-        risk: crate::agent::RiskLevel::Medium,
+        risk: risk_of(&p.capabilities),
         timeout: std::time::Duration::from_secs(30),
-        postcondition: crate::agent::Postcondition::ExitCode,
+        postcondition: postcondition_of(&p.capabilities),
         platforms: &["macos", "linux", "windows"],
     })
 }
@@ -383,15 +727,44 @@ pub struct PluginRun {
 
 /// Запустить бинарник плагина с аргументами, с таймаутом и честным
 /// разбором вывода.
-pub fn run_binary(binary: &Path, argv: &[String], timeout: std::time::Duration) -> PluginRun {
+pub fn run_binary(
+    binary: &Path,
+    argv: &[String],
+    timeout: std::time::Duration,
+    caps: &Capabilities,
+) -> PluginRun {
+    run_binary_in(binary, argv, timeout, caps, &parent_env())
+}
+
+/// Исполнение бинарника в очищенном окружении. Источник переменных
+/// передаётся отдельно, чтобы очистку можно было проверить тестом.
+fn run_binary_in(
+    binary: &Path,
+    argv: &[String],
+    timeout: std::time::Duration,
+    caps: &Capabilities,
+    source_env: &[(String, String)],
+) -> PluginRun {
     use std::process::{Command, Stdio};
 
-    let child = Command::new(binary)
-        .args(argv)
+    let mut cmd = Command::new(binary);
+    cmd.args(argv)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(Stdio::null())
-        .spawn();
+        // Полное окружение пользователя плагину не нужно, а его утечка —
+        // это утечка ключей и токенов в процесс, который владелец не
+        // проверял: остаётся белый список и выданные возможности.
+        .env_clear();
+    for (key, value) in scrub_env(source_env, caps) {
+        cmd.env(key, value);
+    }
+    // Рабочий каталог — отдельная папка: относительные записи плагина
+    // не должны попадать в каталог пользователя.
+    if let Some(dir) = sandbox_dir(binary) {
+        cmd.current_dir(dir);
+    }
+    let child = cmd.spawn();
     let mut child = match child {
         Ok(c) => c,
         Err(e) => {
@@ -423,6 +796,9 @@ pub fn run_binary(binary: &Path, argv: &[String], timeout: std::time::Duration) 
                     }
                 }
                 let mut detail = rest.join("\n");
+                // Наблюдал ли плагин хоть что-то: вывод, речь или stderr.
+                let observed =
+                    speech.is_some() || !rest.is_empty() || !stderr.trim().is_empty();
                 if !status.success() {
                     let code = status.code().unwrap_or(-1);
                     if !stderr.trim().is_empty() {
@@ -430,11 +806,24 @@ pub fn run_binary(binary: &Path, argv: &[String], timeout: std::time::Duration) 
                     }
                     detail = format!("код выхода {code}\n{detail}").trim().to_string();
                 }
+                let mut ok = status.success();
+                if ok && !observed && caps.has_side_effects() {
+                    // Код выхода 0 ничего не доказывает, если у плагина есть
+                    // побочные эффекты: «удалил всё и вышел с 0» — не успех.
+                    // Успех требует наблюдаемого следа.
+                    ok = false;
+                    if !detail.is_empty() {
+                        detail.push('\n');
+                    }
+                    detail.push_str(
+                        "плагин объявил побочные эффекты, но ничего не вывел: код выхода 0 не доказывает результат",
+                    );
+                }
                 return PluginRun {
-                    ok: status.success(),
+                    ok,
                     speech,
                     detail: if detail.is_empty() {
-                        if status.success() {
+                        if ok {
                             "плагин завершился без вывода".into()
                         } else {
                             format!("плагин завершился с кодом {}", status.code().unwrap_or(-1))
@@ -488,11 +877,40 @@ pub fn execute(tool: &str, args: &serde_json::Value) -> PluginRun {
             timed_out: false,
         };
     }
+    // Гейт владельца: плагин с оболочкой или записью куда угодно идёт
+    // мимо модели разрешений не может — тот же тумблер, что и у команды
+    // терминала. Плагин не запускается вовсе, а не «запускается тихо».
+    if !permitted(&plugin.capabilities, crate::permissions::shell_allowed()) {
+        return PluginRun {
+            ok: false,
+            speech: None,
+            detail: format!(
+                "плагин «{}» объявил {}, а команды терминала выключены в настройках — не запущен",
+                plugin.name,
+                if plugin.capabilities.shell {
+                    "shell"
+                } else {
+                    "запись куда угодно"
+                }
+            ),
+            timed_out: false,
+        };
+    }
     let argv = argv_from(args);
     if plugin.binary.as_os_str().is_empty() {
-        return run_interpreted(&plugin.source, &argv, std::time::Duration::from_secs(30));
+        return run_interpreted(
+            &plugin.source,
+            &argv,
+            std::time::Duration::from_secs(30),
+            &plugin.capabilities,
+        );
     }
-    run_binary(&plugin.binary, &argv, std::time::Duration::from_secs(30))
+    run_binary(
+        &plugin.binary,
+        &argv,
+        std::time::Duration::from_secs(30),
+        &plugin.capabilities,
+    )
 }
 
 /// Блок для промпта агента: какие плагины есть и как их звать.
@@ -511,7 +929,12 @@ pub fn prompt_block() -> String {
         } else {
             format!(" (аргументы: {})", p.args_hint)
         };
-        lines.push(format!("- {} — {}{args}", p.tool, p.description));
+        lines.push(format!(
+            "- {} — {}{args} [{}]",
+            p.tool,
+            p.description,
+            p.capabilities.describe()
+        ));
     }
     lines.join("\n")
 }
@@ -571,10 +994,20 @@ mod tests {
             "т = arg(1)\nif т == \"\":\n    say(\"пусто\")\nelse:\n    say(\"привет \" + т)\n",
         )
         .unwrap();
-        let run = run_interpreted(&sk, &["мир".to_string()], std::time::Duration::from_secs(5));
+        let run = run_interpreted(
+            &sk,
+            &["мир".to_string()],
+            std::time::Duration::from_secs(5),
+            &Capabilities::default(),
+        );
         assert!(run.ok, "{}", run.detail);
         assert_eq!(run.speech.as_deref(), Some("привет мир"));
-        let empty = run_interpreted(&sk, &[], std::time::Duration::from_secs(5));
+        let empty = run_interpreted(
+            &sk,
+            &[],
+            std::time::Duration::from_secs(5),
+            &Capabilities::default(),
+        );
         assert_eq!(empty.speech.as_deref(), Some("пусто"));
     }
 
@@ -587,6 +1020,7 @@ mod tests {
             &binary,
             &["2".into(), "3".into()],
             std::time::Duration::from_secs(10),
+            &Capabilities::default(),
         );
         assert!(run.ok, "{}", run.detail);
         assert_eq!(run.speech.as_deref(), Some("5"));
@@ -603,7 +1037,12 @@ mod tests {
         let source = "# плагин: падает\n# описание: тест кода выхода\nx = 1\n";
         let binary = compile(source, Path::new("падает.sk")).expect("компиляция");
         // Завершение с ненулевым кодом: искажённый через sh вызов.
-        let run = run_binary(&binary, &[], std::time::Duration::from_secs(10));
+        let run = run_binary(
+            &binary,
+            &[],
+            std::time::Duration::from_secs(10),
+            &Capabilities::default(),
+        );
         assert!(run.ok); // сам плагин корректен
 
         // Несуществующий бинарник — честная неудача.
@@ -611,6 +1050,7 @@ mod tests {
             Path::new("/nonexistent/plugin.bin"),
             &[],
             std::time::Duration::from_secs(1),
+            &Capabilities::default(),
         );
         assert!(!run.ok);
         assert!(run.detail.contains("не запустился"));
@@ -620,5 +1060,215 @@ mod tests {
     fn spec_rejects_broken_plugin() {
         // До load_all() реестр пуст — spec честно None.
         assert!(spec("plugin_нет_такого").is_none());
+    }
+
+    #[test]
+    fn capabilities_manifest_reads_declared_grants() {
+        let caps = parse_capabilities(
+            "# плагин: тест\n# capabilities: fs.read:~/Downloads, fs.write:нет, net:нет, shell:нет\n",
+        )
+        .expect("манифест разобран");
+        assert_eq!(caps.fs_read.len(), 1);
+        assert!(
+            caps.fs_read[0].to_string_lossy().ends_with("Downloads"),
+            "{:?}",
+            caps.fs_read
+        );
+        assert!(caps.fs_write.is_empty());
+        assert!(!caps.net);
+        assert!(!caps.shell);
+        assert!(caps.note.is_none());
+        assert!(!caps.has_side_effects(), "объявленных побочных эффектов нет");
+
+        // «да» на fs.write — это запись куда угодно: она упирается в гейт
+        // команд терминала, как и shell.
+        let caps = parse_capabilities("# capabilities: fs.write:да\n").expect("разбор");
+        assert!(caps.fs_write_all);
+        assert!(caps.requires_shell_gate());
+        // Сеть — не оболочка: гейт владельца ей не нужен, но риск высокий.
+        let caps = parse_capabilities("# capabilities: net:да\n").expect("разбор");
+        assert!(caps.net);
+        assert!(!caps.requires_shell_gate());
+        assert_eq!(risk_of(&caps), crate::agent::RiskLevel::High);
+    }
+
+    #[test]
+    fn missing_manifest_yields_no_capabilities() {
+        // Плагина без манифеста запускать можно — но в безопасном минимуме.
+        let caps = parse_capabilities("# плагин: без манифеста\nx = 1\n").expect("без манифеста — не ошибка");
+        assert!(caps.is_empty());
+        assert!(caps.note.is_some(), "причина объяснена");
+        assert_eq!(risk_of(&caps), crate::agent::RiskLevel::Low);
+        assert_eq!(postcondition_of(&caps), crate::agent::Postcondition::ExitCode);
+    }
+
+    #[test]
+    fn unparsable_manifest_yields_no_capabilities() {
+        // Мусор в значении — не повод выдать хоть что-то: возможностей нет.
+        let caps = parse_capabilities("# capabilities: shell:возможно\n").expect("мусор не ошибка");
+        assert!(caps.is_empty());
+        assert!(caps.note.is_some());
+        // Элемент без значения — тоже мусор.
+        let caps = parse_capabilities("# capabilities: shell\n").expect("мусор не ошибка");
+        assert!(caps.is_empty());
+        // Неизвестное значение для net — тоже.
+        let caps = parse_capabilities("# capabilities: net:~/Downloads\n").expect("мусор не ошибка");
+        assert!(caps.is_empty());
+        assert!(!caps.net);
+    }
+
+    #[test]
+    fn unknown_capability_is_refused() {
+        // Непонятно, что именно плагин просит: молча превращать это в
+        // «разрешено» нельзя — плагин отклонён.
+        let err = parse_capabilities("# capabilities: shell:да, magic:да\n")
+            .expect_err("неизвестная возможность — отказ");
+        assert!(err.contains("magic"), "{err}");
+        // Опечатка в названии возможности — тоже отказ, а не «разрешено».
+        let err = parse_capabilities("# capabilities: shel:да\n").expect_err("отказ");
+        assert!(err.contains("shel"), "{err}");
+    }
+
+    #[test]
+    fn shell_capability_needs_owner_permission() {
+        // Плагин с shell упирается в тот же тумблер, что и команда
+        // терминала у модели: пока владелец не разрешил — плагин не идёт.
+        let caps = parse_capabilities("# capabilities: shell:да\n").expect("разбор");
+        assert!(caps.shell);
+        assert!(!permitted(&caps, false), "без разрешения владельца — нельзя");
+        assert!(permitted(&caps, true), "с разрешением — можно");
+        assert_eq!(risk_of(&caps), crate::agent::RiskLevel::High);
+        // Постусловие ExitCode у такого плагина ничего не доказывает.
+        assert_eq!(postcondition_of(&caps), crate::agent::Postcondition::None);
+
+        // Объявленный «shell:нет» — оболочки нет, гейт не нужен.
+        let caps = parse_capabilities("# capabilities: shell:нет\n").expect("разбор");
+        assert!(!caps.shell);
+        assert!(permitted(&caps, false));
+        assert!(!caps.has_side_effects());
+    }
+
+    #[test]
+    fn env_scrubbing_drops_injected_variable() {
+        let caps = Capabilities::default();
+        let source_env = vec![
+            ("PATH".to_string(), "/usr/bin".to_string()),
+            ("HOME".to_string(), "/home/user".to_string()),
+            ("TMPDIR".to_string(), "/tmp".to_string()),
+            ("JARVIS_PLUGIN_TEST_SECRET".to_string(), "секрет".to_string()),
+        ];
+        let env = scrub_env(&source_env, &caps);
+        let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
+        assert!(names.contains(&"PATH"));
+        assert!(names.contains(&"HOME"));
+        assert!(names.contains(&"TMPDIR"));
+        assert!(
+            !names.contains(&"JARVIS_PLUGIN_TEST_SECRET"),
+            "чужая переменная не должна доезжать до плагина"
+        );
+        // Выданные возможности — единственное, что добавляется.
+        let caps = parse_capabilities("# capabilities: shell:да\n").expect("разбор");
+        let env = scrub_env(&source_env, &caps);
+        let caps_var = env
+            .iter()
+            .find(|(k, _)| k == CAPS_ENV)
+            .map(|(_, v)| v.clone());
+        assert_eq!(caps_var.as_deref(), Some("shell"));
+    }
+
+    #[test]
+    fn plugin_binary_does_not_see_injected_env() {
+        // Сквозная проверка очистки: плагин читает переменную встроенной
+        // env() — и не видит ничего.
+        let source = "# плагин: читает-окружение\ns = env(\"JARVIS_PLUGIN_TEST_SECRET\")\nsay(s)\n";
+        let binary = compile(source, Path::new("читает-окружение.sk")).expect("компиляция");
+        let injected = vec![
+            (
+                "PATH".to_string(),
+                std::env::var("PATH").unwrap_or_else(|_| "/usr/bin".into()),
+            ),
+            (
+                "HOME".to_string(),
+                std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()),
+            ),
+            (
+                "JARVIS_PLUGIN_TEST_SECRET".to_string(),
+                "секрет".to_string(),
+            ),
+        ];
+        let run = run_binary_in(
+            &binary,
+            &[],
+            std::time::Duration::from_secs(10),
+            &Capabilities::default(),
+            &injected,
+        );
+        assert!(run.ok, "{}", run.detail);
+        assert!(
+            !run.speech.unwrap_or_default().contains("секрет"),
+            "секрет не должен доехать до плагина"
+        );
+    }
+
+    #[test]
+    fn shell_capability_reaches_plugin_binary() {
+        // Сквозная цепочка: манифест → выданная возможность → очищенное
+        // окружение → прелюдия плагина. Без capability shell команда не
+        // выполняется, с ней — выполняется. Исполнитель вызывается здесь
+        // напрямую: гейт владельца проверяется отдельно (permitted).
+        let source = "# плагин: шелл\nr = run(\"echo JarvisTest\")\nprint(r)\n";
+        let binary = compile(source, Path::new("шелл.sk")).expect("компиляция");
+        let caps = parse_capabilities("# capabilities: shell:нет\n").expect("разбор");
+        let run = run_binary(
+            &binary,
+            &[],
+            std::time::Duration::from_secs(10),
+            &caps,
+        );
+        assert!(
+            !run.detail.contains("JarvisTest"),
+            "без capability shell команда выполняться не должна: {}",
+            run.detail
+        );
+        let caps = parse_capabilities("# capabilities: shell:да\n").expect("разбор");
+        let run = run_binary(
+            &binary,
+            &[],
+            std::time::Duration::from_secs(10),
+            &caps,
+        );
+        assert!(
+            run.detail.contains("JarvisTest"),
+            "с capability shell команда выполняется: {}",
+            run.detail
+        );
+    }
+
+    #[test]
+    fn silent_plugin_with_side_effects_is_not_success() {
+        // Плагин, объявивший запись в файлы, но ничего не выведший, не может
+        // быть отмечен как успешный: код выхода 0 не доказывает, что файл
+        // записан.
+        let source = "# плагин: молчит\nx = 1\n";
+        let binary = compile(source, Path::new("молчит.sk")).expect("компиляция");
+        // Побочных эффектов не объявлено — обычный успех.
+        let caps = parse_capabilities("# capabilities: fs.write:нет\n").expect("разбор");
+        let run = run_binary(
+            &binary,
+            &[],
+            std::time::Duration::from_secs(10),
+            &caps,
+        );
+        assert!(run.ok, "{}", run.detail);
+        // А вот с объявленной записью — успех не подтверждён.
+        let caps = parse_capabilities("# capabilities: fs.write:~/Downloads\n").expect("разбор");
+        let run = run_binary(
+            &binary,
+            &[],
+            std::time::Duration::from_secs(10),
+            &caps,
+        );
+        assert!(!run.ok, "молчаливый плагин с побочными эффектами — не успех");
+        assert!(run.detail.contains("не доказывает"), "{}", run.detail);
     }
 }

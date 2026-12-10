@@ -206,10 +206,13 @@ pub fn cancel(
     target: Option<TimerKind>,
     id: Option<u64>,
 ) -> Option<ActiveTimer> {
-    if let Some(stopped) = stop_ringing(events, audio_tx, target, id) {
+    // Тикающий таймер важнее звонящего: команда «останови таймер» должна
+    // останавливать тот, что ещё идёт. Раньше порядок был обратным —
+    // будильник глушился, а тикающий продолжал считать и потом срабатывал.
+    if let Some(stopped) = cancel_pending(events, target, id) {
         return Some(stopped);
     }
-    cancel_pending(events, target, id)
+    stop_ringing(events, audio_tx, target, id)
 }
 
 fn stop_ringing(
@@ -278,8 +281,13 @@ fn cancel_pending(
 }
 
 /// Список активных с остатком (для окна).
+///
+/// Сюда попадают и ЗВУЧАЩИЕ таймеры: сработавший таймер переезжает из
+/// pending-карты в RINGING, и раньше `active()` его не возвращал —
+/// интерфейс терял кнопку «стоп» у будильника, который ещё звонил.
+/// Стоп был только голосом, а после перезагрузки окна — недоступен вовсе.
 pub fn active() -> Vec<ActiveTimer> {
-    map()
+    let mut out: Vec<ActiveTimer> = map()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
@@ -290,7 +298,22 @@ pub fn active() -> Vec<ActiveTimer> {
             kind: t.kind,
             ringing: false,
         })
-        .collect()
+        .collect();
+    out.extend(
+        ringing()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(id, r)| ActiveTimer {
+                id: *id,
+                label: r.label.clone(),
+                remaining_secs: 0,
+                kind: r.kind,
+                ringing: true,
+            }),
+    );
+    out.sort_by_key(|timer| timer.id);
+    out
 }
 
 /// Тестовый доступ: снять всё (не используется в проде).

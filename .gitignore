@@ -14,6 +14,7 @@
 # Пользовательские данные и секреты
 settings.toml
 sites.json
+cookies.json
 memory.json
 learned_commands.json
 schedule.json
@@ -33,3 +34,11 @@ schedule.json
 /reactor_preview.png
 /tmp_models_probe.rs
 *.tar.gz
+
+# Локальные отчёты, заметки и записи
+/site_aliases.json
+/tasks.md
+/AUDIT_*.md
+/repomix-output.xml
+/.opencode/
+/*.wav

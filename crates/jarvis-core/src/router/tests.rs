@@ -22,7 +22,7 @@ fn message_request_carries_the_named_contact_to_the_tool() {
     let call = plan_system_command_with("напиши сообщение Вове", |_| None);
     assert_eq!(
         call,
-        Some(crate::tools::ToolCall::SendMessage {
+        Some(crate::tool_call::ToolCall::SendMessage {
             to: "Вове".to_string(),
             text: String::new(),
             channel: None,
@@ -32,7 +32,7 @@ fn message_request_carries_the_named_contact_to_the_tool() {
     let call = plan_system_command_with("отправь в телеграме Вове привет", |_| None);
     assert_eq!(
         call,
-        Some(crate::tools::ToolCall::SendMessage {
+        Some(crate::tool_call::ToolCall::SendMessage {
             to: "Вове".to_string(),
             text: "привет".to_string(),
             channel: Some("telegram".to_string()),
@@ -49,7 +49,7 @@ fn browser_marker_is_stripped_from_target() {
     let call = plan_system_command_with("открой браузер файт фокс", lookup);
     assert_eq!(
         call,
-        Some(crate::tools::ToolCall::OpenApp {
+        Some(crate::tool_call::ToolCall::OpenApp {
             name: "файт фокс-resolved".to_string()
         })
     );
@@ -57,7 +57,7 @@ fn browser_marker_is_stripped_from_target() {
     let call = plan_system_command_with("открой браузер", |_| None);
     assert_eq!(
         call,
-        Some(crate::tools::ToolCall::OpenApp {
+        Some(crate::tool_call::ToolCall::OpenApp {
             name: "браузер".to_string()
         })
     );
@@ -264,6 +264,10 @@ fn web_query_strips_command_words() {
         web_query_from("погугли лариса долина"),
         Some("лариса долина".into())
     );
+    assert_eq!(
+        web_query_from("давай посмотри в интернете курс доллара"),
+        Some("курс доллара".into())
+    );
 }
 
 #[test]
@@ -350,12 +354,12 @@ fn tool_slices_appear_only_when_the_request_needs_them() {
     // среза. Исключение — shell: он попадает в промпт только с явного
     // разрешения владельца (гейт безопасности), поэтому включаем его
     // на время проверки.
-    crate::tools::set_shell_allowed(true);
+    crate::permissions::set_shell_allowed(true);
     let simple = action_prompt_for("открой хром");
     for must in ["shell", "open_app", "open_url", "web_search", "file_write"] {
         assert!(simple.contains(must), "в ядре промпта нет «{must}»");
     }
-    crate::tools::set_shell_allowed(false);
+    crate::permissions::set_shell_allowed(false);
     let no_shell = action_prompt_for("открой хром");
     assert!(
         !no_shell.contains("shell {\"cmd\""),
@@ -381,34 +385,34 @@ fn fake_lookup(name: &str) -> Option<String> {
     .map(|app| (*app).to_string())
 }
 
-fn plan(prompt: &str) -> Option<crate::tools::ToolCall> {
+fn plan(prompt: &str) -> Option<crate::tool_call::ToolCall> {
     plan_system_command_with(prompt, fake_lookup)
 }
 
 fn open_app(prompt: &str, want: &str) {
     match plan(prompt) {
-        Some(crate::tools::ToolCall::OpenApp { name }) => assert_eq!(name, want, "{prompt}"),
+        Some(crate::tool_call::ToolCall::OpenApp { name }) => assert_eq!(name, want, "{prompt}"),
         other => panic!("для «{prompt}» ждали open_app {want}, получили {other:?}"),
     }
 }
 
 fn open_path(prompt: &str, want: &str) {
     match plan(prompt) {
-        Some(crate::tools::ToolCall::OpenPath { path }) => assert_eq!(path, want, "{prompt}"),
+        Some(crate::tool_call::ToolCall::OpenPath { path }) => assert_eq!(path, want, "{prompt}"),
         other => panic!("для «{prompt}» ждали open_path {want}, получили {other:?}"),
     }
 }
 
 fn open_url(prompt: &str, want: &str) {
     match plan(prompt) {
-        Some(crate::tools::ToolCall::OpenUrl { url, .. }) => assert_eq!(url, want, "{prompt}"),
+        Some(crate::tool_call::ToolCall::OpenUrl { url, .. }) => assert_eq!(url, want, "{prompt}"),
         other => panic!("для «{prompt}» ждали open_url {want}, получили {other:?}"),
     }
 }
 
 fn window(prompt: &str, want_action: &str, want_app: Option<&str>) {
     match plan(prompt) {
-        Some(crate::tools::ToolCall::Window { action, app, .. }) => {
+        Some(crate::tool_call::ToolCall::Window { action, app, .. }) => {
             assert_eq!(action, want_action, "{prompt}");
             assert_eq!(app.as_deref(), want_app, "{prompt}");
         }
@@ -420,7 +424,7 @@ fn window(prompt: &str, want_action: &str, want_app: Option<&str>) {
 
 fn quit_app(prompt: &str, want: &str) {
     match plan(prompt) {
-        Some(crate::tools::ToolCall::QuitApp { name }) => assert_eq!(name, want, "{prompt}"),
+        Some(crate::tool_call::ToolCall::QuitApp { name }) => assert_eq!(name, want, "{prompt}"),
         other => panic!("для «{prompt}» ждали quit_app {want}, получили {other:?}"),
     }
 }
@@ -441,7 +445,7 @@ fn planner_opens_installed_apps_with_original_case() {
     });
     assert!(matches!(
         exact,
-        Some(crate::tools::ToolCall::OpenApp { name }) if name == "Max"
+        Some(crate::tool_call::ToolCall::OpenApp { name }) if name == "Max"
     ));
 }
 
@@ -462,7 +466,7 @@ fn planner_distinguishes_folder_file_path_and_site() {
 #[test]
 fn planner_passes_the_named_browser_to_open_url() {
     match plan("открой aviasales.ru в сафари") {
-        Some(crate::tools::ToolCall::OpenUrl { url, browser }) => {
+        Some(crate::tool_call::ToolCall::OpenUrl { url, browser }) => {
             assert_eq!(url, "aviasales.ru");
             assert_eq!(browser.as_deref(), Some("Safari"));
         }
@@ -515,7 +519,7 @@ fn planner_separates_window_close_from_app_quit() {
     assert_eq!(plan("закрой джарвис"), None);
     assert_eq!(
         plan("закрой окно джарвиса"),
-        Some(crate::tools::ToolCall::Window {
+        Some(crate::tool_call::ToolCall::Window {
             action: "close".into(),
             app: None,
             desktop: None,
@@ -527,7 +531,7 @@ fn planner_separates_window_close_from_app_quit() {
 fn planner_switches_desktops_by_phrase() {
     // «Открой стол 2» — это переключение стола, а не запуск приложения.
     match plan("открой стол 2") {
-        Some(crate::tools::ToolCall::Window {
+        Some(crate::tool_call::ToolCall::Window {
             action,
             app,
             desktop,
@@ -540,7 +544,7 @@ fn planner_switches_desktops_by_phrase() {
     }
     // Число словами тоже читается.
     match plan("перейди на третий стол") {
-        Some(crate::tools::ToolCall::Window {
+        Some(crate::tool_call::ToolCall::Window {
             action, desktop, ..
         }) => {
             assert_eq!(action, "desktop");
@@ -563,7 +567,7 @@ fn planner_opens_new_tab_without_llm_in_any_word_order() {
         "новая вкладка",
     ] {
         match plan(phrase) {
-            Some(crate::tools::ToolCall::Window { action, app, .. }) => {
+            Some(crate::tool_call::ToolCall::Window { action, app, .. }) => {
                 assert_eq!(action, "tab_new", "{phrase}");
                 assert_eq!(app.as_deref(), Some("активное"), "{phrase}");
             }
@@ -574,7 +578,7 @@ fn planner_opens_new_tab_without_llm_in_any_word_order() {
     assert!(
         matches!(
             plan("открой вкладку яндекс"),
-            Some(crate::tools::ToolCall::OpenUrl { .. })
+            Some(crate::tool_call::ToolCall::OpenUrl { .. })
         ) || plan("открой вкладку яндекс").is_none()
     );
 }
@@ -584,20 +588,80 @@ fn planner_minimizes_all_windows_not_own_window() {
     // Реальная жалоба: «сверни все окна» сворачивало окно Джарвиса,
     // потому что app=None означало «своё».
     match plan("сверни все окна") {
-        Some(crate::tools::ToolCall::Window { action, app, .. }) => {
+        Some(crate::tool_call::ToolCall::Window { action, app, .. }) => {
             assert_eq!(action, "minimizeall");
             assert!(app.is_none());
         }
         other => panic!("ждали minimizeall, получили {other:?}"),
     }
     match plan("покажи рабочий стол") {
-        Some(crate::tools::ToolCall::Window { action, .. }) => {
+        Some(crate::tool_call::ToolCall::Window { action, .. }) => {
             assert_eq!(action, "minimizeall");
         }
         other => panic!("ждали minimizeall, получили {other:?}"),
     }
     // Обычное «сверни окно» — не «свернуть всё».
     window("сверни окно телеграма", "minimize", Some("Telegram"));
+}
+
+#[test]
+fn voice_question_about_channels_is_a_chat_question() {
+    // «Какие последние новости из Telegram-каналов» — вопрос, а не действие:
+    // иначе движок не дошёл бы до чтения постов каналов.
+    let phrase = "Какие последние новости из Telegram-каналов?";
+    assert_eq!(
+        crate::router::classify(phrase),
+        crate::router::Intent::Chat,
+        "{:?}",
+        crate::router::classify_detailed(phrase)
+    );
+}
+
+#[test]
+fn web_query_keeps_question_words_and_prepositions() {
+    // «Какие последние новости из Telegram-каналов» — живая фраза. Слова
+    // «какие» и «из» не мешают поиску, а вот вырезание предлогов ломало
+    // запросы вроде «на каком этапе» → «этапе».
+    assert_eq!(
+        crate::router::web_query_from("Какие последние новости из Telegram-каналов"),
+        Some("Какие последние новости из Telegram-каналов".to_string())
+    );
+    // Без предмета — предмета и нет.
+    assert_eq!(
+        crate::router::web_query_from("да посмотри в интернете"),
+        None
+    );
+}
+
+#[test]
+fn web_query_keeps_a_live_question_intact() {
+    // Дословный баг: «расскажи, сейчас на каком этапе находится язык раст…»
+    // после чистки превращался в «сейчас этапе находится язык раст…».
+    let query = crate::router::web_query_from(
+        "Расскажи сейчас на каком этапе находится язык раст именно по посмотри \
+         репозиторий Гитхаба",
+    )
+    .expect("запрос");
+    assert!(
+        query.contains("на каком этапе"),
+        "вопрос должен остаться целым: {query}"
+    );
+    assert!(query.contains("репозиторий"), "предмет потерян: {query}");
+    assert!(!query.contains("посмотри"), "обвязка не убрана: {query}");
+}
+
+#[test]
+fn web_query_keeps_content_nouns() {
+    // «Интернет» и «сети» — предмет, а не обвязка: обёртка «в интернете»
+    // уходит только целой фразой.
+    assert_eq!(
+        crate::router::web_query_from("расскажи как работает интернет"),
+        Some("как работает интернет".to_string())
+    );
+    assert_eq!(
+        crate::router::web_query_from("расскажи про социальные сети"),
+        Some("про социальные сети".to_string())
+    );
 }
 
 #[test]

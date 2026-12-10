@@ -13,7 +13,7 @@
 #[cfg(audiocpp_linked)]
 pub mod ffi;
 
-use crate::tts::SpeechEngine;
+use crate::tts_engine::SpeechEngine;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -251,7 +251,7 @@ mod engine {
         }
 
         fn set_steps(&self, steps: Option<u32>) {
-            crate::tts::set_inference_steps(steps.unwrap_or(0));
+            crate::tts_state::set_inference_steps(steps.unwrap_or(0));
         }
 
         fn warm_up(&self) {
@@ -340,7 +340,7 @@ pub use stub::OmnivoiceEngine;
 
 /// Шаги диффузии из глобальной настройки (None — умолчание модели).
 fn steps_opt() -> Option<u32> {
-    match crate::tts::current_inference_steps() {
+    match crate::tts_state::current_inference_steps() {
         0 => None,
         n => Some(n),
     }
@@ -380,7 +380,7 @@ fn worker_threads() -> i32 {
 /// (частоту передаём в set_voice_audio — библиотека сама решит).
 #[cfg(audiocpp_linked)]
 fn read_voice_ref(path: &Path) -> Result<Vec<f32>> {
-    let mut reader = crate::tts::read_wav_file(path)
+    let mut reader = crate::tts_state::read_wav_file(path)
         .with_context(|| format!("Не открыть voice-ref {}", path.display()))?;
     let spec = reader.spec();
     let raw: Vec<f32> = match spec.sample_format {

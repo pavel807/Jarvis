@@ -26,38 +26,11 @@
 //! Слоты и их проверки живут рядом с командой (см. `messaging`), а разбор
 //! деталей — здесь: он одинаков для всех команд.
 
-/// Проверка значения слота: подходит ли оно этому слоту.
-pub type Check = fn(&str) -> bool;
+pub use crate::request_types::{Check, Family, SlotSpec, Spec, Split};
+pub use crate::message_request::MESSAGE_FAMILY;
 
-/// Раскол значения слота: голова уходит в слот, хвост — в следующий.
-/// Например: «Вове привет» → («Вове», «привет»).
-pub type Split = fn(&str) -> Option<(String, String)>;
 
-/// Описание слота команды.
-#[derive(Clone, Copy)]
-pub struct SlotSpec {
-    /// Ключ слота: «получатель», «текст», «длительность».
-    pub key: &'static str,
-    /// Маркеры, которые открывают значение слота. У первого слота маркеров
-    /// нет: его значение стоит сразу после объекта.
-    pub markers: &'static [&'static str],
-    /// Проверка значения. `None` — слот берёт любое непустое значение.
-    pub check: Option<Check>,
-    /// Раскол значения: голова — в слот, хвост — в следующий слот.
-    pub split: Option<Split>,
-}
 
-/// Описание команды: глаголы, объект и слоты.
-#[derive(Clone, Copy)]
-pub struct Spec {
-    /// Глаголы, с которых начинается просьба.
-    pub verbs: &'static [&'static str],
-    /// Слова-объекты: если объект стоит сразу после глагола, детали идут
-    /// за ним.
-    pub objects: &'static [&'static str],
-    /// Слоты в порядке появления в речи.
-    pub slots: &'static [SlotSpec],
-}
 
 /// Одно названное значение.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,11 +82,6 @@ impl Details {
     /// Совпал ли объект команды.
     pub fn object_matched(&self) -> bool {
         self.object_matched
-    }
-
-    /// Совпал ли объект команды.
-    pub fn set_object_matched(&mut self, matched: bool) {
-        self.object_matched = matched;
     }
 
     /// Перенести слоты другого разбора сюда, не затирая прежние.
@@ -172,6 +140,11 @@ impl Phrase {
             .map(|c| c.to_lowercase().next().unwrap_or(*c))
             .collect();
         Self { chars, lower }
+    }
+
+    /// Длина фразы в знаках.
+    fn len(&self) -> usize {
+        self.chars.len()
     }
 
     /// Исходный текст по диапазону символов.
@@ -252,11 +225,12 @@ pub fn extract(text: &str, spec: &Spec) -> Option<Details> {
         }
     }
 
-    let tail = phrase.slice(start, phrase.chars.len()).trim().to_string();
+    let tail = phrase.slice(start, phrase.len()).trim().to_string();
     if tail.is_empty() {
-        let mut empty = Details::default();
-        empty.set_object_matched(object_matched);
-        return Some(empty);
+        return Some(Details {
+            object_matched,
+            ..Details::default()
+        });
     }
 
     // Границы значений: первый слот — до маркера второго, каждый следующий
@@ -270,14 +244,15 @@ pub fn extract(text: &str, spec: &Spec) -> Option<Details> {
         pieces.push(phrase.slice(cursor, at).trim().to_string());
         cursor = end;
     }
-    pieces.push(phrase.slice(cursor, phrase.chars.len()).trim().to_string());
+    pieces.push(phrase.slice(cursor, phrase.len()).trim().to_string());
     while pieces.len() < spec.slots.len() {
         pieces.push(String::new());
     }
 
-    let mut details = place_pieces(spec, pieces);
-    details.set_object_matched(object_matched);
-    Some(details)
+    Some(Details {
+        object_matched,
+        ..place_pieces(spec, pieces)
+    })
 }
 
 /// Разложить части по слотам: значение ищет тот слот, который его примет.
@@ -390,9 +365,7 @@ pub const FILLERS: &[&str] = &[
     "инете",
     "сети",
     "гугле",
-    "гугл",
     "яндексе",
-    "яндекс",
     "открой",
     "открыть",
     "запусти",
@@ -480,14 +453,6 @@ fn clean_slot(value: &str) -> Option<(String, String)> {
     Some((clean_value(value), String::new()))
 }
 
-/// Семейство команд: свои глаголы, объект и слоты.
-#[derive(Clone, Copy)]
-pub struct Family {
-    /// Ключ семейства — для журнала и отладки.
-    pub key: &'static str,
-    /// Глаголы, объект и слоты.
-    pub spec: Spec,
-}
 
 /// Команда «задача»: текст задачи.
 const TASK: Family = Family {
@@ -589,7 +554,7 @@ const TARGET: Family = Family {
 /// иначе «напиши заметку купить молоко» разобралось бы как сообщение.
 pub fn families() -> Vec<Family> {
     vec![
-        crate::messaging::MESSAGE_FAMILY,
+        crate::message_request::MESSAGE_FAMILY,
         TASK,
         NOTE,
         EVENT,
@@ -814,3 +779,63 @@ mod tests {
         assert_eq!(d.get("текст"), Some("привет"));
     }
 }
+
+
+// =========================================================================
+// Классификация запроса: музыка, файл или папка
+// =========================================================================
+
+/// Музыка/плеер — не запуск приложения: «включи музыку» управляет
+/// плеером, а не открывает Music.app.
+pub fn media_words(lower: &[String]) -> bool {
+    lower.iter().any(|w| {
+        w.starts_with("музык")
+            || w.starts_with("плеер")
+            || w.starts_with("трек")
+            || w.starts_with("песн")
+    })
+}
+
+/// Файл или папка — не приложение.
+pub fn path_words(lower: &[String]) -> bool {
+    lower.iter().any(|w| {
+        w.starts_with("файл")
+            || w.starts_with("папк")
+            || w.starts_with("каталог")
+            || matches!(w.as_str(), "file" | "folder" | "document" | "documents")
+    })
+}
+
+/// Просьба про музыку или файл-папку (по строке).
+///
+/// Команда пользователя из commands.toml такие фразы перехватывать не
+/// должна: «включи музыку» — это плеер, «открой папку документы» — папка.
+/// Их разбирают план и модель.
+pub fn request_is_media_or_path(text: &str) -> bool {
+    let lower: Vec<String> = text.split_whitespace().map(|w| w.to_lowercase()).collect();
+    media_words(&lower) || path_words(&lower)
+}
+
+/// Просьба про музыку (по строке).
+pub fn request_is_media(text: &str) -> bool {
+    let lower: Vec<String> = text.split_whitespace().map(|w| w.to_lowercase()).collect();
+    media_words(&lower)
+}
+
+/// Просьба про файл-папку (по строке).
+pub fn request_is_path(text: &str) -> bool {
+    let lower: Vec<String> = text.split_whitespace().map(|w| w.to_lowercase()).collect();
+    path_words(&lower)
+}
+
+
+
+
+
+
+
+
+
+
+
+

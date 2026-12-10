@@ -143,14 +143,14 @@ pub fn listen_start(h: &MobileHandles) -> String {
 
     // Разрешение iOS: при notDetermined показываем системный диалог и
     // возвращаем pending — UI предложит тапнуть снова после ответа.
-    match audio::mic_status() {
+    match crate::mic_access::status() {
         "denied" => {
             let _ = h.events.send(JarvisEvent::MicPermission { granted: false });
             return "denied:Нет доступа к микрофону — открой Настройки → Jarvis и включи его"
                 .into();
         }
         "pending" => {
-            audio::mic_request_access();
+            crate::mic_access::request();
             let _ = h.events.send(JarvisEvent::MicPermission { granted: false });
             return "pending".into();
         }
@@ -319,7 +319,7 @@ fn answer_with(
         return;
     }
     cancel.store(false, Ordering::SeqCst);
-    llm::ask(
+    crate::agent_loop::ask(
         Arc::clone(llm),
         llm::CHAT_SYSTEM_PROMPT,
         prompt,
@@ -373,6 +373,18 @@ fn gates_with(events: &crate::events::EventTx, cancel: &Arc<AtomicBool>, text: &
     if let Some(answer_text) = crate::text::calendar_answer(prompt) {
         llm::speak_events(events, &answer_text);
         return true;
+    }
+
+    // «Прочитай вслух: …» — озвучиваем указанный текст, ничего не ища.
+    if let Some(aloud) = crate::web::read_aloud_target(prompt) {
+        llm::speak_events(events, &aloud);
+        return true;
+    }
+
+    // «Прочитай на странице, что такое …» — это вопрос по странице:
+    // текст берём со страницы и отвечаем моделью, а не озвучиваем фразу.
+    if crate::web::is_page_read_request(prompt) {
+        return false;
     }
 
     // «Почитай статью про X» — чтение вслух в фоне, как на десктопе.

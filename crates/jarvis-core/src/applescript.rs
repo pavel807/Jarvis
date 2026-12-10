@@ -33,14 +33,17 @@ mod imp {
     const TYPE_LIST: u32 = u32::from_be_bytes(*b"list");
 
     fn error_number(info: &NSDictionary<NSString, AnyObject>) -> Option<i64> {
+        // SAFETY: NSAppleScriptErrorNumber — константа NSString из фреймворка.
         let value = info.objectForKey(unsafe { NSAppleScriptErrorNumber })?;
         // Номер приходит как NSNumber: читаем integerValue, а не Debug-строку,
         // иначе в сообщении оказывается адрес объекта.
         let responds: bool =
+            // SAFETY: значение — NSNumber из словаря ошибки, объект живёт.
             unsafe { msg_send![&*value, respondsToSelector: objc2::sel!(integerValue)] };
         if !responds {
             return None;
         }
+        // SAFETY: селектор integerValue есть (проверено выше), тип — NSInteger.
         Some(unsafe { msg_send![&*value, integerValue] })
     }
 
@@ -91,16 +94,20 @@ mod imp {
     /// элементы списка через «, » — склеиваем так же, чтобы разбор
     /// результата не отличался от отладочного пути.
     fn descriptor_text(d: &NSAppleEventDescriptor) -> String {
+        // SAFETY: дескриптор — Objective-C объект, селектор возвращает UInt32.
         let ty: u32 = unsafe { msg_send![d, descriptorType] };
         if ty == TYPE_LIST {
+            // SAFETY: дескриптор — Objective-C объект, селектор возвращает NSInteger.
             let count: isize = unsafe { msg_send![d, numberOfItems] };
             let mut parts = Vec::with_capacity(count.max(0) as usize);
             for i in 1..=count {
                 let item: *mut NSAppleEventDescriptor =
+                    // SAFETY: индекс в границах списка (count проверен), результат — объект.
                     unsafe { msg_send![d, descriptorAtIndex: i] };
                 if item.is_null() {
                     continue;
                 }
+                // SAFETY: элемент списка — Objective-C объект, живёт в рамках autoreleasepool.
                 parts.push(descriptor_text(unsafe { &*item }));
             }
             return parts.join(", ");
@@ -142,6 +149,8 @@ mod imp {
             // executeAndReturnError:]») — приложение падало вместо честного
             // сообщения. Поэтому вызываем селектор сами и NULL обрабатываем.
             let mut error: *mut NSDictionary<NSString, AnyObject> = std::ptr::null_mut();
+            // SAFETY: скрипт собран выше и живёт до конца вызова; out-параметр —
+            // указатель на указатель на словарь ошибки.
             let descriptor: *mut NSAppleEventDescriptor = unsafe {
                 msg_send![
                     &*script_obj,
@@ -152,11 +161,13 @@ mod imp {
             if !error.is_null() {
                 // В словаре ошибки лежит номер: -1743 — отказ в автоматизации,
                 // -10004 — нарушение прав доступа. Без номера текст бесполезен.
+                // SAFETY: словарь ошибки — Objective-C объект, живёт в autoreleasepool.
                 let info: &NSDictionary<NSString, AnyObject> = unsafe { &*error };
                 let number = error_number(info);
                 let text = if descriptor.is_null() {
                     String::new()
                 } else {
+                    // SAFETY: дескриптор — Objective-C объект, живёт в autoreleasepool.
                     descriptor_text(unsafe { &*descriptor })
                 };
                 return Some(Err(describe_script_error(number, &text)));
@@ -165,6 +176,7 @@ mod imp {
             if descriptor.is_null() {
                 return Some(Err("AppleScript вернул пустой ответ".into()));
             }
+            // SAFETY: дескриптор — Objective-C объект, живёт в autoreleasepool.
             let d: &NSAppleEventDescriptor = unsafe { &*descriptor };
             Some(Ok(descriptor_text(d)))
         })

@@ -3,19 +3,20 @@
 # библиотеки. Используется в CI, в tools/build_audiocpp.sh и в build.rs
 # (тот спрашивает GitHub API напрямую).
 #
-#   tools/audiocpp_version.sh                 # напечатать тег, напр. v0.9.7
-#   tools/audiocpp_version.sh --min v0.9.7    # упасть, если версия старее
+#   tools/audiocpp_version.sh                 # напечатать тег, напр. v0.9.8
+#   tools/audiocpp_version.sh --min v0.9.8    # упасть, если версия старее
 #
-# Переопределение: AUDIOCPP_REF=v0.9.7 задаёт конкретный тег/коммит.
+# Переопределение: AUDIOCPP_REF=v0.9.8 задаёт конкретный тег/коммит.
 
 set -euo pipefail
 
 REPO_URL="${AUDIOCPP_REPO:-https://github.com/0xShug0/audio.cpp.git}"
 
 # Минимальная версия: GigaAM-v4 (Zapformer) и потоковый OmniVoice в C API
-# появились в v0.9.7. На более старых нет ни audiocpp_stream_*, ни модели
-# gigaam_asr — приложение собиралось бы, но не работало.
-MIN_VERSION="${AUDIOCPP_MIN_VERSION:-v0.9.7}"
+# появились в v0.9.7, потоковое распознавание GigaAM-v4 (audiocpp_stream_push) —
+# в v0.9.8. На более старых нет ни audiocpp_stream_*, ни модели gigaam_asr —
+# приложение собиралось бы, но не работало.
+MIN_VERSION="${AUDIOCPP_MIN_VERSION:-v0.9.8}"
 
 # Последний тег vX.Y.Z среди тегов репозитория.
 latest_tag() {
@@ -60,7 +61,7 @@ if [[ -n "${1:-}" && "$1" == "--min" ]]; then
   need="${2:-$MIN_VERSION}"
   cmp="$(version_cmp "$tag" "$need")"
   if (( cmp < 0 )); then
-    echo "audio.cpp $tag старее нужной $need: нет GigaAM-v4 и потокового OmniVoice" >&2
+    echo "audio.cpp $tag старее нужной $need: нет потокового GigaAM-v4 и OmniVoice" >&2
     exit 1
   fi
 fi

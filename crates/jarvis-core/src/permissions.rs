@@ -16,6 +16,7 @@
 //! в списке должно совпадать с тем, что реально доступно.
 
 use serde::Serialize;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Состояние одного разрешения.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -134,12 +135,15 @@ mod macos {
     // на управление интерфейсом»: без него System Events возвращает
     // пустоту, и агент думает, что на экране ничего нет.
     #[link(name = "ApplicationServices", kind = "framework")]
+    // SAFETY: функция без аргументов и без указателей: вызов не может
+    // привести к UB.
     unsafe extern "C" {
         fn AXIsProcessTrusted() -> bool;
     }
 
     /// Доступ к элементам интерфейса выдан?
     pub fn accessibility_granted() -> bool {
+        // SAFETY: функция без аргументов и без указателей.
         unsafe { AXIsProcessTrusted() }
     }
 
@@ -326,4 +330,49 @@ mod tests {
         };
         assert!(report.gui_ready());
     }
+}
+
+
+// =========================================================================
+// Гейты доступа к опасным возможностям
+// =========================================================================
+
+/// Разрешены ли команды терминала.
+///
+/// Гейт живёт здесь, а не в исполнителе инструментов: о нём знают
+/// настройки, плагины и сборщик промпта — и никто из них не должен
+/// зависеть от `tools`.
+
+/// Разрешены ли команды терминала.
+///
+/// По умолчанию ВЫКЛЮЧЕНО. Инструмент `shell` даёт модели полный доступ к
+/// командной строке без спроса, а содержимое веб-поиска, страниц и почты
+/// приходит в модель как обычный текст — то есть любой внешний текст может
+/// оказаться инструкцией выполнить команду на машине владельца. Поэтому
+/// команда терминала включается осознанно, тумблером в настройках.
+static SHELL_ALLOWED: AtomicBool = AtomicBool::new(false);
+
+/// Разрешить или запретить команды терминала (вызывается из настроек).
+pub fn set_shell_allowed(allowed: bool) {
+    SHELL_ALLOWED.store(allowed, Ordering::Relaxed);
+}
+
+/// Разрешены ли сейчас команды терминала.
+pub fn shell_allowed() -> bool {
+    SHELL_ALLOWED.load(Ordering::Relaxed)
+}
+
+/// Гейт свободных скриптов AppleScript. По умолчанию выключен: AppleScript
+/// умеет `do shell script`, то есть это полноценный shell в обход гейта
+/// команд терминала (CR-2).
+static SCRIPTING_ALLOWED: AtomicBool = AtomicBool::new(false);
+
+/// Разрешить или запретить свободные скрипты AppleScript.
+pub fn set_scripting_allowed(allowed: bool) {
+    SCRIPTING_ALLOWED.store(allowed, Ordering::Relaxed);
+}
+
+/// Разрешены ли сейчас свободные скрипты AppleScript.
+pub fn scripting_allowed() -> bool {
+    SCRIPTING_ALLOWED.load(Ordering::Relaxed)
 }

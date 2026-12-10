@@ -17,14 +17,16 @@ use std::path::{Path, PathBuf};
 
 /// Минимальная версия audio.cpp, совместимая с нашим C API.
 ///
-/// GigaAM-v4 (Zapformer) и потоковый OmniVoice появились в v0.9.7: на более
-/// старых нет ни `audiocpp_stream_*`, ни семейства моделей gigaam_asr —
-/// приложение собралось бы, но озвучка и распознавание не работали бы.
-const MIN_VERSION: (u32, u32, u32) = (0, 9, 7);
+/// GigaAM-v4 (Zapformer) и потоковый OmniVoice появились в v0.9.7, а
+/// потоковое распознавание GigaAM-v4 (сессия mode="streaming" с опцией
+/// gigaam_asr.future_context_ms) — в v0.9.8: на более старых нет ни
+/// `audiocpp_stream_push`, ни семейства моделей gigaam_asr — приложение
+/// собралось бы, но озвучка и распознавание не работали бы.
+const MIN_VERSION: (u32, u32, u32) = (0, 9, 8);
 
 /// Фолбэк на случай, когда сеть недоступна (сборка офлайн): последняя
 /// заведомо рабочая версия.
-const FALLBACK_VERSION: &str = "v0.9.7";
+const FALLBACK_VERSION: &str = "v0.9.8";
 
 /// Версия audio.cpp для сборки.
 ///
@@ -78,7 +80,7 @@ fn json_string_field(json: &str, field: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
-/// Разбор тега "v0.9.7" в (major, minor, patch).
+/// Разбор тега "v0.9.8" в (major, minor, patch).
 fn parse_version(tag: &str) -> Option<(u32, u32, u32)> {
     let t = tag.trim().trim_start_matches('v');
     let mut parts = t.split('.');
@@ -97,8 +99,12 @@ const REQUIRED_SYMBOLS: &[&str] = &[
     "audiocpp_model_load",
     "audiocpp_session_run",
     "audiocpp_stream_start",
+    "audiocpp_stream_push",
     "audiocpp_stream_next_event",
     "audiocpp_stream_finish",
+    "audiocpp_stream_policy",
+    "audiocpp_stream_set_event_callback",
+    "audiocpp_session_backend",
     "audiocpp_result_text",
     "audiocpp_result_audio",
     "audiocpp_result_named_audio",
@@ -183,7 +189,7 @@ fn asset_platform() -> Option<&'static str> {
 }
 
 /// Имя ассета библиотеки заданной версии:
-/// audio-v0.9.7-lib-macos-arm64-metal.tar.gz (на Windows — .zip).
+/// audio-v0.9.8-lib-macos-arm64-metal.tar.gz (на Windows — .zip).
 fn asset_name(version: &str, platform: &str) -> String {
     let ext = if platform.starts_with("windows") {
         "zip"
@@ -307,15 +313,17 @@ fn main() {
     if let Some(v) = parse_version(&version) {
         if v < MIN_VERSION {
             panic!(
-                "audio.cpp {version} старее нужной v{}.{}.{}: в ней нет GigaAM-v4 и \
-                 потокового OmniVoice. Возьми последний релиз.",
+                "audio.cpp {version} старее нужной v{}.{}.{}: в ней нет потокового \
+                 GigaAM-v4 и OmniVoice. Возьми последний релиз.",
                 MIN_VERSION.0, MIN_VERSION.1, MIN_VERSION.2
             );
         }
     } else {
         println!("cargo:warning=jarvis-core: не разобрал версию audio.cpp «{version}»");
     }
-    println!("cargo:warning=jarvis-core: audio.cpp {version}");
+    // Информация, а не предупреждение: версия библиотеки видна при
+    // сборке с -vv, но обычный вывод cargo остаётся чистым.
+    println!("jarvis-core: audio.cpp {version}");
 
     let lib_path = find_file(&lib_dir, lib_file);
     let lib_path = match lib_path {
