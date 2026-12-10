@@ -206,60 +206,14 @@ fn collect(app: Option<&str>) -> Result<Captured> {
     })
 }
 
-/// Выбрать элемент из снимка: сначала точное имя, потом нечёткое (как pick
-/// в macOS ax.rs). Возвращает индекс элемента в снимке.
-fn pick(captured: &Captured, role: &str, name: &str, window: Option<&str>) -> Result<usize> {
-    let in_window = |el: &UiElement| match window {
-        Some(w) if !w.trim().is_empty() => el.window.to_string() == w.trim(),
-        _ => true,
-    };
-    let mut candidates: Vec<&UiElement> = captured
-        .snapshot
-        .elements
-        .iter()
-        .filter(|el| el.role == role)
-        .filter(|el| in_window(el))
-        .collect();
-    // Роль может прийти словом на русском — тогда роль элемента не совпадёт.
-    if candidates.is_empty() {
-        candidates = captured
-            .snapshot
-            .elements
-            .iter()
-            .filter(|el| in_window(el))
-            .collect();
-    }
-    let want = elements::strip_role_words(name);
-    let want = if want.trim().is_empty() {
-        name
-    } else {
-        want.as_str()
-    };
-    let mut scored: Vec<(u32, usize)> = candidates
-        .iter()
-        .map(|el| (elements::score_element(el, want), el.id))
-        .filter(|(score, _)| *score > 0)
-        .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    match scored.first() {
-        Some((score, id)) if *score >= 50 => Ok(*id),
-        Some(_) | None => {
-            // Не нашли — показываем, что есть, чтобы модель выбрала другое имя.
-            let names: Vec<String> = candidates
-                .iter()
-                .take(8)
-                .map(|el| format!("{} «{}»", el.role, el.label()))
-                .collect();
-            Err(anyhow!(
-                "элемент «{name}» не найден. Похожее на экране: {}",
-                if names.is_empty() {
-                    "ничего похожего нет".to_string()
-                } else {
-                    names.join(", ")
-                }
-            ))
-        }
-    }
+/// Выбрать элемент из снимка: сначала точное имя, потом нечёткое.
+///
+/// Нечёткий выбор живёт в самом снимке — тот же, что на macOS: правила
+/// сопоставления не расходятся между ОС, а снимок отвечает за свои данные.
+/// Номер элемента (id) — это и есть его позиция в дереве UIA, поэтому по
+/// нему же находится живой элемент.
+fn pick(captured: &Captured, role: &str, name: &str, window: Option<&str>) -> Result<UiElement> {
+    Ok(captured.snapshot.pick(role, name, window)?)
 }
 
 pub struct ScreenDump {
@@ -287,7 +241,7 @@ impl ScreenDump {
 pub fn read_screen() -> Result<ScreenDump> {
     let captured = collect(None)?;
     Ok(ScreenDump {
-        app: captured.snapshot.app.clone(),
+        app: captured.snapshot.app().to_string(),
         report: captured.snapshot.render(),
     })
 }
@@ -308,10 +262,9 @@ pub fn click_element(
         ));
     }
     let captured = collect(app)?;
-    let id = pick(&captured, &role, name, window)?;
-    let what = captured.snapshot.elements[id].clone();
+    let what = pick(&captured, &role, name, window)?;
     ensure_not_cancelled()?;
-    let target = &captured.live[id];
+    let target = &captured.live[what.id];
     match target.press() {
         Ok(()) => Ok(format!("нажато: {} «{}»", what.role, what.label())),
         Err(e) => {
@@ -360,10 +313,9 @@ pub fn set_field_value(
         ));
     }
     let captured = collect(app)?;
-    let id = pick(&captured, &role, name, window)?;
-    let what = captured.snapshot.elements[id].clone();
+    let what = pick(&captured, &role, name, window)?;
     ensure_not_cancelled()?;
-    let target = &captured.live[id];
+    let target = &captured.live[what.id];
     let _ = target.focus();
     match target.set_value(text) {
         Ok(()) => {}
@@ -405,18 +357,17 @@ pub fn menu_path(app: Option<&str>, path: &[&str]) -> Result<String> {
         } else {
             &["menu item", "menu bar item"]
         };
-        let mut chosen: Option<usize> = None;
+        let mut chosen: Option<UiElement> = None;
         for role in roles {
-            if let Ok(id) = pick(&captured, role, seg, None) {
-                chosen = Some(id);
+            if let Ok(found) = pick(&captured, role, seg, None) {
+                chosen = Some(found);
                 break;
             }
         }
-        let Some(id) = chosen else {
+        let Some(what) = chosen else {
             let names: Vec<String> = captured
                 .snapshot
-                .elements
-                .iter()
+                .elements()
                 .filter(|el| el.role.contains("menu"))
                 .take(8)
                 .map(|el| format!("{} «{}»", el.role, el.label()))
@@ -431,8 +382,7 @@ pub fn menu_path(app: Option<&str>, path: &[&str]) -> Result<String> {
                 }
             );
         };
-        let what = captured.snapshot.elements[id].clone();
-        let target = &captured.live[id];
+        let target = &captured.live[what.id];
         if let Err(e) = target.press() {
             bail!("пункт «{}» не нажался: {e:#}", what.label());
         }

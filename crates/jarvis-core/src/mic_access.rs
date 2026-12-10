@@ -286,12 +286,12 @@ pub fn request() -> &'static str {
 /// наличия самого микрофона.
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub fn status() -> &'static str {
-    mic_probe()
+    probe()
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub fn request() -> &'static str {
-    mic_probe()
+    probe()
 }
 
 /// Есть ли микрофон: pactl (PipeWire/PulseAudio), исключая источники

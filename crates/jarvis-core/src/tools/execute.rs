@@ -7,7 +7,6 @@ use crate::permissions::scripting_allowed;
 use crate::shell::set_cwd;
 use crate::permissions::shell_allowed;
 use crate::speech::AudioMessage;
-use std::process::Command;
 use std::time::Duration;
 use crate::events::EventTx;
 use crate::events::JarvisEvent;
@@ -1202,6 +1201,7 @@ pub(super) fn execute_inner(
 
             #[cfg(target_os = "macos")]
             {
+                use std::process::Command;
                 match Command::new("osascript").args(["-e", &script]).output() {
                     Ok(out) if out.status.success() => {
                         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
