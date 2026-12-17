@@ -3,7 +3,7 @@ resolver = "2"
 members = [
     "crates/spark",
     "crates/jarvis-core",
-    "crates/jarvis-cli", "crates/freefall_experemental",
+    "crates/jarvis-cli", "crates/freefall_experimental",
 ]
 
 [workspace.package]
