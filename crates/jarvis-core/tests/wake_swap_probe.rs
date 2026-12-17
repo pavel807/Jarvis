@@ -52,7 +52,10 @@ fn swap_phrase() {
         if let Some(d) = det2.last_diag()
             && d.encoder_ran
         {
-            decodes.push(format!("rms {:.4} «{}» счёт {:?}", d.rms, d.decoded, d.score));
+            decodes.push(format!(
+                "rms {:.4} «{}» счёт {:?}",
+                d.rms, d.decoded, d.score
+            ));
         }
     }
     eprintln!("после горячей замены сработало: {fired_new}");

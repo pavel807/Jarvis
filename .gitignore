@@ -18,6 +18,7 @@ cookies.json
 memory.json
 learned_commands.json
 schedule.json
+.jarvis_provisioned
 *.toml.tmp
 
 # Служебные каталоги инструментов
@@ -28,7 +29,7 @@ schedule.json
 .DS_Store
 
 # Локальные артефакты отладки
-/jarvis.mp3
+/tools/gigaam/jarvis.mp3
 /Record*.mp3
 /clone_ru.wav
 /reactor_preview.png

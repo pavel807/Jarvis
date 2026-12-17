@@ -1,9 +1,9 @@
 //! Разбор аргументов tool-вызова.
 use super::aliases::GENERIC_NAMES;
-use serde_json::Value;
-use crate::tool_guard::json_value_lossy;
 use super::aliases::lookup_alias;
 use super::aliases::normalize_name;
+use crate::tools::tool_guard::json_value_lossy;
+use serde_json::Value;
 
 /// Извлекает объект аргументов. Поддерживает:
 /// * `{"name":..,"args":{..}}` — канонический вид;
@@ -180,7 +180,7 @@ pub(super) fn arg_string_array_or_split(args: &Value, keys: &[&str]) -> Option<V
 /// Длительность: часы + минуты + секунды суммируются, ноль отклоняется
 /// (см. `tool_guard::duration_seconds`).
 pub(super) fn arg_seconds(args: &Value) -> Option<u64> {
-    crate::tool_guard::duration_seconds(args)
+    crate::tools::tool_guard::duration_seconds(args)
 }
 
 /// Определяет канонический инструмент по имени и аргументам.
@@ -192,8 +192,8 @@ pub(super) fn resolve_tool(name: &str, args: &Value) -> Option<String> {
     // Плагины — динамические имена: знает только реестр плагинов.
     // iOS: плагинов нет (см. mod plugins в lib.rs).
     #[cfg(not(target_os = "ios"))]
-    if crate::plugins::is_plugin_tool(&norm) {
-        if crate::plugins::find(&norm).is_some() {
+    if crate::net::plugins::is_plugin_tool(&norm) {
+        if crate::net::plugins::find(&norm).is_some() {
             return Some(norm);
         }
         return None;
@@ -302,4 +302,3 @@ pub(super) fn tool_blocks(text: &str) -> Vec<&str> {
     }
     out
 }
-

@@ -1,41 +1,41 @@
 //! Исполнение инструмента: проверки, события, верификация.
-use crate::platform::PlaybackGoal;
-use crate::tool_call::ToolCall;
-use crate::tool_call::ToolOutcome;
-use crate::shell::resolve_path;
-use crate::permissions::scripting_allowed;
-use crate::shell::set_cwd;
-use crate::permissions::shell_allowed;
-use crate::speech::AudioMessage;
-use std::time::Duration;
-use crate::events::EventTx;
-use crate::events::JarvisEvent;
-use std::path::Path;
-use std::sync::mpsc::Sender;
-use super::helpers::UTILS_DEFAULT_TAB;
-use super::helpers::UtilsTab;
-use super::helpers::add_note_impl;
+use super::aliases::shell_commands_in_script;
 use super::fs::append_to_file;
 use super::fs::apply_edit;
 use super::fs::autostart_write_forbidden;
-use super::ui::canonical_ui_action;
-use super::ui::canonical_ui_target;
 use super::fs::config_write_forbidden;
-use super::fs::plugin_write_forbidden;
-use super::helpers::create_event_impl;
 use super::fs::glob_in_path;
 use super::fs::humanize_seconds;
-use crate::shell::is_dangerous;
 use super::fs::list_dir;
-use super::helpers::music_control_impl;
-use crate::shell::parse_cd_target;
+use super::fs::plugin_write_forbidden;
 use super::fs::read_lines;
-use crate::shell::run_shell;
 use super::fs::search_in_path;
-use super::aliases::shell_commands_in_script;
-use crate::shell::short_err;
+use super::helpers::UTILS_DEFAULT_TAB;
+use super::helpers::UtilsTab;
+use super::helpers::add_note_impl;
+use super::helpers::create_event_impl;
+use super::helpers::music_control_impl;
 use super::naming::tool_name;
 use super::naming::tool_summary;
+use super::ui::canonical_ui_action;
+use super::ui::canonical_ui_target;
+use crate::audio::speech::AudioMessage;
+use crate::io::shell::is_dangerous;
+use crate::io::shell::parse_cd_target;
+use crate::io::shell::resolve_path;
+use crate::io::shell::run_shell;
+use crate::io::shell::set_cwd;
+use crate::io::shell::short_err;
+use crate::net::permissions::scripting_allowed;
+use crate::net::permissions::shell_allowed;
+use crate::platform::PlaybackGoal;
+use crate::store::events::EventTx;
+use crate::store::events::JarvisEvent;
+use crate::tools::tool_call::ToolCall;
+use crate::tools::tool_call::ToolOutcome;
+use std::path::Path;
+use std::sync::mpsc::Sender;
+use std::time::Duration;
 
 impl ToolCall {
     /// Выполнить инструмент — обёртка над [`execute`] для вызова из
@@ -45,7 +45,6 @@ impl ToolCall {
     }
 }
 
-
 /// Что просил пользователь от плеера.
 ///
 /// Разбираем словами: модель маленькая, а решение о «уже достигнуто» —
@@ -54,10 +53,7 @@ pub fn playback_goal(request: &str) -> PlaybackGoal {
     let lower = request.to_lowercase();
     let words: Vec<String> = lower
         .split_whitespace()
-        .map(|w| {
-            w.trim_matches(|c: char| !c.is_alphanumeric())
-                .to_string()
-        })
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_string())
         .collect();
     let has = |prefixes: &[&str]| {
         words
@@ -150,7 +146,6 @@ pub fn is_side_effect_call(call: &ToolCall) -> bool {
     )
 }
 
-
 /// window_impl сигнализирует неудачу строкой — превращаем в статус.
 pub(super) fn window_text_failed(text: &str) -> bool {
     let lower = text.to_lowercase();
@@ -222,8 +217,8 @@ pub(super) fn window_action_verb(action: &str) -> &'static str {
 /// от друга.
 pub fn spec_for(name: &str) -> Option<crate::agent::ToolSpec> {
     #[cfg(not(target_os = "ios"))]
-    if crate::plugins::is_plugin_tool(name) {
-        return crate::plugins::spec(name);
+    if crate::net::plugins::is_plugin_tool(name) {
+        return crate::net::plugins::spec(name);
     }
     crate::agent::builtin_spec(name)
 }
@@ -398,7 +393,14 @@ pub(super) fn verify_outcome(
                             outcome.speech.clone(),
                             format!("{} — состояние плеера подтверждено", outcome.detail),
                         ),
-                        format!("readback: {}", if want { "плеер играет" } else { "плеер не играет" }),
+                        format!(
+                            "readback: {}",
+                            if want {
+                                "плеер играет"
+                            } else {
+                                "плеер не играет"
+                            }
+                        ),
                     ),
                     Some(_) => {
                         log(format!(
@@ -545,31 +547,31 @@ pub(super) fn execute_inner(
             }
         }
 
-        ToolCall::OpenApp { name } => crate::open_actions::open_app(&name, Some(log)),
+        ToolCall::OpenApp { name } => crate::store::open_actions::open_app(&name, Some(log)),
 
         ToolCall::QuitApp { name } => {
             println!("🔧 quit_app: {name}");
             log(format!("🔧 quit_app: {name}"));
-            crate::commands::quit_app_impl(&name)
+            crate::store::commands::quit_app_impl(&name)
         }
 
         ToolCall::OpenUrl { url, browser } => {
-            crate::open_actions::open_url(&url, browser.as_deref(), Some(log))
+            crate::store::open_actions::open_url(&url, browser.as_deref(), Some(log))
         }
 
-        ToolCall::OpenPath { path } => crate::open_actions::open_path(&path, Some(log)),
+        ToolCall::OpenPath { path } => crate::store::open_actions::open_path(&path, Some(log)),
 
         ToolCall::WebSearch { query } => {
             println!("🔎 web_search: {query}");
             log(format!("🔎 web_search: {query}"));
-            match crate::web::search(&query, 5) {
+            match crate::net::web::search(&query, 5) {
                 Ok(hits) if hits.is_empty() => ToolOutcome::fail("Ничего не нашлось в интернете"),
                 Ok(hits) => {
                     // Тот же формат, что в обычном веб-флоу (build_summary_prompt):
                     // заголовки + сниппеты. Голые домены и заголовки модель
                     // превращает в выдумку по названию.
                     let count = hits.len();
-                    let detail = crate::web::build_summary_prompt(&query, &hits)
+                    let detail = crate::net::web::build_summary_prompt(&query, &hits)
                         .unwrap_or_else(|| "Поиск вернул пустой результат.".to_string());
                     ToolOutcome::with_detail(format!("Нашёл {count} результатов"), detail)
                 }
@@ -596,9 +598,9 @@ pub(super) fn execute_inner(
                     };
                     // Наблюдение не должно съедать окно модели: длинная
                     // страница обрезается по границе слова, с пометкой.
-                    let text = crate::text::truncate_with_marker(
+                    let text = crate::core::text::truncate_with_marker(
                         &text,
-                        crate::web::OBSERVATION_MAX_CHARS,
+                        crate::net::web::OBSERVATION_MAX_CHARS,
                     );
                     return ToolOutcome::with_detail(
                         "Страница прочитана".to_string(),
@@ -608,16 +610,16 @@ pub(super) fn execute_inner(
                 Ok(None) => None,
                 Err(e) => Some(e),
             };
-            match crate::web::fetch_article(&url) {
+            match crate::net::web::fetch_article(&url) {
                 Ok((title, text)) => {
                     let head = if title.is_empty() {
                         String::new()
                     } else {
                         format!("Страница: {title}\n\n")
                     };
-                    let text = crate::text::truncate_with_marker(
+                    let text = crate::core::text::truncate_with_marker(
                         &text,
-                        crate::web::OBSERVATION_MAX_CHARS,
+                        crate::net::web::OBSERVATION_MAX_CHARS,
                     );
                     let mut detail = format!("{head}{text}");
                     // HTTP мог отдать страницу без входа, который есть в
@@ -655,12 +657,12 @@ pub(super) fn execute_inner(
             };
             // Встроенный таймер: окно «Утилиты» тикает, по завершении Джарвис
             // звонит своим рингтоном (циклом) и говорит. Полный контроль у ассистента.
-            crate::timers::start(
+            crate::io::timers::start(
                 events,
                 audio_tx,
                 &label_text,
                 seconds,
-                crate::events::TimerKind::Timer,
+                crate::store::events::TimerKind::Timer,
             );
             ToolOutcome::ok(with_label(format!("Поставил таймер на {human}")))
         }
@@ -668,10 +670,10 @@ pub(super) fn execute_inner(
         ToolCall::TimerStop => {
             println!("🔧 timer_stop");
             log("🔧 timer_stop".to_string());
-            match crate::timers::cancel(events, audio_tx, None, None) {
+            match crate::io::timers::cancel(events, audio_tx, None, None) {
                 Some(timer) => {
                     let left = humanize_seconds(timer.remaining_secs);
-                    let what = if timer.kind == crate::events::TimerKind::Alarm {
+                    let what = if timer.kind == crate::store::events::TimerKind::Alarm {
                         "будильник"
                     } else {
                         "таймер"
@@ -692,10 +694,10 @@ pub(super) fn execute_inner(
         ToolCall::AlarmStop => {
             println!("🔧 alarm_stop");
             log("🔧 alarm_stop".to_string());
-            match crate::timers::cancel(
+            match crate::io::timers::cancel(
                 events,
                 audio_tx,
-                Some(crate::events::TimerKind::Alarm),
+                Some(crate::store::events::TimerKind::Alarm),
                 None,
             ) {
                 Some(alarm) => ToolOutcome::ok(format!("Остановил будильник «{}»", alarm.label)),
@@ -789,12 +791,12 @@ pub(super) fn execute_inner(
                 }
             };
             // Будильник: отдельный рингтон, окно + голос + уведомление приложения.
-            crate::timers::start(
+            crate::io::timers::start(
                 events,
                 audio_tx,
                 &label_text,
                 seconds_from_now,
-                crate::events::TimerKind::Alarm,
+                crate::store::events::TimerKind::Alarm,
             );
             ToolOutcome::ok(with_label(format!("Поставил будильник через {human}")))
         }
@@ -802,7 +804,7 @@ pub(super) fn execute_inner(
         ToolCall::Remember { text } => {
             println!("🔧 remember");
             log("🧠 запоминаю факт".into());
-            if crate::memory::add_facts(std::slice::from_ref(&text)) > 0 {
+            if crate::core::memory::add_facts(std::slice::from_ref(&text)) > 0 {
                 ToolOutcome::ok(format!(
                     "Запомнил: {}",
                     text.chars().take(120).collect::<String>()
@@ -824,15 +826,15 @@ pub(super) fn execute_inner(
                 _ => String::new(),
             };
             let schedule = if let Some(at) = daily_at {
-                crate::schedule::Schedule::Daily { hhmm: at }
+                crate::io::schedule::Schedule::Daily { hhmm: at }
             } else if let Some(minutes) = every_minutes {
-                crate::schedule::Schedule::Interval { minutes }
+                crate::io::schedule::Schedule::Interval { minutes }
             } else {
                 return ToolOutcome::fail(
                     "Не понял повтор: нужен daily_at «ЧЧ:ММ» (каждый день) или every_minutes",
                 );
             };
-            match crate::schedule::add(&prompt, schedule) {
+            match crate::io::schedule::add(&prompt, schedule) {
                 Ok(id) => ToolOutcome::ok(format!(
                     "Поставил в расписание №{id} ({repeat}): {}",
                     prompt.chars().take(80).collect::<String>()
@@ -843,12 +845,12 @@ pub(super) fn execute_inner(
         ToolCall::ScheduleList => {
             println!("🔧 schedule_list");
             log("⏰ список расписаний".into());
-            ToolOutcome::ok(crate::schedule::describe_all())
+            ToolOutcome::ok(crate::io::schedule::describe_all())
         }
         ToolCall::ScheduleRemove { id } => {
             println!("🔧 schedule_remove: {id}");
             log("⏰ убираю задачу".into());
-            if crate::schedule::remove(id) {
+            if crate::io::schedule::remove(id) {
                 ToolOutcome::ok(format!("Задача №{id} убрана из расписания"))
             } else {
                 ToolOutcome::fail(format!("Задачи №{id} нет в расписании"))
@@ -857,8 +859,8 @@ pub(super) fn execute_inner(
         ToolCall::McpCall { server, tool, args } => {
             println!("🔧 mcp_call: {server}/{tool}");
             log(format!("🔌 MCP: {server}/{tool}"));
-            crate::mcp::ensure_connected();
-            match crate::mcp::call(&server, &tool, &args) {
+            crate::net::mcp::ensure_connected();
+            match crate::net::mcp::call(&server, &tool, &args) {
                 Ok(text) => ToolOutcome::with_detail(
                     format!("Выполнил {server}/{tool}"),
                     text.chars().take(2000).collect::<String>(),
@@ -869,11 +871,11 @@ pub(super) fn execute_inner(
         #[cfg(not(target_os = "ios"))]
         ToolCall::PluginRun { tool, args } => {
             let name = tool
-                .strip_prefix(crate::plugins::TOOL_PREFIX)
+                .strip_prefix(crate::net::plugins::TOOL_PREFIX)
                 .unwrap_or(&tool);
             println!("🔌 plugin: {name}");
             log(format!("🔌 Плагин: {name}"));
-            let run = crate::plugins::execute(&tool, &args);
+            let run = crate::net::plugins::execute(&tool, &args);
             // Контракт плагина: код выхода проверен исполнителем, строки
             // «SAY:» — речь плагина. Успех подтверждён exit-кодом, не словом.
             let mut outcome = if run.timed_out {
@@ -945,7 +947,7 @@ pub(super) fn execute_inner(
         ToolCall::UiRead => {
             println!("🔧 ui_read");
             log("👀 ui_read: читаю экран через Accessibility".into());
-            match crate::auto::describe_screen() {
+            match crate::agent::auto::describe_screen() {
                 Ok(description) => {
                     let bounded: String = description.chars().take(1200).collect();
                     ToolOutcome::with_detail("Экран прочитан".to_string(), bounded)
@@ -985,11 +987,12 @@ pub(super) fn execute_inner(
                 "🖱️ ui_click: {role} «{}»",
                 name.chars().take(60).collect::<String>()
             ));
-            match crate::auto::click_element(app.as_deref(), &role, &name, window.as_deref()) {
+            match crate::agent::auto::click_element(app.as_deref(), &role, &name, window.as_deref())
+            {
                 Ok(what) => {
                     // Самопроверка: перечитываем экран, чтобы модель видела
                     // фактический итог клика, а не только сообщение об успехе.
-                    let after = crate::auto::read_screen()
+                    let after = crate::agent::auto::read_screen()
                         .map(|d| d.to_text())
                         .unwrap_or_default();
                     let detail = if after.is_empty() {
@@ -1018,7 +1021,7 @@ pub(super) fn execute_inner(
                 "⌨️ ui_type: в поле «{}»",
                 name.chars().take(60).collect::<String>()
             ));
-            match crate::auto::set_field_value(
+            match crate::agent::auto::set_field_value(
                 app.as_deref(),
                 "text field",
                 &name,
@@ -1048,7 +1051,7 @@ pub(super) fn execute_inner(
             let path_refs: Vec<&str> = path.iter().map(String::as_str).collect();
             println!("🔧 ui_menu: {}", path_refs.join(" → "));
             log(format!("📋 ui_menu: {}", path_refs.join(" → ")));
-            match crate::auto::menu_path(app.as_deref(), &path_refs) {
+            match crate::agent::auto::menu_path(app.as_deref(), &path_refs) {
                 Ok(what) => ToolOutcome::ok(what),
                 Err(e) => ToolOutcome::fail(format!("Пункт меню не выбран: {e:#}")),
             }
@@ -1063,12 +1066,7 @@ pub(super) fn execute_inner(
             let brief = code.chars().take(120).collect::<String>();
             println!("🔧 browser_js: {brief}");
             log(format!("🧩 browser_js: {brief}"));
-            match crate::platform::browser_js(
-                &code,
-                app.as_deref(),
-                expect.as_deref(),
-                goal,
-            ) {
+            match crate::platform::browser_js(&code, app.as_deref(), expect.as_deref(), goal) {
                 Ok(out) => {
                     // Результат целиком — модели (она решает, что делать
                     // дальше), пользователю — короткая фраза.
@@ -1144,8 +1142,8 @@ pub(super) fn execute_inner(
         ToolCall::Calc { expr } => {
             println!("🧮 calc: {expr}");
             log(format!("🧮 calc: {expr}"));
-            match crate::calc::eval(&expr) {
-                Ok(value) => ToolOutcome::ok(crate::calc::speech_number(value)),
+            match crate::store::calc::eval(&expr) {
+                Ok(value) => ToolOutcome::ok(crate::store::calc::speech_number(value)),
                 Err(e) => ToolOutcome::fail(format!("Не удалось вычислить: {e}")),
             }
         }
@@ -1186,7 +1184,7 @@ pub(super) fn execute_inner(
             // «do shell script "…» — это shell внутри AppleScript: отдельный
             // проход структурной проверки обязателен (CR-2).
             for shell_cmd in shell_commands_in_script(&script) {
-                if crate::tool_guard::is_destructive_shell(&shell_cmd) {
+                if crate::tools::tool_guard::is_destructive_shell(&shell_cmd) {
                     println!("🛑 Опасная команда в скрипте заблокирована: {shell_cmd}");
                     return ToolOutcome::fail(format!(
                         "Опасная команда внутри скрипта заблокирована: {shell_cmd}"
@@ -1257,7 +1255,7 @@ pub(super) fn execute_inner(
             // одинаковые вызовы, которые детектор повторов считал застреванием.
             let capped = seconds.clamp(1, 15);
             std::thread::sleep(Duration::from_secs(capped));
-            let seen = crate::observe::brief(&crate::observe::snapshot());
+            let seen = crate::net::observe::brief(&crate::net::observe::snapshot());
             let seen: String = seen.chars().take(600).collect();
             let detail = if seen.trim().is_empty() {
                 format!("Подождал {capped} с")
@@ -1314,18 +1312,21 @@ pub(super) fn execute_inner(
                         .iter()
                         .enumerate()
                         .map(|(index, label)| {
-                            crate::choice::ChoiceOption::new(format!("{} — {label}", index + 1))
+                            crate::core::choice::ChoiceOption::new(format!(
+                                "{} — {label}",
+                                index + 1
+                            ))
                         })
                         .collect();
                     let action_for_choice = action.clone();
-                    crate::choice::offer(
+                    crate::core::choice::offer(
                         prompt.clone(),
                         options,
                         audio_tx.clone(),
                         events.clone(),
                         move |index| {
                             let Some(target) = targets.get(index) else {
-                                return crate::choice::ChoiceActionResult::fail(
+                                return crate::core::choice::ChoiceActionResult::fail(
                                     "Такого окна уже нет",
                                 );
                             };
@@ -1335,9 +1336,9 @@ pub(super) fn execute_inner(
                                 &target.title,
                             );
                             if window_text_failed(&text) {
-                                crate::choice::ChoiceActionResult::fail(text)
+                                crate::core::choice::ChoiceActionResult::fail(text)
                             } else {
-                                crate::choice::ChoiceActionResult::ok(text)
+                                crate::core::choice::ChoiceActionResult::ok(text)
                             }
                         },
                     );
@@ -1496,7 +1497,7 @@ pub(super) fn execute_inner(
         ToolCall::TaskAdd { text } => {
             println!("📝 task_add: {text}");
             log(format!("📝 task_add: {text}"));
-            match crate::tasks::add(&text) {
+            match crate::io::tasks::add(&text) {
                 Ok(t) => ToolOutcome::ok(format!("Записал в задачник задачу {}: {}", t.id, t.text)),
                 Err(e) => ToolOutcome::fail(format!("Не смог записать задачу: {e}")),
             }
@@ -1505,13 +1506,13 @@ pub(super) fn execute_inner(
         ToolCall::TaskList => {
             println!("🗒 task_list");
             log("🗒 task_list".into());
-            ToolOutcome::ok(crate::tasks::speak_list(5))
+            ToolOutcome::ok(crate::io::tasks::speak_list(5))
         }
 
         ToolCall::TaskDone { id } => {
             println!("✅ task_done: {id}");
             log(format!("✅ task_done: {id}"));
-            match crate::tasks::set_done(id, true) {
+            match crate::io::tasks::set_done(id, true) {
                 Some(t) => ToolOutcome::ok(format!("Закрыл задачу {}: {}", t.id, t.text)),
                 None => ToolOutcome::fail(format!("Задачи {} нет", id)),
             }
@@ -1520,7 +1521,7 @@ pub(super) fn execute_inner(
         ToolCall::TaskRemove { id } => {
             println!("🗑 task_remove: {id}");
             log(format!("🗑 task_remove: {id}"));
-            match crate::tasks::remove(id) {
+            match crate::io::tasks::remove(id) {
                 Some(t) => ToolOutcome::ok(format!("Удалил задачу {}: {}", t.id, t.text)),
                 None => ToolOutcome::fail(format!("Задачи {} нет", id)),
             }
@@ -1538,7 +1539,7 @@ pub(super) fn execute_inner(
         }
 
         ToolCall::TaskOpen => {
-            let path = crate::tasks::path();
+            let path = crate::io::tasks::path();
             let p = path.to_string_lossy().to_string();
             println!("🗒 task_open: {p}");
             log(format!("🗒 task_open: {p}"));
@@ -1551,7 +1552,7 @@ pub(super) fn execute_inner(
         ToolCall::RunCommand { name, args } => {
             println!("🔧 run_command: {name}");
             log(format!("🔧 run_command: {name}"));
-            crate::commands::run_command_tool(&name, &args, events)
+            crate::store::commands::run_command_tool(&name, &args, events)
         }
 
         ToolCall::SendMessage { to, text, channel } => {
@@ -1559,15 +1560,15 @@ pub(super) fn execute_inner(
             log(format!("💬 send_message: {to}"));
             // Данных не хватает — спрашиваем голосом и ждём следующую
             // реплику: «Кому писать?» → «Что написать?» → отправлено.
-            let channel = crate::messaging::Channel::parse(channel.as_deref().unwrap_or(""));
+            let channel = crate::net::messaging::Channel::parse(channel.as_deref().unwrap_or(""));
             let contact = (!to.trim().is_empty()).then(|| to.trim().to_string());
             let body = (!text.trim().is_empty()).then(|| text.trim().to_string());
-            match crate::messaging::begin(channel, contact, body) {
+            match crate::net::messaging::begin(channel, contact, body) {
                 Some(missing) => {
                     let question = missing.question();
                     ToolOutcome::with_detail(question, format!("Ждём: {question}"))
                 }
-                None => match crate::messaging::send(channel, &to, &text) {
+                None => match crate::net::messaging::send(channel, &to, &text) {
                     Ok(msg) => ToolOutcome::ok(msg),
                     Err(reason) => ToolOutcome::fail(format!("Не отправил: {reason}")),
                 },
@@ -1576,7 +1577,7 @@ pub(super) fn execute_inner(
         ToolCall::ReadTelegramChannel { channel, query } => {
             println!("📰 read_telegram_channel: {channel}");
             log(format!("📰 read_telegram_channel: {channel}"));
-            match crate::telegram_api::channel_posts(&channel, 12) {
+            match crate::net::telegram_api::channel_posts(&channel, 12) {
                 Ok(posts) => {
                     // Вопрос пользователя идёт в текст для модели: посты она
                     // пересказывает сама, отвечая на заданный вопрос.
@@ -1615,4 +1616,3 @@ pub(super) fn execute_inner(
 
     outcome
 }
-

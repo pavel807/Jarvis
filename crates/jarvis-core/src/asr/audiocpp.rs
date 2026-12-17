@@ -48,7 +48,10 @@ pub fn merge_interim(current: &str, part: &str) -> String {
 /// 640 мс). По умолчанию 640 — как в апстриме: меньше значит отклик быстрее,
 /// но точность ниже.
 pub fn default_context_ms() -> u32 {
-    match std::env::var("JARVIS_ASR_STREAM_CONTEXT_MS").ok().as_deref() {
+    match std::env::var("JARVIS_ASR_STREAM_CONTEXT_MS")
+        .ok()
+        .as_deref()
+    {
         Some("160") => 160,
         Some("320") => 320,
         _ => 640,
@@ -91,7 +94,7 @@ impl Head {
 #[cfg(audiocpp_linked)]
 mod imp {
     use super::{Head, SAMPLE_RATE};
-    use crate::audiocpp_ffi::{
+    use crate::asr::audiocpp_ffi::{
         AbiResult, BackendConfig, CStrPtr, Model, ModelConfig, Options, Registry, Request, Session,
         check, check_abi,
     };
@@ -130,7 +133,7 @@ mod imp {
         pub fn load(gguf: &Path, backend: &str, threads: i32) -> Result<Self> {
             check_abi().context("audio.cpp: несовместимый ABI")?;
             // Логи библиотеки (Metal-компиляция ядер) — в нашу консоль.
-            crate::audiocpp_log::install();
+            crate::asr::audiocpp_log::install();
             let path = CStrPtr::new(&gguf.to_string_lossy());
             let family = CStrPtr::new("gigaam_asr");
             let config = ModelConfig {
@@ -153,12 +156,15 @@ mod imp {
             unsafe {
                 let mut registry: *mut Registry = std::ptr::null_mut();
                 check(
-                    crate::audiocpp_ffi::audiocpp_registry_create(std::ptr::null(), &mut registry),
+                    crate::asr::audiocpp_ffi::audiocpp_registry_create(
+                        std::ptr::null(),
+                        &mut registry,
+                    ),
                     "audiocpp_registry_create",
                 )?;
                 let mut model: *mut Model = std::ptr::null_mut();
                 if let Err(e) = check(
-                    crate::audiocpp_ffi::audiocpp_model_load(
+                    crate::asr::audiocpp_ffi::audiocpp_model_load(
                         registry,
                         path.as_ptr(),
                         &config,
@@ -167,7 +173,7 @@ mod imp {
                     ),
                     "audiocpp_model_load",
                 ) {
-                    crate::audiocpp_ffi::audiocpp_registry_free(registry);
+                    crate::asr::audiocpp_ffi::audiocpp_registry_free(registry);
                     return Err(e.context("не загрузить модель GigaAM-v4 (audio.cpp)"));
                 }
                 let mut raw: *mut Session = std::ptr::null_mut();
@@ -175,13 +181,13 @@ mod imp {
                 for (head, slot) in [(Head::Raw, &mut raw), (Head::E2e, &mut e2e)] {
                     let options = OptionsGuard::new();
                     if let Err(e) = options.set("gigaam_asr.head", head.name()) {
-                        crate::audiocpp_ffi::audiocpp_model_free(model);
-                        crate::audiocpp_ffi::audiocpp_registry_free(registry);
+                        crate::asr::audiocpp_ffi::audiocpp_model_free(model);
+                        crate::asr::audiocpp_ffi::audiocpp_registry_free(registry);
                         return Err(e.context("не задать опцию сессии gigaam_asr.head"));
                     }
                     let mut session: *mut Session = std::ptr::null_mut();
                     let res = check(
-                        crate::audiocpp_ffi::audiocpp_session_create(
+                        crate::asr::audiocpp_ffi::audiocpp_session_create(
                             model,
                             task.as_ptr(),
                             mode.as_ptr(),
@@ -192,8 +198,8 @@ mod imp {
                         "audiocpp_session_create",
                     );
                     if let Err(e) = res {
-                        crate::audiocpp_ffi::audiocpp_model_free(model);
-                        crate::audiocpp_ffi::audiocpp_registry_free(registry);
+                        crate::asr::audiocpp_ffi::audiocpp_model_free(model);
+                        crate::asr::audiocpp_ffi::audiocpp_registry_free(registry);
                         return Err(e.context("не поднять сессию ASR GigaAM-v4"));
                     }
                     *slot = session;
@@ -221,13 +227,13 @@ mod imp {
             // SAFETY: хендл запроса создан библиотекой и живёт до audiocpp_request_free;
             // аудио передаётся срезом Rust — указатель валиден на время вызова.
             unsafe {
-                let request = crate::audiocpp_ffi::audiocpp_request_create();
+                let request = crate::asr::audiocpp_ffi::audiocpp_request_create();
                 if request.is_null() {
                     bail!("audiocpp_request_create вернул null");
                 }
                 let guard = RequestGuard(request);
                 check(
-                    crate::audiocpp_ffi::audiocpp_request_set_audio(
+                    crate::asr::audiocpp_ffi::audiocpp_request_set_audio(
                         guard.0,
                         samples.as_ptr() as *const c_float,
                         samples.len(),
@@ -238,14 +244,14 @@ mod imp {
                 )?;
                 let mut result: *mut AbiResult = std::ptr::null_mut();
                 check(
-                    crate::audiocpp_ffi::audiocpp_session_run(session, guard.0, &mut result),
+                    crate::asr::audiocpp_ffi::audiocpp_session_run(session, guard.0, &mut result),
                     "audiocpp_session_run",
                 )?;
                 let result_guard = ResultGuard(result);
                 let mut text: *const std::os::raw::c_char = std::ptr::null();
                 let mut language: *const std::os::raw::c_char = std::ptr::null();
                 check(
-                    crate::audiocpp_ffi::audiocpp_result_text(
+                    crate::asr::audiocpp_ffi::audiocpp_result_text(
                         result_guard.0,
                         &mut text,
                         &mut language,
@@ -306,7 +312,7 @@ mod imp {
                 )?;
                 let mut session: *mut Session = std::ptr::null_mut();
                 check(
-                    crate::audiocpp_ffi::audiocpp_session_create(
+                    crate::asr::audiocpp_ffi::audiocpp_session_create(
                         self.model,
                         task.as_ptr(),
                         mode.as_ptr(),
@@ -325,7 +331,7 @@ mod imp {
             // влияет, но соблюдать просьбу дешевле.
             let mut preferred: i64 = 0;
             unsafe {
-                let _ = crate::audiocpp_ffi::audiocpp_stream_policy(
+                let _ = crate::asr::audiocpp_ffi::audiocpp_stream_policy(
                     session_guard.0,
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
@@ -341,14 +347,17 @@ mod imp {
 
             // Запрос: пустой аудио — только опции. Метки слов не нужны,
             // но текст приходит из финального события.
-            let request = unsafe { crate::audiocpp_ffi::audiocpp_request_create() };
+            let request = unsafe { crate::asr::audiocpp_ffi::audiocpp_request_create() };
             if request.is_null() {
                 bail!("audiocpp_request_create вернул null");
             }
             let request_guard = RequestGuard(request);
             unsafe {
                 check(
-                    crate::audiocpp_ffi::audiocpp_stream_start(session_guard.0, request_guard.0),
+                    crate::asr::audiocpp_ffi::audiocpp_stream_start(
+                        session_guard.0,
+                        request_guard.0,
+                    ),
                     "audiocpp_stream_start",
                 )?;
             }
@@ -361,10 +370,10 @@ mod imp {
             while offset < samples.len() {
                 let end = (offset + chunk).min(samples.len());
                 let slice = &samples[offset..end];
-                let mut event: *mut crate::audiocpp_ffi::Event = std::ptr::null_mut();
+                let mut event: *mut crate::asr::audiocpp_ffi::Event = std::ptr::null_mut();
                 unsafe {
                     check(
-                        crate::audiocpp_ffi::audiocpp_stream_push(
+                        crate::asr::audiocpp_ffi::audiocpp_stream_push(
                             session_guard.0,
                             slice.as_ptr(),
                             slice.len(),
@@ -391,7 +400,7 @@ mod imp {
             let mut result: *mut AbiResult = std::ptr::null_mut();
             unsafe {
                 check(
-                    crate::audiocpp_ffi::audiocpp_stream_finish(session_guard.0, &mut result),
+                    crate::asr::audiocpp_ffi::audiocpp_stream_finish(session_guard.0, &mut result),
                     "audiocpp_stream_finish",
                 )?;
             }
@@ -472,7 +481,10 @@ mod imp {
                 }
                 if opt_err.is_none() {
                     opt_err = options
-                        .set("gigaam_asr.future_context_ms", &future_context_ms.to_string())
+                        .set(
+                            "gigaam_asr.future_context_ms",
+                            &future_context_ms.to_string(),
+                        )
                         .err();
                 }
                 if let Some(e) = opt_err {
@@ -483,7 +495,7 @@ mod imp {
                 // вызова; опции копируются библиотекой при создании сессии.
                 let created = unsafe {
                     check(
-                        crate::audiocpp_ffi::audiocpp_session_create(
+                        crate::asr::audiocpp_ffi::audiocpp_session_create(
                             asr.model,
                             task.as_ptr(),
                             mode.as_ptr(),
@@ -506,10 +518,10 @@ mod imp {
                 bail!("не поднять сессию стриминга GigaAM-v4: {e:#}");
             }
 
-            let request = unsafe { crate::audiocpp_ffi::audiocpp_request_create() };
+            let request = unsafe { crate::asr::audiocpp_ffi::audiocpp_request_create() };
             if request.is_null() {
                 // SAFETY: сессия создана библиотекой — её нужно освободить.
-                unsafe { crate::audiocpp_ffi::audiocpp_session_free(session) };
+                unsafe { crate::asr::audiocpp_ffi::audiocpp_session_free(session) };
                 bail!("audiocpp_request_create вернул null");
             }
             let mut stream = Self {
@@ -524,7 +536,7 @@ mod imp {
             // хочет (для GigaAM — 20 мс).
             let mut preferred: i64 = 0;
             unsafe {
-                let _ = crate::audiocpp_ffi::audiocpp_stream_policy(
+                let _ = crate::asr::audiocpp_ffi::audiocpp_stream_policy(
                     stream.session,
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
@@ -539,7 +551,7 @@ mod imp {
             // освобождается через Drop — хендлы не текут.
             unsafe {
                 check(
-                    crate::audiocpp_ffi::audiocpp_stream_start(stream.session, stream.request),
+                    crate::asr::audiocpp_ffi::audiocpp_stream_start(stream.session, stream.request),
                     "audiocpp_stream_start",
                 )?;
             }
@@ -551,7 +563,7 @@ mod imp {
             // SAFETY: сессия и запрос живут до конца вызова.
             unsafe {
                 check(
-                    crate::audiocpp_ffi::audiocpp_stream_start(self.session, self.request),
+                    crate::asr::audiocpp_ffi::audiocpp_stream_start(self.session, self.request),
                     "audiocpp_stream_start",
                 )?;
             }
@@ -573,12 +585,12 @@ mod imp {
             while offset < samples.len() {
                 let end = (offset + self.chunk).min(samples.len());
                 let slice = &samples[offset..end];
-                let mut event: *mut crate::audiocpp_ffi::Event = std::ptr::null_mut();
+                let mut event: *mut crate::asr::audiocpp_ffi::Event = std::ptr::null_mut();
                 // SAFETY: срез живёт до конца вызова; хендл события
                 // освобождается через EventGuard.
                 unsafe {
                     check(
-                        crate::audiocpp_ffi::audiocpp_stream_push(
+                        crate::asr::audiocpp_ffi::audiocpp_stream_push(
                             self.session,
                             slice.as_ptr(),
                             slice.len(),
@@ -601,12 +613,12 @@ mod imp {
                 // События, которые семейство положило само (например, активность
                 // голоса): забираем все.
                 loop {
-                    let mut extra: *mut crate::audiocpp_ffi::Event = std::ptr::null_mut();
+                    let mut extra: *mut crate::asr::audiocpp_ffi::Event = std::ptr::null_mut();
                     // SAFETY: сессия жива; хендл события освобождается через
                     // EventGuard.
                     unsafe {
                         check(
-                            crate::audiocpp_ffi::audiocpp_stream_next_event(
+                            crate::asr::audiocpp_ffi::audiocpp_stream_next_event(
                                 self.session,
                                 &mut extra,
                             ),
@@ -635,7 +647,7 @@ mod imp {
             // SAFETY: хендл результата живёт до audiocpp_result_free.
             unsafe {
                 check(
-                    crate::audiocpp_ffi::audiocpp_stream_finish(self.session, &mut result),
+                    crate::asr::audiocpp_ffi::audiocpp_stream_finish(self.session, &mut result),
                     "audiocpp_stream_finish",
                 )?;
             }
@@ -654,7 +666,7 @@ mod imp {
         pub fn abort(&mut self) {
             // SAFETY: сессия жива; сброс сбрасывает поток в библиотеке.
             unsafe {
-                let _ = crate::audiocpp_ffi::audiocpp_stream_reset(self.session);
+                let _ = crate::asr::audiocpp_ffi::audiocpp_stream_reset(self.session);
             }
             self.next_start_sample = 0;
             self.interim.clear();
@@ -672,10 +684,10 @@ mod imp {
             // SAFETY: хендлы созданы библиотекой, каждый освобождается один раз.
             unsafe {
                 if !self.session.is_null() {
-                    crate::audiocpp_ffi::audiocpp_session_free(self.session);
+                    crate::asr::audiocpp_ffi::audiocpp_session_free(self.session);
                 }
                 if !self.request.is_null() {
-                    crate::audiocpp_ffi::audiocpp_request_free(self.request);
+                    crate::asr::audiocpp_ffi::audiocpp_request_free(self.request);
                 }
             }
         }
@@ -683,11 +695,11 @@ mod imp {
 
     /// Текст события потока: событие читается через те же accessors, что и
     /// результат. None — у события нет текста (например, voice activity).
-    fn event_text(event: *const crate::audiocpp_ffi::Event) -> Option<String> {
+    fn event_text(event: *const crate::asr::audiocpp_ffi::Event) -> Option<String> {
         // SAFETY: событие живёт до audiocpp_event_free; результат заимствован
         // у события и тоже живёт до его освобождения.
         unsafe {
-            let result = crate::audiocpp_ffi::audiocpp_event_as_result(event);
+            let result = crate::asr::audiocpp_ffi::audiocpp_event_as_result(event);
             if result.is_null() {
                 return None;
             }
@@ -701,8 +713,8 @@ mod imp {
         unsafe {
             let mut text: *const std::os::raw::c_char = std::ptr::null();
             let mut language: *const std::os::raw::c_char = std::ptr::null();
-            if crate::audiocpp_ffi::audiocpp_result_text(result, &mut text, &mut language)
-                == crate::audiocpp_ffi::AUDIOCPP_OK
+            if crate::asr::audiocpp_ffi::audiocpp_result_text(result, &mut text, &mut language)
+                == crate::asr::audiocpp_ffi::AUDIOCPP_OK
                 && !text.is_null()
             {
                 Some(CStr::from_ptr(text).to_string_lossy().into_owned())
@@ -718,16 +730,16 @@ mod imp {
             // раз и в обратном порядке (сессии → модель → реестр).
             unsafe {
                 if !self.raw.is_null() {
-                    crate::audiocpp_ffi::audiocpp_session_free(self.raw);
+                    crate::asr::audiocpp_ffi::audiocpp_session_free(self.raw);
                 }
                 if !self.e2e.is_null() {
-                    crate::audiocpp_ffi::audiocpp_session_free(self.e2e);
+                    crate::asr::audiocpp_ffi::audiocpp_session_free(self.e2e);
                 }
                 if !self.model.is_null() {
-                    crate::audiocpp_ffi::audiocpp_model_free(self.model);
+                    crate::asr::audiocpp_ffi::audiocpp_model_free(self.model);
                 }
                 if !self.registry.is_null() {
-                    crate::audiocpp_ffi::audiocpp_registry_free(self.registry);
+                    crate::asr::audiocpp_ffi::audiocpp_registry_free(self.registry);
                 }
             }
         }
@@ -739,7 +751,7 @@ mod imp {
     impl OptionsGuard {
         fn new() -> Self {
             // SAFETY: options создаёт библиотека; указатель валиден до free.
-            Self(unsafe { crate::audiocpp_ffi::audiocpp_options_create() })
+            Self(unsafe { crate::asr::audiocpp_ffi::audiocpp_options_create() })
         }
 
         fn set(&self, key: &str, value: &str) -> Result<()> {
@@ -748,7 +760,7 @@ mod imp {
             check(
                 // SAFETY: ключ и значение — C-строки, живут до конца вызова.
                 unsafe {
-                    crate::audiocpp_ffi::audiocpp_options_set(self.0, k.as_ptr(), v.as_ptr())
+                    crate::asr::audiocpp_ffi::audiocpp_options_set(self.0, k.as_ptr(), v.as_ptr())
                 },
                 "audiocpp_options_set",
             )
@@ -759,7 +771,7 @@ mod imp {
         fn drop(&mut self) {
             if !self.0.is_null() {
                 // SAFETY: освобождение хендла, созданного библиотекой.
-                unsafe { crate::audiocpp_ffi::audiocpp_options_free(self.0) };
+                unsafe { crate::asr::audiocpp_ffi::audiocpp_options_free(self.0) };
             }
         }
     }
@@ -772,19 +784,19 @@ mod imp {
         fn drop(&mut self) {
             if !self.0.is_null() {
                 // SAFETY: освобождение хендла, созданного библиотекой.
-                unsafe { crate::audiocpp_ffi::audiocpp_session_free(self.0) };
+                unsafe { crate::asr::audiocpp_ffi::audiocpp_session_free(self.0) };
             }
         }
     }
 
     /// Событие потока: освобождается после чтения текста.
-    struct EventGuard(*mut crate::audiocpp_ffi::Event);
+    struct EventGuard(*mut crate::asr::audiocpp_ffi::Event);
 
     impl Drop for EventGuard {
         fn drop(&mut self) {
             if !self.0.is_null() {
                 // SAFETY: освобождение хендла, созданного библиотекой.
-                unsafe { crate::audiocpp_ffi::audiocpp_event_free(self.0) };
+                unsafe { crate::asr::audiocpp_ffi::audiocpp_event_free(self.0) };
             }
         }
     }
@@ -794,7 +806,7 @@ mod imp {
         fn drop(&mut self) {
             if !self.0.is_null() {
                 // SAFETY: освобождение хендла, созданного библиотекой.
-                unsafe { crate::audiocpp_ffi::audiocpp_request_free(self.0) };
+                unsafe { crate::asr::audiocpp_ffi::audiocpp_request_free(self.0) };
             }
         }
     }
@@ -804,7 +816,7 @@ mod imp {
         fn drop(&mut self) {
             if !self.0.is_null() {
                 // SAFETY: освобождение хендла, созданного библиотекой.
-                unsafe { crate::audiocpp_ffi::audiocpp_result_free(self.0) };
+                unsafe { crate::asr::audiocpp_ffi::audiocpp_result_free(self.0) };
             }
         }
     }
@@ -880,12 +892,18 @@ mod tests {
 
     #[test]
     fn событие_целиком_заменяет_текст() {
-        assert_eq!(merge_interim("Запро", "Запрос выполнен, сэр."), "Запрос выполнен, сэр.");
+        assert_eq!(
+            merge_interim("Запро", "Запрос выполнен, сэр."),
+            "Запрос выполнен, сэр."
+        );
     }
 
     #[test]
     fn повтор_того_же_куска_не_дублируется() {
-        assert_eq!(merge_interim("Запрос выполнен", " выполнен"), "Запрос выполнен");
+        assert_eq!(
+            merge_interim("Запрос выполнен", " выполнен"),
+            "Запрос выполнен"
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Разбор просьб пользователя в действия интерфейса.
-use crate::tool_call::ToolCall;
-use crate::tool_call::ToolOutcome;
+use crate::tools::tool_call::ToolCall;
+use crate::tools::tool_call::ToolOutcome;
 
 /// Канонические действия интерфейса. Модель и быстрый путь могут прислать
 /// английское имя, русское слово или слитный вариант — приводим к одному.
@@ -10,12 +10,20 @@ pub fn canonical_ui_action(raw: &str) -> Option<&'static str> {
     let t = raw
         .trim()
         .to_lowercase()
-        .replace(' ', "_").replace('-', "_");
+        .replace(' ', "_")
+        .replace('-', "_");
     Some(match t.as_str() {
-        "open_view" | "view" | "open_tab" | "show_view" | "switch_view" | "перейти"
+        "open_view"
+        | "view"
+        | "open_tab"
+        | "show_view"
+        | "switch_view"
+        | "перейти"
         | "открыть_вкладку" => "open_view",
         "open_settings" | "settings" | "show_settings" | "настройки" => "open_settings",
-        "close_settings" | "hide_settings" | "закрыть_настройки" => "close_settings",
+        "close_settings" | "hide_settings" | "закрыть_настройки" => {
+            "close_settings"
+        }
         "toggle_mini" | "mini_toggle" | "мини" => "toggle_mini",
         "mini_on" | "open_mini" | "enable_mini" | "включить_мини" => "mini_on",
         "mini_off" | "close_mini" | "disable_mini" | "выключить_мини" => "mini_off",
@@ -127,11 +135,14 @@ pub fn ui_action_from_prompt(prompt: &str) -> Option<(&'static str, Option<&'sta
     }
 
     // Mini-режим. «Сверни в мини» — включить, «верни обычное окно» — выйти.
-    if t.contains("мини") && has(&["режим", "окн", "вид", "сверни", "разверни"]) {
-        if has(&["выключ", "отключ", "обычн", "больш", "разверни", "выйди"]) {
+    if t.contains("мини") && has(&["режим", "окн", "вид", "сверни", "разверни"])
+    {
+        if has(&["выключ", "отключ", "обычн", "больш", "разверни", "выйди"])
+        {
             return Some(("mini_off", None));
         }
-        if has(&["включ", "открой", "переключ", "сверни", "малень"]) {
+        if has(&["включ", "открой", "переключ", "сверни", "малень"])
+        {
             return Some(("mini_on", None));
         }
         return Some(("toggle_mini", None));
@@ -163,12 +174,14 @@ pub fn ui_action_from_prompt(prompt: &str) -> Option<(&'static str, Option<&'sta
         if t.contains("пауз") || t.contains("приостанов") {
             return Some(("pause", None));
         }
-        if has(&["продолжи", "возобнови", "сними с паузы", "сними паузу"]) {
+        if has(&["продолжи", "возобнови", "сними с паузы", "сними паузу"])
+        {
             return Some(("resume", None));
         }
     }
 
-    if has(&["озвуч", "голосом", "проговарива", "говорить вслух"]) {
+    if has(&["озвуч", "голосом", "проговарива", "говорить вслух"])
+    {
         if has(&["выключ", "отключ", "не говори", "молчи"]) {
             return Some(("tts_off", None));
         }
@@ -814,7 +827,7 @@ pub fn window_control(action: &str, app: Option<&str>) -> String {
 
 /// Публичная обёртка для быстрого пути запуска (llm::ask).
 pub fn open_app_by_name(name: &str) -> ToolOutcome {
-    crate::open_actions::open_app(name, None)
+    crate::store::open_actions::open_app(name, None)
 }
 
 /// Быстрый путь «открой X»: после триггера остаётся имя, которое разрешается
@@ -866,8 +879,3 @@ pub fn try_open_app_from_prompt(prompt: &str) -> Option<String> {
 // =========================================================================
 // Утилиты
 // =========================================================================
-
-
-
-
-

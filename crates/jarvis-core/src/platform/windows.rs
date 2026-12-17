@@ -373,7 +373,7 @@ pub fn app_open(name: &str) -> Result<String, String> {
     if want.is_empty() {
         return Err("Пустое имя приложения".to_string());
     }
-    if crate::text::compact_name(want) == "браузер" {
+    if crate::core::text::compact_name(want) == "браузер" {
         return open_default_browser();
     }
 
@@ -636,7 +636,7 @@ pub fn window_control(action: &str, app: Option<&str>) -> String {
         }
         // «Сверни окно браузера» — окно браузера по умолчанию, а не нечто
         // первое попавшееся.
-        Some(wanted) if crate::text::compact_name(wanted) == "браузер" => {
+        Some(wanted) if crate::core::text::compact_name(wanted) == "браузер" => {
             act_on_browser_window(action)
         }
         Some(wanted) => {
@@ -735,7 +735,6 @@ pub fn read_browser_page(_url: &str) -> Result<Option<(String, String)>, String>
 pub fn login_required() -> Option<String> {
     None
 }
-
 
 /// Играет ли сейчас звук: на Windows состояние SMTC-плеера не читается
 /// без отдельного скрипта — честный отказ вместо выдумки.
@@ -905,7 +904,7 @@ $m | ForEach-Object {{ $null = $_.WmiSetBrightness(1, {percent}) }};
 }
 
 pub fn screenshot() -> Option<String> {
-    let path = crate::paths::temp_path("jarvis_screenshot.png");
+    let path = crate::io::paths::temp_path("jarvis_screenshot.png");
     // Старый файл не должен сойти за свежий снимок.
     let _ = std::fs::remove_file(&path);
     let script = format!(

@@ -1,11 +1,11 @@
 //! Системные действия Linux: звук, медиа, буфер, сеть.
-use std::process::Command;
-use std::path::Path;
-use std::process::Stdio;
-use crate::platform::command_exists;
 use super::apps::in_wayland_session;
 use super::apps::run;
 use super::apps::run_ok;
+use crate::platform::command_exists;
+use std::path::Path;
+use std::process::Command;
+use std::process::Stdio;
 
 pub(super) fn playerctl_status() -> Option<String> {
     let out = run("playerctl", &["status"]).ok()?;
@@ -39,7 +39,6 @@ pub fn read_browser_page(_url: &str) -> Result<Option<(String, String)>, String>
 pub fn login_required() -> Option<String> {
     None
 }
-
 
 /// Играет ли сейчас звук: состояние плеера читается через MPRIS.
 pub fn music_playing(_app: Option<&str>) -> Option<bool> {
@@ -216,7 +215,7 @@ pub fn get_volume() -> Option<u8> {
 }
 
 pub fn screenshot() -> Option<String> {
-    let path = crate::paths::temp_path("jarvis_screenshot.png");
+    let path = crate::io::paths::temp_path("jarvis_screenshot.png");
     // Старый файл от прошлого раза не должен сойти за свежий снимок:
     // иначе проверка «файл существует» прошла бы даже при неудаче утилиты.
     let _ = std::fs::remove_file(&path);

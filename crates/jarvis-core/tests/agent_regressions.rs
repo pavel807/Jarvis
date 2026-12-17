@@ -56,9 +56,15 @@ fn shipped_alias_file_has_mash_aliases() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../site_aliases.json");
     let raw = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("не читается {}: {e}", path.display()));
-    let map: BTreeMap<String, String> =
-        serde_json::from_str(&raw).expect("словарь не разобран");
-    for alias in ["мэш", "меш", "mesh", "mash", "электронный дневник", "дневник"] {
+    let map: BTreeMap<String, String> = serde_json::from_str(&raw).expect("словарь не разобран");
+    for alias in [
+        "мэш",
+        "меш",
+        "mesh",
+        "mash",
+        "электронный дневник",
+        "дневник",
+    ] {
         let key = jarvis_core::site_cache::normalize_alias_key(alias);
         let url = map
             .get(&key)
@@ -109,7 +115,10 @@ fn page_read_request_keeps_words_and_asks_llm() {
     let phrase = "На текущей странице прочитай, что такое меш";
     assert!(jarvis_core::web::is_page_read_request(phrase));
     let target = jarvis_core::web::read_article_target(phrase).expect("предмет");
-    assert!(target.contains("что такое меш"), "фраза развалилась: {target}");
+    assert!(
+        target.contains("что такое меш"),
+        "фраза развалилась: {target}"
+    );
     assert!(
         jarvis_core::web::read_aloud_target(phrase).is_none(),
         "озвучка фразы пользователя вместо чтения страницы"
@@ -147,6 +156,12 @@ fn login_page_detection_stops_automation() {
 fn agent_prompt_contains_site_rules() {
     let prompt = jarvis_core::router::action_prompt_for("открой сайт меш");
     assert!(prompt.contains("Сайты и URL:"), "нет блока про сайты");
-    assert!(prompt.contains("Никогда не вводи пароли и коды"), "нет запрета на пароли");
-    assert!(prompt.contains("пустой ответ недопустим"), "нет запрета на пустой ответ");
+    assert!(
+        prompt.contains("Никогда не вводи пароли и коды"),
+        "нет запрета на пароли"
+    );
+    assert!(
+        prompt.contains("пустой ответ недопустим"),
+        "нет запрета на пустой ответ"
+    );
 }

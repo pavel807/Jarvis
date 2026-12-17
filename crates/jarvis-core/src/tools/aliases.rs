@@ -12,12 +12,6 @@ pub(super) fn normalize_name(raw: &str) -> String {
         .to_string()
 }
 
-
-
-
-
-
-
 /// Команды оболочки, спрятанные в `do shell script "…"`.
 ///
 /// Первое слово такого сегмента — «do», поэтому структурный анализатор
@@ -459,4 +453,3 @@ pub(super) const GENERIC_NAMES: &[&str] = &[
 pub(super) fn lookup_alias(norm: &str) -> Option<&'static str> {
     ALIASES.iter().find(|(a, _)| *a == norm).map(|(_, c)| *c)
 }
-

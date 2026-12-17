@@ -58,7 +58,7 @@ impl BurnEngine {
         // Модели не качаются сами: что скачать — решает пользователь (Настройки
         // → Модель или мастер первого запуска). Здесь только честная ошибка,
         // если выбранной модели на диске нет.
-        if !crate::model_fetch::qwen35_ready(&dir) {
+        if !crate::voice::model_fetch::qwen35_ready(&dir) {
             bail!(
                 "Модель {} не скачана (каталог {} пуст или неполон). Выбери «Скачать» в Настройках → Модель — загрузка покажет прогресс и подключит модель сама",
                 config::model_name(),
@@ -248,9 +248,9 @@ impl BurnEngine {
         const LOOP_MAX_HITS: u32 = 3;
 
         let t_prefill = Instant::now();
-        let mut logits = self
-            .model
-            .forward(&context[prefill_from..], prefill_from, &mut self.cache)?;
+        let mut logits =
+            self.model
+                .forward(&context[prefill_from..], prefill_from, &mut self.cache)?;
         let mut next_pos = context.len();
         let t_prefill = t_prefill.elapsed();
         let t_decode = Instant::now();
@@ -329,7 +329,7 @@ impl BurnEngine {
             }
 
             // JSON инструмента уже валиден — продолжать незачем.
-            if is_tool_call == Some(true) && crate::tool_guard::tool_json_complete(&text) {
+            if is_tool_call == Some(true) && crate::tools::tool_guard::tool_json_complete(&text) {
                 println!("   ⏹ tool-JSON закрыт — генерация остановлена");
                 break;
             }

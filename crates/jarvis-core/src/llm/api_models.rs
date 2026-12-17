@@ -14,8 +14,8 @@
 //! запросе `model` приводит к ошибке 404 — и пользователь не понимает,
 //! что именно не так.
 
-use super::http::models_request;
 use super::endpoints::{EVOLUTION_BASE_URL, GIGACHAT_BASE_URL, YANDEX_BASE_URL};
+use super::http::models_request;
 use anyhow::{Result, bail};
 
 pub use super::model_list::{ModelEntry, is_chat, model_family, model_rank, parse_models};

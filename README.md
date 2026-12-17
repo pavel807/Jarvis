@@ -95,7 +95,7 @@ cargo run --release -p jarvis-cli
 # Графическое приложение: сначала ядро (оно кладёт рядом библиотеку
 # audio.cpp), потом payload, потом окно:
 cargo build --release -p jarvis-cli
-bash scripts/make_payload.sh
+bash tools/packaging/make_payload.sh
 cd app
 bun install
 bun run tauri build
@@ -166,10 +166,10 @@ cargo build --release -p jarvis-cli
 ```
 
 Payload (конфиг команд, звуки, иконки) кладётся в бандл автоматически: за
-это отвечает хук `scripts/prepare_tauri_bundle.sh`.
+это отвечает хук `tools/packaging/prepare_tauri_bundle.sh`.
 
 Под Linux ARM64 готовой библиотеки audio.cpp нет — её нужно собрать из
-исходников (`tools/build_audiocpp.sh`) и указать путь через
+исходников (`tools/audiocpp/build_audiocpp.sh`) и указать путь через
 `AUDIOCPP_LIB_DIR`. В релизы ARM64 не входит.
 
 ## Упаковка
@@ -184,14 +184,14 @@ bun run tauri build --bundles deb   # только .deb (Linux)
 ```
 
 Перед сборкой бандла Tauri выполняет хук `beforeBundleCommand` —
-`scripts/prepare_tauri_bundle.sh`: он собирает payload
-(`scripts/make_payload.sh`) и кладёт рядом библиотеку audio.cpp.
+`tools/packaging/prepare_tauri_bundle.sh`: он собирает payload
+(`tools/packaging/make_payload.sh`) и кладёт рядом библиотеку audio.cpp.
 Конфигурация бандла — `app/src-tauri/tauri.conf.json`.
 
 Иконки пересобираются из вектора:
 
 ```bash
-./scripts/make_icons.sh
+./tools/packaging/make_icons.sh
 ```
 
 ## Структура
@@ -203,8 +203,8 @@ crates/jarvis-core/  движок: ASR, TTS, LLM, команды, инструм
 crates/jarvis-cli/   консольный запуск и отладка
 crates/spark/        встроенный скриптовый язык
 resources/           звуки, иконки, кеш TTS
-scripts/             сборка иконок и payload, подготовка бандла Tauri
-tools/               сборка audio.cpp и конвертация моделей
+tools/               скрипты сборки и упаковки:
+                     audiocpp/, gigaam/, omnivoice/, packaging/
 ```
 
 ## Приватность

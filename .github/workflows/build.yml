@@ -33,7 +33,7 @@ on:
 env:
   # Минимальная версия audio.cpp: GigaAM-v4 и стриминг OmniVoice нужны
   # с v0.9.7, потоковое распознавание GigaAM-v4 — с v0.9.8. Саму версию
-  # каждый job определяет сам (tools/audiocpp_version.sh
+  # каждый job определяет сам (tools/audiocpp/audiocpp_version.sh
   # берёт последний релизный тег) — версия в коде не зашита, новый релиз
   # audio.cpp подхватывается автоматически.
   AUDIOCPP_MIN_VERSION: v0.9.8
@@ -52,7 +52,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Версия audio.cpp
         run: |
-          REF="$(bash tools/audiocpp_version.sh --min "$AUDIOCPP_MIN_VERSION")"
+          REF="$(bash tools/audiocpp/audiocpp_version.sh --min "$AUDIOCPP_MIN_VERSION")"
           echo "audio.cpp: $REF"
           echo "AUDIOCPP_REF=$REF" >> "$GITHUB_ENV"
       - name: Готовая библиотека audio.cpp
@@ -96,7 +96,7 @@ jobs:
         # звуки, иконки, команды. Без него окно открылось бы пустым.
         # Payload — вход бандла Tauri: ресурсы из tauri.conf.json должны
         # существовать до начала сборки, иначе она падает.
-        run: bash scripts/make_payload.sh
+        run: bash tools/packaging/make_payload.sh
       - name: Сборка окна (Tauri)
         # Окно собирает сам Tauri: фронтенд (bun) + оболочка (Rust).
         # Без --no-bundle не нужен: в Linux архив кладём бинарник.
@@ -169,7 +169,7 @@ jobs:
       - name: Версия audio.cpp
         shell: pwsh
         run: |
-          $ref = bash tools/audiocpp_version.sh --min $env:AUDIOCPP_MIN_VERSION
+          $ref = bash tools/audiocpp/audiocpp_version.sh --min $env:AUDIOCPP_MIN_VERSION
           if (-not $ref) { throw "Не удалось определить версию audio.cpp" }
           Write-Host "audio.cpp: $ref"
           "AUDIOCPP_REF=$ref" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
@@ -229,7 +229,7 @@ jobs:
         # существовать до начала сборки. Скрипт на bash — в windows-latest
         # он есть.
         shell: bash
-        run: bash scripts/make_payload.sh
+        run: bash tools/packaging/make_payload.sh
       - name: Сборка окна (Tauri)
         # Окно собирает сам Tauri: фронтенд (bun) + оболочка (Rust).
         env:
@@ -295,7 +295,7 @@ jobs:
         # Последний релизный тег: версия в коде не зашита, новый релиз
         # audio.cpp подхватывается автоматически.
         run: |
-          REF="$(bash tools/audiocpp_version.sh --min "$AUDIOCPP_MIN_VERSION")"
+          REF="$(bash tools/audiocpp/audiocpp_version.sh --min "$AUDIOCPP_MIN_VERSION")"
           echo "audio.cpp: $REF"
           echo "AUDIOCPP_REF=$REF" >> "$GITHUB_ENV"
       - name: Готовая библиотека audio.cpp
@@ -322,7 +322,7 @@ jobs:
         # поэтому скачанный .app сразу открывается с готовым интерфейсом.
         # Payload — вход бандла Tauri: ресурсы из tauri.conf.json должны
         # существовать до начала сборки.
-        run: bash scripts/make_payload.sh
+        run: bash tools/packaging/make_payload.sh
       - name: Сборка окна (Tauri)
         # Tauri собирает .app сам: фронтенд (bun) + оболочка (Rust). Payload и
         # библиотеку audio.cpp в бандл кладёт хук beforeBundleCommand.

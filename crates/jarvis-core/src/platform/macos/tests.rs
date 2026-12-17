@@ -1,8 +1,7 @@
 //! Тесты платформенных действий macOS.
 
-use super::browser::*;
 use super::apps::*;
-use super::media::*;
+use super::browser::*;
 use super::notes::*;
 use super::windows::*;
 use std::process::Command;
@@ -55,7 +54,10 @@ fn auto_return_wraps_last_expression() {
 #[test]
 fn expect_checkability_uses_page_map() {
     let map = "input «Поиск»; кнопка «Playback (Play)»";
-    assert!(expect_is_checkable("document.querySelector('input[name=q]')", map));
+    assert!(expect_is_checkable(
+        "document.querySelector('input[name=q]')",
+        map
+    ));
     assert!(!expect_is_checkable(
         "document.querySelector('[data-testid=go]')",
         map
@@ -114,8 +116,7 @@ fn applescript_escape_protects_quit_script() {
     let app = "Мой \"Браузер\"";
     let script = format!("tell application \"{}\" to quit", applescript_escape(app));
     assert_eq!(
-        script,
-        "tell application \"Мой \\\"Браузер\\\"\" to quit",
+        script, "tell application \"Мой \\\"Браузер\\\"\" to quit",
         "{script}"
     );
 }
@@ -283,7 +284,11 @@ fn music_control_never_fakes_success() {
 /// скрипт, и пользователь получил бы «syntax error» вместо ответа.
 #[test]
 fn browser_js_script_passes_code_as_a_string() {
-    let js = browser_js_script("document.title", None, crate::platform::PlaybackGoal::Unknown);
+    let js = browser_js_script(
+        "document.title",
+        None,
+        crate::platform::PlaybackGoal::Unknown,
+    );
     // Код — строкой, а не телом скрипта: синтаксис страницы не должен
     // ломать AppleScript-обёртку.
     assert!(js.contains(r#"__code="document.title""#), "{js}");
@@ -335,7 +340,8 @@ fn js_brace_balance(js: &str) -> i32 {
                     .chars()
                     .last();
                 // Слэш после значения — деление, а не начало регулярки.
-                let is_regex = !matches!(prev, Some(c) if c.is_alphanumeric() || c == ')' || c == ']');
+                let is_regex =
+                    !matches!(prev, Some(c) if c.is_alphanumeric() || c == ')' || c == ']');
                 if is_regex {
                     i += 1;
                     let mut in_class = false;
@@ -403,10 +409,7 @@ fn browser_js_script_carries_expect_separately() {
         Some("document.title !== ''"),
         crate::platform::PlaybackGoal::Unknown,
     );
-    assert!(
-        js.contains(r#"__expect="document.title !== ''""#),
-        "{js}"
-    );
+    assert!(js.contains(r#"__expect="document.title !== ''""#), "{js}");
     assert!(js.contains("__expect"), "{js}");
     // Ошибка разбора expect отделена от ошибки кода: иначе удачный клик
     // выглядит как «JavaScript не выполнился».
@@ -417,7 +420,11 @@ fn browser_js_script_carries_expect_separately() {
 /// элементов, а не по адресам или селекторам конкретного сайта.
 #[test]
 fn browser_js_offers_site_agnostic_helpers() {
-    let js = browser_js_script("__jarvis.map()", None, crate::platform::PlaybackGoal::Unknown);
+    let js = browser_js_script(
+        "__jarvis.map()",
+        None,
+        crate::platform::PlaybackGoal::Unknown,
+    );
     for needle in [
         "var __jarvis=",
         "map:map",
@@ -447,7 +454,11 @@ fn browser_js_result_keeps_undefined_and_errors_visible() {
     assert!(clicked.text.contains("undefined"), "{}", clicked.text);
     assert!(clicked.text.contains("return"), "{}", clicked.text);
     assert!(clicked.text.contains("music.yandex.ru"), "{}", clicked.text);
-    assert!(clicked.text.contains("готовность: loading"), "{}", clicked.text);
+    assert!(
+        clicked.text.contains("готовность: loading"),
+        "{}",
+        clicked.text
+    );
     let error = format_browser_js_result(
         r#"{"ok":false,"error":"x is not defined","title":"Т","url":"https://e.test/"}"#,
         "x",
@@ -467,8 +478,16 @@ fn browser_js_result_keeps_undefined_and_errors_visible() {
         r#"{"ok":true,"result":"clicked","title":"Яндекс Музыка","url":"https://music.yandex.ru/","expect":null,"expectValue":null,"expectError":"Unexpected identifier 'earch'"}"#,
         "document.querySelector('button').click()",
     );
-    assert!(!expect_error.text.starts_with("ОШИБКА JS"), "{}", expect_error.text);
-    assert!(expect_error.text.contains("clicked"), "{}", expect_error.text);
+    assert!(
+        !expect_error.text.starts_with("ОШИБКА JS"),
+        "{}",
+        expect_error.text
+    );
+    assert!(
+        expect_error.text.contains("clicked"),
+        "{}",
+        expect_error.text
+    );
     assert!(
         expect_error.text.contains("Проверка expect: ошибка"),
         "{}",

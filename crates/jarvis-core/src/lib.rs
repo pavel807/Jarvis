@@ -1,4 +1,61 @@
 //! jarvis-core: движок голосового ассистента (wake word, STT, TTS, LLM, команды).
+//!
+//! Группы модулей:
+//! - [`asr`], [`voice`], [`audio`] — голосовой контур: распознавание речи,
+//!   wake-слово, синтез и воспроизведение звука;
+//! - [`llm`], [`agent`] — модель и агентный цикл;
+//! - [`core`], [`store`], [`io`] — логика, данные и локальное состояние;
+//! - [`tools`], [`platform`] — инструменты и платформенный слой;
+//! - [`net`] — внешние интеграции;
+//! - `engine` — конечный автомат ассистента (десктоп).
+//!
+//! Плоские реэкспорты ниже сохраняют исторические пути вида
+//! `jarvis_core::commands`; новый код может обращаться к модулям по группам
+//! (`jarvis_core::store::commands`).
+
+// Группы модулей по фичам.
+pub mod agent;
+pub mod asr;
+pub mod audio;
+pub mod core;
+#[cfg(not(target_os = "ios"))]
+pub mod engine;
+pub mod io;
+pub mod llm;
+pub mod net;
+pub mod platform;
+pub mod store;
+pub mod tools;
+pub mod voice;
+
+// Плоский публичный фасад для совместимости с прежними путями.
+pub use agent::{agent_loop, auto};
+#[cfg(audiocpp_linked)]
+pub use asr::audiocpp_ffi;
+pub use asr::{audiocpp, audiocpp_log, gguf_convert, stream_worker, stt};
+#[cfg(not(target_os = "ios"))]
+pub use audio::speaker;
+pub use audio::{resample, speech, tts, tts_engine, tts_normalizer, tts_omnivoice, tts_state};
+pub use core::{
+    channel, choice, contact_cache, contacts, facts, learned, memory, message_request, router, text,
+};
+pub use io::{
+    paths, prompt_budget, provision, request, request_types, schedule, settings, shell, site_cache,
+    tasks, timers,
+};
+#[cfg(not(target_os = "ios"))]
+pub use net::plugins;
+pub use net::{
+    applescript, logging, mcp, messaging, net_guard, observe, permissions, telegram, telegram_api,
+    telegram_channels, weather, web,
+};
+pub use store::{calc, commands, db, events, jokes, open_actions, topic};
+pub use tools::{tool_call, tool_guard};
+#[cfg(target_os = "ios")]
+pub use voice::mobile;
+pub use voice::{mic_access, model_fetch, wake_train};
+#[cfg(not(target_os = "ios"))]
+pub use voice::{wake, wake_ctc, wake_worker};
 
 /// Тюнинг рантайма до первой тензорной операции. burn на сотнях мелких
 /// операций энкодера/фронтенда теряет до 20× на оверхеде rayon-пула из
@@ -12,7 +69,7 @@ pub fn init_tuning() {
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        let threads = cores.min(4).max(1).to_string();
+        let threads = cores.clamp(1, 4).to_string();
         // RAYON_NUM_THREADS читается rayon'ом при создании глобального пула —
         // до первого par_iter.
         // SAFETY: set_var небезопасен в edition 2024 (гонка с чтением
@@ -41,11 +98,11 @@ pub fn audiocpp_version() -> Option<(u32, String)> {
         use std::ffi::CStr;
         // SAFETY: обе функции не принимают указателей и не имеют побочных
         // эффектов.
-        let abi = unsafe { audiocpp_ffi::audiocpp_abi_version() };
+        let abi = unsafe { asr::audiocpp_ffi::audiocpp_abi_version() };
         // SAFETY: audiocpp_build_version возвращает статическую строку
         // сборки либо null — null проверяется ниже.
         let build = unsafe {
-            let ptr = audiocpp_ffi::audiocpp_build_version();
+            let ptr = asr::audiocpp_ffi::audiocpp_build_version();
             if ptr.is_null() {
                 String::new()
             } else {
@@ -57,57 +114,6 @@ pub fn audiocpp_version() -> Option<(u32, String)> {
     #[cfg(not(audiocpp_linked))]
     None
 }
-
-pub mod agent;
-pub mod message_request;
-pub mod agent_loop;
-pub mod applescript;
-pub mod asr;
-pub mod audio;
-/// FFI-привязки к C API audio.cpp: OmniVoice (TTS) и GigaAM-v4 (ASR).
-#[cfg(audiocpp_linked)]
-pub mod audiocpp_ffi;
-/// Тихие логи audio.cpp: Metal-шум уходит из stderr.
-pub mod audiocpp_log;
-pub mod request_types;
-pub mod channel;
-pub mod contact_cache;
-pub mod calc;
-pub mod choice;
-pub mod commands;
-pub mod contacts;
-pub mod db;
-// Полный движок с wake-словом — десктопный: на iOS tap-to-talk без
-// постоянного прослушивания, его место занимает mobile.
-#[cfg(not(target_os = "ios"))]
-pub mod engine;
-pub mod events;
-pub mod facts;
-pub mod jokes;
-pub mod learned;
-pub mod llm;
-/// Журнал: dev — терминал, prod — только GUI (события в интерфейс).
-pub mod logging;
-pub mod mcp;
-pub mod memory;
-/// Доступ к микрофону: системное разрешение и аудио-сессия.
-pub mod mic_access;
-pub mod messaging;
-pub mod model_fetch;
-/// Сетевой фильтр: запрет приватных адресов (SSRF) и очистка недоверенного
-/// веб-текста перед промптом.
-pub mod net_guard;
-pub mod observe;
-/// Открытие адресов, путей и приложений: общая логика для команд и инструментов.
-pub mod open_actions;
-pub mod paths;
-pub mod permissions;
-pub mod platform;
-pub mod resample;
-// Плагины Spark автоматизируют десктоп (окна, клавиатура, мышь) — на
-// iPhone/iPad им нечего автоматизировать, и крейт на iOS не собирается.
-#[cfg(not(target_os = "ios"))]
-pub mod plugins;
 
 /// Текущее время в RFC3339 без внешних зависимостей: дата из `date +%F`,
 /// время посекундно из системного вызова — точности снимка достаточно.
@@ -146,7 +152,7 @@ pub fn warm_startup() {
         // База приложений: список в памяти уже прогрет ленивым кэшем
         // платформенного слоя, на диск пишем снимок для наблюдаемости.
         let apps = platform::app_db_entries();
-        let file = paths::app_data_dir().join("app_db.json");
+        let file = io::paths::app_data_dir().join("app_db.json");
         // Каталог может не существовать при первом запуске: модельные
         // загрузки создают его позже и параллельно — не полагаемся на них.
         if let Some(parent) = file.parent() {
@@ -172,55 +178,7 @@ pub fn warm_startup() {
         }
     });
     // Плагины на Spark: скан каталогов, компиляция с кэшем — в своём потоке.
-    // iOS: плагинов нет (см. mod plugins).
+    // iOS: плагинов нет (см. mod net::plugins).
     #[cfg(not(target_os = "ios"))]
-    plugins::warm();
+    net::plugins::warm();
 }
-pub mod prompt_budget;
-/// Первый запуск: распаковка ресурсов приложения из бандла.
-pub mod provision;
-// Разбор деталей запроса: что пользователь уже назвал в самой фразе.
-pub mod request;
-pub mod router;
-pub mod schedule;
-pub mod shell;
-pub mod settings;
-pub mod site_cache;
-pub mod telegram;
-pub mod telegram_api;
-pub mod telegram_channels;
-// Фильтр говорящего (speakrs) — десктопная фича: без постоянного
-// прослушивания на телефоне профилю голоса неоткуда взяться.
-pub mod auto;
-#[cfg(not(target_os = "ios"))]
-pub mod speaker;
-pub mod speech;
-pub mod stt;
-pub mod tasks;
-pub mod text;
-pub mod timers;
-pub mod tool_call;
-pub mod tool_guard;
-pub mod tools;
-pub mod topic;
-pub mod tts_engine;
-pub mod tts;
-pub mod tts_state;
-pub mod tts_normalizer;
-pub mod tts_omnivoice;
-// Wake-слово (RustPotter) — десктоп: на iOS слушание включается кнопкой.
-/// Мобильный движок iOS: tap-to-talk (микрофон → GigaAM → LLM →
-/// ZONOS3) на тех же моделях, что и десктоп, без wake-слова и автоматизации.
-#[cfg(target_os = "ios")]
-pub mod mobile;
-#[cfg(not(target_os = "ios"))]
-pub mod wake;
-#[cfg(not(target_os = "ios"))]
-pub mod wake_ctc;
-pub mod wake_train;
-#[cfg(not(target_os = "ios"))]
-#[cfg(not(target_os = "ios"))]
-#[cfg(not(target_os = "ios"))]
-pub mod wake_worker;
-pub mod weather;
-pub mod web;

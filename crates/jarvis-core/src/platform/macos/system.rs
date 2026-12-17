@@ -1,7 +1,7 @@
 //! Системные действия macOS: звук, оформление, сеть, питание, буфер.
-use std::process::Command;
 use super::apps::applescript_escape;
 use super::apps::friendly_access_error;
+use std::process::Command;
 
 // =========================================================================
 // Системные действия
@@ -37,15 +37,20 @@ pub fn set_brightness(percent: u8) -> bool {
         .unwrap_or(false)
 }
 
-
 // =========================================================================
 // Тонкие настройки системы: звук, медиа, оформление, сеть, питание
 // =========================================================================
 
 /// Заглушить или разглушить звук.
 pub fn set_mute(muted: bool) -> Result<String, String> {
-    let script = format!("set volume output muted {}", if muted { "true" } else { "false" });
-    let out = Command::new("osascript").args(["-e", &script]).output().map_err(|e| e.to_string())?;
+    let script = format!(
+        "set volume output muted {}",
+        if muted { "true" } else { "false" }
+    );
+    let out = Command::new("osascript")
+        .args(["-e", &script])
+        .output()
+        .map_err(|e| e.to_string())?;
     if out.status.success() {
         Ok(if muted {
             "Заглушил звук".to_string()
@@ -63,7 +68,11 @@ pub fn is_muted() -> Option<bool> {
         .args(["-e", "output muted of (get volume settings)"])
         .output()
         .ok()?;
-    match String::from_utf8_lossy(&out.stdout).trim().to_lowercase().as_str() {
+    match String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .to_lowercase()
+        .as_str()
+    {
         "true" => Some(true),
         "false" => Some(false),
         _ => None,
@@ -126,7 +135,11 @@ pub fn dark_mode_enabled() -> Option<bool> {
         ])
         .output()
         .ok()?;
-    match String::from_utf8_lossy(&out.stdout).trim().to_lowercase().as_str() {
+    match String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .to_lowercase()
+        .as_str()
+    {
         "true" => Some(true),
         "false" => Some(false),
         _ => None,
@@ -137,7 +150,8 @@ pub fn dark_mode_enabled() -> Option<bool> {
 /// переключаем штатным сочетанием Центра управления (⌃⌘D) и честно
 /// говорим, что состояние не проверяли.
 pub fn toggle_focus_mode() -> Result<String, String> {
-    let script = "tell application \"System Events\" to keystroke \"d\" using {control down, command down}";
+    let script =
+        "tell application \"System Events\" to keystroke \"d\" using {control down, command down}";
     let out = Command::new("osascript")
         .args(["-e", script])
         .output()
@@ -152,7 +166,10 @@ pub fn toggle_focus_mode() -> Result<String, String> {
 /// Имя сетевого интерфейса Wi-Fi: networksetup перечисляет аппаратные
 /// порты, и нужный блок — тот, где имя «Wi-Fi».
 pub(super) fn wifi_device() -> Option<String> {
-    let out = Command::new("networksetup").args(["-listallhardwareports"]).output().ok()?;
+    let out = Command::new("networksetup")
+        .args(["-listallhardwareports"])
+        .output()
+        .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     let mut in_wifi = false;
     for line in text.lines() {
@@ -166,9 +183,7 @@ pub(super) fn wifi_device() -> Option<String> {
             }
             continue;
         }
-        if in_wifi
-            && let Some(device) = line.strip_prefix("Device: ")
-        {
+        if in_wifi && let Some(device) = line.strip_prefix("Device: ") {
             let device = device.trim();
             if !device.is_empty() {
                 return Some(device.to_string());
@@ -208,15 +223,24 @@ pub fn set_wifi(enabled: bool) -> Result<String, String> {
     } else {
         let reason = plain
             .ok()
-            .and_then(|out| String::from_utf8_lossy(&out.stderr).lines().next().map(str::to_string))
+            .and_then(|out| {
+                String::from_utf8_lossy(&out.stderr)
+                    .lines()
+                    .next()
+                    .map(str::to_string)
+            })
             .unwrap_or_default();
-        Err(if reason.to_lowercase().contains("root") || reason.to_lowercase().contains("administrator") {
-            "macOS требует прав администратора, чтобы переключить Wi-Fi. Включи sudo без пароля \
+        Err(
+            if reason.to_lowercase().contains("root")
+                || reason.to_lowercase().contains("administrator")
+            {
+                "macOS требует прав администратора, чтобы переключить Wi-Fi. Включи sudo без пароля \
              или переключи сеть вручную в Центре управления"
                 .to_string()
-        } else {
-            format!("Wi-Fi переключить не удалось: {reason}")
-        })
+            } else {
+                format!("Wi-Fi переключить не удалось: {reason}")
+            },
+        )
     }
 }
 
@@ -330,7 +354,8 @@ pub(super) fn system_event_power(command: &str, ok_text: &str) -> Result<String,
 
 /// Следующая раскладка клавиатуры (⌃⌥Space).
 pub fn switch_input_source() -> Result<String, String> {
-    let script = "tell application \"System Events\" to key code 49 using {control down, option down}";
+    let script =
+        "tell application \"System Events\" to key code 49 using {control down, option down}";
     let out = Command::new("osascript")
         .args(["-e", script])
         .output()
@@ -355,7 +380,7 @@ pub(super) fn system_error_text(stderr: &[u8]) -> String {
 }
 
 pub fn screenshot() -> Option<String> {
-    let path = crate::paths::temp_path("jarvis_screenshot.png");
+    let path = crate::io::paths::temp_path("jarvis_screenshot.png");
     let ok = Command::new("screencapture")
         .args(["-x", &path])
         .status()
@@ -443,4 +468,3 @@ pub fn system_info() -> String {
         info.join(", ")
     }
 }
-

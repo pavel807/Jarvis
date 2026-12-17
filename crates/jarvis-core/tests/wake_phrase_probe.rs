@@ -16,7 +16,8 @@ fn probe() {
         let m = match_word_text(decoded, &mut s, &w);
         eprintln!(
             "decoded={decoded:?} phrase={phrase:?} norm={w:?} match={:?}",
-            m.as_ref().map(|x| (x.score, x.edits, x.phonetic, x.first_ok))
+            m.as_ref()
+                .map(|x| (x.score, x.edits, x.phonetic, x.first_ok))
         );
     }
 }

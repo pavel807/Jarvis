@@ -1,10 +1,10 @@
 //! Сообщения и контакты macOS: Контакты, Сообщения.
-use std::process::Command;
-use std::time::Duration;
 use super::apps::app_running;
 use super::apps::applescript_escape;
 use super::apps::friendly_access_error;
 use super::apps::osascript;
+use std::process::Command;
+use std::time::Duration;
 
 // =========================================================================
 // Нативные приложения: Сообщения, Заметки, Календарь
@@ -191,7 +191,7 @@ pub(super) fn normalize_phone(phone: &str) -> String {
 pub(super) fn contacts_people_matching(name: &str) -> Option<(String, String)> {
     let people = contacts_people().ok()?;
     let names: Vec<&str> = people.iter().map(|(n, _)| n.as_str()).collect();
-    let hit = crate::contacts::match_contact(name, names)?;
+    let hit = crate::core::contacts::match_contact(name, names)?;
     people
         .iter()
         .find(|(n, _)| n == hit)
@@ -251,9 +251,12 @@ end tell"#;
 /// Контакт из «Сообщений» по имени (вместе с handle для отправки).
 ///
 /// Строго: «Иван» — это «Иван Петров», но не «Иванова».
-pub(super) fn messages_buddy_matching(buddies: &[(String, String)], name: &str) -> Option<(String, String)> {
+pub(super) fn messages_buddy_matching(
+    buddies: &[(String, String)],
+    name: &str,
+) -> Option<(String, String)> {
     let names: Vec<&str> = buddies.iter().map(|(n, _)| n.as_str()).collect();
-    let hit = crate::contacts::match_contact(name, names)?;
+    let hit = crate::core::contacts::match_contact(name, names)?;
     buddies.iter().find(|(n, _)| n == hit).cloned()
 }
 

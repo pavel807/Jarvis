@@ -409,8 +409,8 @@ impl DeltaNet {
     fn forward(
         &self,
         x: &Tensor<2>,        // (seq, hidden)
-        conv: &mut Tensor<2>,  // (kernel-1, conv_dim)
-        ssm: &mut Tensor<3>,   // (heads, V, K), f32
+        conv: &mut Tensor<2>, // (kernel-1, conv_dim)
+        ssm: &mut Tensor<3>,  // (heads, V, K), f32
     ) -> Tensor<2> {
         let [seq, _] = x.dims();
         let key_dim = self.num_heads * self.head_k_dim;
@@ -428,13 +428,13 @@ impl DeltaNet {
             .clone()
             .narrow(1, 0, key_dim)
             .reshape([seq, self.num_heads, self.head_k_dim]);
-        let k = qkv
-            .clone()
-            .narrow(1, key_dim, key_dim)
-            .reshape([seq, self.num_heads, self.head_k_dim]);
-        let v = qkv
-            .narrow(1, 2 * key_dim, value_dim)
-            .reshape([seq, self.num_heads, self.head_v_dim]);
+        let k =
+            qkv.clone()
+                .narrow(1, key_dim, key_dim)
+                .reshape([seq, self.num_heads, self.head_k_dim]);
+        let v =
+            qkv.narrow(1, 2 * key_dim, value_dim)
+                .reshape([seq, self.num_heads, self.head_v_dim]);
 
         // Всё в f32, как в референсе: L2-норма q/k, масштаб на K^-0.5.
         let q = l2norm(&q.cast(DType::F32));
@@ -445,9 +445,12 @@ impl DeltaNet {
 
         let beta = sigmoid(b.cast(DType::F32));
         // g = -exp(A_log) * softplus(a + dt_bias), (seq, heads), f32.
-        let a = a
-            .cast(DType::F32)
-            .add(self.dt_bias.clone().reshape([1, self.num_heads]).expand([seq, self.num_heads]));
+        let a = a.cast(DType::F32).add(
+            self.dt_bias
+                .clone()
+                .reshape([1, self.num_heads])
+                .expand([seq, self.num_heads]),
+        );
         let g = softplus_thresholded(&a).mul(
             self.neg_exp_a_log
                 .clone()
@@ -461,7 +464,11 @@ impl DeltaNet {
         let rows = seq * self.num_heads;
         let o = o.reshape([rows, self.head_v_dim]);
         let var = o.clone().powf_scalar(2.0).mean_dim(1);
-        let scale = var.add_scalar(self.rms_norm_eps).sqrt().recip().expand(o.dims());
+        let scale = var
+            .add_scalar(self.rms_norm_eps)
+            .sqrt()
+            .recip()
+            .expand(o.dims());
         let o = o.mul(scale);
         // Зеркалим референс: после нормировки — округление до bf16.
         let o = o.cast(DType::BF16).cast(DType::F32);
@@ -536,7 +543,10 @@ impl FullAttention {
             // Углы накапливаются с позицией — считаем в f32.
             let t1f = t1.cast(DType::F32);
             let t2f = t2.cast(DType::F32);
-            let o1 = t1f.clone().mul(cos_e.clone()).sub(t2f.clone().mul(sin_e.clone()));
+            let o1 = t1f
+                .clone()
+                .mul(cos_e.clone())
+                .sub(t2f.clone().mul(sin_e.clone()));
             let o2 = t2f.mul(cos_e).add(t1f.mul(sin_e));
             Tensor::cat(vec![o1, o2, t_pass.cast(DType::F32)], 2).cast(t.dtype())
         };
@@ -560,20 +570,17 @@ impl FullAttention {
 
         let scale = (hd as f64).sqrt().recip() as f32;
         // Скоры сразу в f32: и маска, и softmax в референсе считаются в f32.
-        let k_t = k
-            .swap_dims(1, 2)
-            .reshape([self.num_kv_heads, hd, total]);
-        let mut scores = q
-            .matmul(k_t)
-            .mul_scalar(scale)
-            .cast(DType::F32);
+        let k_t = k.swap_dims(1, 2).reshape([self.num_kv_heads, hd, total]);
+        let mut scores = q.matmul(k_t).mul_scalar(scale).cast(DType::F32);
 
         if seq > 1 {
             let mask = burn_common::causal_mask(seq, total, start_pos, &x.device());
-            let mask = mask
-                .unsqueeze_dim::<3>(0)
-                .unsqueeze_dim::<4>(2)
-                .expand([self.num_kv_heads, seq, rep, total]);
+            let mask = mask.unsqueeze_dim::<3>(0).unsqueeze_dim::<4>(2).expand([
+                self.num_kv_heads,
+                seq,
+                rep,
+                total,
+            ]);
             scores = scores
                 .reshape([self.num_kv_heads, seq, rep, total])
                 .add(mask)
@@ -633,7 +640,9 @@ impl Block {
     ) -> Tensor<2> {
         let normed = burn_common::rms_norm_zero_centered(x, &self.input_norm_w, self.eps);
         let attn_out = match (&self.kind, cache) {
-            (LayerKind::Linear(dn), LayerCache::Linear { conv, ssm }) => dn.forward(&normed, conv, ssm),
+            (LayerKind::Linear(dn), LayerCache::Linear { conv, ssm }) => {
+                dn.forward(&normed, conv, ssm)
+            }
             (LayerKind::Full(attn), LayerCache::Full(kv)) => {
                 attn.forward(&normed, start_pos, &rope.cos, &rope.sin, kv)
             }
@@ -684,7 +693,8 @@ impl Qwen35Model {
         }
         weights.sort();
 
-        let w = Weights::open(&weights).context("Не удалось открыть safetensors-веса Qwen3.5-0.8B")?;
+        let w =
+            Weights::open(&weights).context("Не удалось открыть safetensors-веса Qwen3.5-0.8B")?;
         let cfg = &config;
         let hidden = cfg.hidden_size;
 
@@ -715,10 +725,7 @@ impl Qwen35Model {
                     // Ядро свёртки в чекпоинте: (conv_dim, 1, kernel) →
                     // приводим к (kernel, conv_dim), как в candle.
                     let conv_raw = w
-                        .tensor::<3>(
-                            &format!("{prefix}.linear_attn.conv1d.weight"),
-                            device,
-                        )
+                        .tensor::<3>(&format!("{prefix}.linear_attn.conv1d.weight"), device)
                         .context("Слой linear_attn: conv1d.weight")?;
                     let conv_w = conv_raw
                         .squeeze_dim::<2>(1)
@@ -876,7 +883,9 @@ impl Qwen35Model {
             .context("Нет model.language_model.norm.weight")?;
 
         let rotary_dim = cfg.rotary_dim();
-        let rope_len = cfg.max_position_embeddings.min(burn_common::ROPE_TABLE_MAX_SEQ);
+        let rope_len = cfg
+            .max_position_embeddings
+            .min(burn_common::ROPE_TABLE_MAX_SEQ);
         let rope = burn_common::build_rope_tables(rope_len, rotary_dim, cfg.rope_theta, device);
 
         println!(
@@ -1002,10 +1011,7 @@ impl Qwen35Model {
         // токена, а считать их для всего префилла — лишние миллиарды операций.
         let last = x.narrow(0, seq - 1, 1); // (1, hidden)
         let hidden = self.config.hidden_size;
-        let logits = self
-            .embed
-            .clone()
-            .matmul(last.t().reshape([hidden, 1])); // (vocab, 1)
+        let logits = self.embed.clone().matmul(last.t().reshape([hidden, 1])); // (vocab, 1)
         Ok(logits.squeeze_dim::<1>(1))
     }
 }

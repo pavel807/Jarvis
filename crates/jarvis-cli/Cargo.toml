@@ -4,5 +4,5 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-jarvis-core = { path = "../jarvis-core" }
+jarvis-core = { path = "../jarvis-core", features = ["freefall_agent"] }
 anyhow.workspace = true

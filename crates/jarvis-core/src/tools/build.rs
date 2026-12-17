@@ -1,8 +1,5 @@
 //! Сборка ToolCall по имени инструмента и аргументам.
-use crate::platform::PlaybackGoal;
-use crate::tool_call::ToolCall;
-use super::helpers::UtilsTab;
-use serde_json::Value;
+use super::aliases::normalize_name;
 use super::args::arg_bool;
 use super::args::arg_i32;
 use super::args::arg_seconds;
@@ -10,11 +7,14 @@ use super::args::arg_str;
 use super::args::arg_string_array_or_split;
 use super::args::arg_u64;
 use super::args::desktop_arg_from_args;
-use crate::text::fix_lookalikes;
-use crate::shell::is_dangerous;
+use super::helpers::UtilsTab;
 use super::naming::normalize_action;
 use super::naming::normalize_music_action;
-use super::aliases::normalize_name;
+use crate::core::text::fix_lookalikes;
+use crate::io::shell::is_dangerous;
+use crate::platform::PlaybackGoal;
+use crate::tools::tool_call::ToolCall;
+use serde_json::Value;
 
 pub(super) fn build(name: &str, args: &Value) -> Result<ToolCall, String> {
     let get_str = |keys: &[&str]| -> Result<String, String> {
@@ -82,7 +82,7 @@ pub(super) fn build(name: &str, args: &Value) -> Result<ToolCall, String> {
                 ToolCall::OpenUrl {
                     url: url.to_string(),
                     browser: arg_str(args, &["browser", "браузер"])
-                        .and_then(crate::tool_guard::canonical_browser),
+                        .and_then(crate::tools::tool_guard::canonical_browser),
                 }
             } else if let Some(path) = arg_str(
                 args,
@@ -120,7 +120,7 @@ pub(super) fn build(name: &str, args: &Value) -> Result<ToolCall, String> {
         "open_url" => ToolCall::OpenUrl {
             url: get_str(&["url", "link", "website", "site", "href", "адрес", "ссылка"])?,
             browser: arg_str(args, &["browser", "браузер"])
-                .and_then(crate::tool_guard::canonical_browser),
+                .and_then(crate::tools::tool_guard::canonical_browser),
         },
         "timer_stop" => ToolCall::TimerStop,
         "alarm_stop" => ToolCall::AlarmStop,
@@ -584,7 +584,14 @@ pub(super) fn build(name: &str, args: &Value) -> Result<ToolCall, String> {
             .map(String::from),
             expect: arg_str(
                 args,
-                &["expect", "проверка", "ожидание", "condition", "проверь", "verify"],
+                &[
+                    "expect",
+                    "проверка",
+                    "ожидание",
+                    "condition",
+                    "проверь",
+                    "verify",
+                ],
             )
             .map(String::from),
             goal: PlaybackGoal::Unknown,
@@ -617,4 +624,3 @@ pub(super) fn build(name: &str, args: &Value) -> Result<ToolCall, String> {
         other => return Err(format!("инструмент {other} не поддерживается")),
     })
 }
-

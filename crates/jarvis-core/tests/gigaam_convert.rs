@@ -31,14 +31,17 @@ fn models_dir() -> PathBuf {
 fn gguf_matches_current_spec_and_loads() {
     let snapshot = models_dir().join("gigaam");
     let gguf = snapshot.join("gigaam-v4-rnnt-f16.gguf");
-    let converter =
-        jarvis_core::model_fetch::find_gguf_converter().expect("найти audiocpp_gguf");
+    let converter = jarvis_core::model_fetch::find_gguf_converter().expect("найти audiocpp_gguf");
     let spec = jarvis_core::model_fetch::gigaam_converter_spec();
 
     jarvis_core::asr::gguf_convert::convert_v4_to_gguf(&snapshot, &gguf, &converter, spec)
         .expect("пересобрать GGUF под текущую спеку");
 
-    let backend = if cfg!(target_os = "macos") { "metal" } else { "cpu" };
+    let backend = if cfg!(target_os = "macos") {
+        "metal"
+    } else {
+        "cpu"
+    };
     let asr = GigaAmAsr::load(&gguf, backend, 4)
         .or_else(|_| GigaAmAsr::load(&gguf, "cpu", 4))
         .expect("движок принял пересобранную модель");

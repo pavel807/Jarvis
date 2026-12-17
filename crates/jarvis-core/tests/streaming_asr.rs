@@ -43,8 +43,7 @@ fn живой_поток_даёт_текст_и_совпадает_с_офлай
     }
     // Образец речи лежит в репозитории: cargo запускает тест из каталога
     // крейта, поэтому путь строим от него вверх.
-    let wav = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../resources/audio/ok3.wav");
+    let wav = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources/audio/ok3.wav");
     let Some(audio) = read_wav_16k(&wav) else {
         eprintln!("нет образца речи — проверка пропущена");
         return;

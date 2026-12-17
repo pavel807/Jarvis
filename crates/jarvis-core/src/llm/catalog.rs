@@ -173,10 +173,7 @@ mod tests {
         // два разных имени на один и тот же вес дают две карточки об одном
         // файле, удаление одной не убирает другую, а «установлено» считается
         // по разным папкам.
-        let mut ids: Vec<&str> = MODELS
-            .iter()
-            .filter_map(|m| m.registry_id)
-            .collect();
+        let mut ids: Vec<&str> = MODELS.iter().filter_map(|m| m.registry_id).collect();
         let count = ids.len();
         ids.sort_unstable();
         ids.dedup();

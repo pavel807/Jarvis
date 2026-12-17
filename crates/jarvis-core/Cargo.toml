@@ -32,11 +32,13 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 regex.workspace = true
 redb.workspace = true
 minimp3 = "0.6.1"
-# Потоковый ресемплинг с антиалиасингом (см. crates/jarvis-core/src/resample.rs).
+# Потоковый ресемплинг с антиалиасингом (см. crates/jarvis-core/src/audio/resample.rs).
 rubato.workspace = true
 # tokio нужен uzu_backend на всех платформах: свой multi-thread runtime
 # (Engine uzu требует tokio-контекст) и таймауты на сетевые операции.
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time"] }
+# --- Freefall (экспериментальный computer-use агент) ---
+freefall = { path = "../Freefall_experemental", optional = true }
 
 # spark (плагины с десктопной автоматизацией) и wake-слово (RustPotter) —
 # только не-iOS: на телефоне нет окон/клавиатуры/мыши, а слушание включается
@@ -122,7 +124,123 @@ tar = "0.4"
 # .NET-овский ZipFileExtensions с неподдерживаемой перегрузкой.
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
+[features]
+default = []
+# Экспериментальная фича: Freefall-агент (computer-use). Нестабильно.
+freefall_agent = ["dep:freefall", "freefall/freefall"]
+
 [dev-dependencies]
 tempfile = "3"
 # Примерам нужен burn: создание устройства и чтение логитов для сверки.
 burn.workspace = true
+
+# Примеры сгруппированы по темам; Cargo не ищет их рекурсивно —
+# пути заданы явно.
+
+[[example]]
+name = "agent_e2e"
+path = "examples/agent/agent_e2e.rs"
+
+[[example]]
+name = "cache_probe"
+path = "examples/probes/cache_probe.rs"
+
+[[example]]
+name = "chat_probe"
+path = "examples/probes/chat_probe.rs"
+
+[[example]]
+name = "gigaam_live"
+path = "examples/audio/gigaam_live.rs"
+
+[[example]]
+name = "gigaam_stream"
+path = "examples/audio/gigaam_stream.rs"
+
+[[example]]
+name = "llm_honesty"
+path = "examples/agent/llm_honesty.rs"
+
+[[example]]
+name = "llm_smoke"
+path = "examples/agent/llm_smoke.rs"
+
+[[example]]
+name = "mic_check"
+path = "examples/agent/mic_check.rs"
+
+[[example]]
+name = "parse_probe"
+path = "examples/probes/parse_probe.rs"
+
+[[example]]
+name = "qa_battery"
+path = "examples/agent/qa_battery.rs"
+
+[[example]]
+name = "qwen35_chat"
+path = "examples/llm/qwen35_chat.rs"
+
+[[example]]
+name = "qwen35_probe"
+path = "examples/probes/qwen35_probe.rs"
+
+[[example]]
+name = "request_probe"
+path = "examples/probes/request_probe.rs"
+
+[[example]]
+name = "resample_check"
+path = "examples/probes/resample_check.rs"
+
+[[example]]
+name = "speaker_probe"
+path = "examples/probes/speaker_probe.rs"
+
+[[example]]
+name = "stt_smoke"
+path = "examples/audio/stt_smoke.rs"
+
+[[example]]
+name = "tool_probe"
+path = "examples/agent/tool_probe.rs"
+
+[[example]]
+name = "tts_real"
+path = "examples/tts/tts_real.rs"
+
+[[example]]
+name = "tts_smoke"
+path = "examples/tts/tts_smoke.rs"
+
+[[example]]
+name = "voice_clone"
+path = "examples/agent/voice_clone.rs"
+
+[[example]]
+name = "voice_clone_file"
+path = "examples/agent/voice_clone_file.rs"
+
+[[example]]
+name = "wake_check"
+path = "examples/wake/wake_check.rs"
+
+[[example]]
+name = "wake_ctc_probe"
+path = "examples/probes/wake_ctc_probe.rs"
+
+[[example]]
+name = "wake_diag"
+path = "examples/wake/wake_diag.rs"
+
+[[example]]
+name = "wake_live_pipe"
+path = "examples/wake/wake_live_pipe.rs"
+
+[[example]]
+name = "wake_live_sim"
+path = "examples/wake/wake_live_sim.rs"
+
+[[example]]
+name = "wake_tempo_probe"
+path = "examples/probes/wake_tempo_probe.rs"

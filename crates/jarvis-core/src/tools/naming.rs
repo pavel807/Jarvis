@@ -1,7 +1,7 @@
 //! Имена и сводки инструментов.
-/// Приводит действие над плеером к каноническому виду.
-use crate::tool_call::ToolCall;
 use super::helpers::UtilsTab;
+/// Приводит действие над плеером к каноническому виду.
+use crate::tools::tool_call::ToolCall;
 
 /// Приводит действие над плеером к каноническому виду.
 pub(super) fn normalize_music_action(raw: &str) -> String {
@@ -125,8 +125,6 @@ pub fn failure_speech(text: &str, reason: &str) -> String {
     format!("Не смог разобрать команду: {short}")
 }
 
-
-
 /// Короткое имя инструмента для события ActionStarted.
 pub(super) fn tool_name(call: &ToolCall) -> String {
     if let ToolCall::PluginRun { tool, .. } = call {
@@ -215,7 +213,11 @@ pub fn tool_call_to_block(call: &ToolCall) -> Option<String> {
             ("open_url", json!({ "url": url, "browser": browser }))
         }
         ToolCall::OpenPath { path } => ("open_path", json!({ "path": path })),
-        ToolCall::Window { action, app, desktop } => (
+        ToolCall::Window {
+            action,
+            app,
+            desktop,
+        } => (
             "window",
             json!({ "action": action, "app": app, "desktop": desktop }),
         ),
@@ -247,7 +249,10 @@ pub fn tool_call_to_block(call: &ToolCall) -> Option<String> {
         }
         _ => return None,
     };
-    Some(format!("<tool>{}</tool>", json!({ "name": name, "args": args })))
+    Some(format!(
+        "<tool>{}</tool>",
+        json!({ "name": name, "args": args })
+    ))
 }
 
 /// Человекочитаемая сводка вызова для события ActionStarted.

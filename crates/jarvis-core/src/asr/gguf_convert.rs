@@ -1,6 +1,6 @@
 //! Конвертация чекпоинта GigaAM-v4 (safetensors) в GGUF — без внешнего python.
 //!
-//! Официальный конвертер audio.cpp (tools/gguf/gigaam_asr_convert.py) делает
+//! Официальный конвертер audio.cpp (tools/gigaam/gigaam_asr_convert.py) делает
 //! две вещи: перекладывает тензоры под имена, которые ждёт движок (префикс
 //! model., без RoPE-таблиц, с транспонированными весами обходных путей), и
 //! собирает из них GGUF утилитой audiocpp_gguf. Первая часть — перебор
@@ -334,7 +334,11 @@ const ZAPFORMER_STACK_KEYS: &[&str] = &[
 /// Значения параметра энкодера: в чекпойнте это "a,b,c" (строка), одно
 /// число или список. Движок (audio.cpp 0.9.7+) ждёт массив целых — по
 /// одному значению на стек.
-fn zapformer_values(encoder: &Map<String, Value>, key: &str, count: Option<usize>) -> Result<Vec<i64>> {
+fn zapformer_values(
+    encoder: &Map<String, Value>,
+    key: &str,
+    count: Option<usize>,
+) -> Result<Vec<i64>> {
     let value = encoder
         .get(key)
         .with_context(|| format!("в конфиге энкодера нет {key}"))?;
@@ -400,11 +404,7 @@ fn normalize_zapformer_encoder(cfg: &mut Value) -> Result<()> {
     if !encoder.contains_key("query_head_dim") {
         let dims = zapformer_values(encoder, "encoder_dim", Some(count))?;
         let heads = zapformer_values(encoder, "num_heads", Some(count))?;
-        let derived: Vec<i64> = dims
-            .iter()
-            .zip(heads.iter())
-            .map(|(d, h)| d / h)
-            .collect();
+        let derived: Vec<i64> = dims.iter().zip(heads.iter()).map(|(d, h)| d / h).collect();
         encoder.insert(
             "query_head_dim".to_string(),
             Value::Array(derived.iter().map(|v| Value::from(*v)).collect()),

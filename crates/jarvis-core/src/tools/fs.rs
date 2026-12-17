@@ -1,7 +1,7 @@
 //! Работа с файлами: чтение, правка, поиск.
-use crate::shell::cwd;
-use crate::shell::home_dir;
-use crate::shell::short_err;
+use crate::io::shell::cwd;
+use crate::io::shell::home_dir;
+use crate::io::shell::short_err;
 
 /// Путь относительно рабочей директории: то, что видит модель в выводе
 /// инструментов. Абсолютные пути остаются как есть.
@@ -14,8 +14,6 @@ pub(super) fn display_path(path: &std::path::Path) -> String {
         _ => path.to_string_lossy().to_string(),
     }
 }
-
-
 
 /// Файлы конфигурации, которые модель не может переписывать.
 ///
@@ -40,7 +38,10 @@ pub(super) fn config_write_forbidden(path: &str) -> Option<String> {
     let canon_dir = std::fs::canonicalize(&dir)
         .map(|d| d.to_string_lossy().to_string())
         .unwrap_or_else(|_| dir.clone());
-    for root in [crate::paths::base_dir(), crate::paths::app_data_dir()] {
+    for root in [
+        crate::io::paths::base_dir(),
+        crate::io::paths::app_data_dir(),
+    ] {
         let root = root.to_string_lossy().to_string();
         let canon_root = std::fs::canonicalize(&root)
             .map(|r| r.to_string_lossy().to_string())
@@ -62,8 +63,8 @@ pub(super) fn config_write_forbidden(path: &str) -> Option<String> {
 /// гейтов: и разрешений модели, и фильтра опасных команд.
 #[cfg(not(target_os = "ios"))]
 fn code_dirs() -> Vec<std::path::PathBuf> {
-    let mut dirs = crate::plugins::dirs();
-    dirs.push(crate::paths::plugins_cache_dir());
+    let mut dirs = crate::net::plugins::dirs();
+    dirs.push(crate::io::paths::plugins_cache_dir());
     dirs
 }
 
@@ -170,7 +171,6 @@ pub(super) fn autostart_write_forbidden(path: &str) -> Option<String> {
     }
     None
 }
-
 
 /// Сколько строк файла максимум отдаём модели.
 pub(super) const READ_LINE_LIMIT: usize = 400;
@@ -331,7 +331,11 @@ pub(super) fn walk_files<F>(root: &std::path::Path, mut visit: F) -> std::io::Re
 where
     F: FnMut(&std::path::Path) -> bool,
 {
-    pub(super) fn recurse<F>(dir: &std::path::Path, depth: usize, visit: &mut F) -> std::io::Result<()>
+    pub(super) fn recurse<F>(
+        dir: &std::path::Path,
+        depth: usize,
+        visit: &mut F,
+    ) -> std::io::Result<()>
     where
         F: FnMut(&std::path::Path) -> bool,
     {
@@ -488,7 +492,6 @@ pub fn glob_in_path(root: &str, pattern: &str) -> std::io::Result<String> {
     Ok(names.join("\n"))
 }
 
-
 pub fn humanize_seconds(s: u64) -> String {
     if s < 60 {
         format!("{} {}", s, plural(s, "секунду", "секунды", "секунд"))
@@ -523,7 +526,12 @@ pub fn humanize_seconds(s: u64) -> String {
     }
 }
 
-pub(super) fn plural(n: u64, one: &'static str, few: &'static str, many: &'static str) -> &'static str {
+pub(super) fn plural(
+    n: u64,
+    one: &'static str,
+    few: &'static str,
+    many: &'static str,
+) -> &'static str {
     if n % 10 == 1 && n % 100 != 11 {
         one
     } else if (2..=4).contains(&(n % 10)) && !(11..=14).contains(&(n % 100)) {
@@ -532,4 +540,3 @@ pub(super) fn plural(n: u64, one: &'static str, few: &'static str, many: &'stati
         many
     }
 }
-

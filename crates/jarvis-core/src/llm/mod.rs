@@ -33,15 +33,15 @@ pub mod template;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub mod uzu_backend;
 
-use crate::events::{EventTx, JarvisEvent};
+use crate::store::events::{EventTx, JarvisEvent};
 use anyhow::{Context, Result, bail};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
+pub use crate::audio::speech::AudioMessage;
 pub use template::ChatTurn;
-pub use crate::speech::AudioMessage;
 
 /// Сколько обменов (вопрос+ответ) держать в разговорной памяти. 6 было
 /// впритык: «а почему?» после двух уточнений уже теряло контекст.
@@ -218,7 +218,6 @@ pub(crate) fn chat_system_prompt() -> &'static str {
 }
 
 pub(crate) const LLM_WAIT_TIMEOUT_SECS: u64 = 300;
-
 
 /// Диспетчер LLM-бэкендов: одинаковый потоковый интерфейс поверх burn и uzu.
 pub struct LlmEngine {
@@ -487,12 +486,8 @@ pub fn active_backend(shared: &SharedLlm) -> Option<BackendInfo> {
 
 /// Последнее установленное значение яркости: платформенный слой яркость
 /// только ставит, геттера нет, а «сделай ярче» нужно от чего-то считать.
-pub(crate) static LAST_BRIGHTNESS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(50);
-
-
-
-
-
+pub(crate) static LAST_BRIGHTNESS: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(50);
 
 /// Удаляет каталог модели по имени — те, что приложение само скачивает
 /// (candle-модели из релиза, OmniVoice, GigaAM и Mirai-каталог uzu).
@@ -502,9 +497,9 @@ pub fn model_dir_remove(name: &str) -> Result<()> {
     let dir = match name {
         // GigaAM — распознавание речи; старый каталог fastconformer
         // тоже даём удалить (модель больше не используется).
-        "qwen3.5-0.8b" | "gigaam" | "fastconformer" => crate::paths::models_dir().join(name),
+        "qwen3.5-0.8b" | "gigaam" | "fastconformer" => crate::io::paths::models_dir().join(name),
         // OmniVoice лежит в отдельном каталоге omnivoice.
-        "omnivoice" => crate::model_fetch::omnivoice_dir(),
+        "omnivoice" => crate::voice::model_fetch::omnivoice_dir(),
         // Mirai/uzu (macOS/Windows/Linux): кэш ~/.cache/mirai + локальная
         // копия models/uzu. «qwen3.5-0.8b» — candle-модель, поймана первым arm'ом.
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -531,8 +526,8 @@ fn local_model_present() -> bool {
         "api" => true,
         "uzu" => uzu_backend::mirai_model_dir_by_name(&config::model_name()).is_some(),
         // Локальная модель на burn: Qwen3.5-0.8B из models/.
-        _ => crate::model_fetch::qwen35_ready(
-            &crate::paths::models_dir().join(config::model_name()),
+        _ => crate::voice::model_fetch::qwen35_ready(
+            &crate::io::paths::models_dir().join(config::model_name()),
         ),
     }
 }
@@ -569,7 +564,7 @@ pub fn spawn_llm_loader(shared: &SharedLlm, events: &EventTx) {
         }
         shared.missing.store(false, Ordering::SeqCst);
 
-        let loaded = LlmEngine::load(&crate::paths::models_dir(), &events);
+        let loaded = LlmEngine::load(&crate::io::paths::models_dir(), &events);
         if shared.generation.load(Ordering::SeqCst) != generation {
             // Пока грузились, выбрали другой бэкенд/модель: этот движок
             // устарел — не прогреваем и не записываем (загрузку запустил
@@ -678,9 +673,6 @@ pub(crate) fn wait_for_engine(
     }
 }
 
-
-
-
 pub(crate) fn speak(audio_tx: &Sender<AudioMessage>, events: &EventTx, text: &str) {
     let text = if text.trim().is_empty() {
         "Готово".to_string()
@@ -699,36 +691,6 @@ pub fn speak_events(events: &EventTx, text: &str) {
     let _ = events.send(JarvisEvent::LlmDone { text });
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 /// Синхронный вопрос-ответ (для тестов).
 pub fn generate_blocking(
     shared: &SharedLlm,
@@ -742,4 +704,3 @@ pub fn generate_blocking(
     let engine = guard.as_mut().context("LLM недоступна")?;
     engine.generate_streaming(system, history, user, cancel, |_| {}, |_| {})
 }
-

@@ -16,26 +16,25 @@
 
 use super::http::{agent_for, bearer_header, gigachat_access_token, models_request};
 // Вспомогательные функции HTTP-слоя нужны только тестам.
+use super::endpoints::{
+    EVOLUTION_BASE_URL, EVOLUTION_DEFAULT_MODEL, GIGACHAT_BASE_URL, GIGACHAT_DEFAULT_MODEL,
+    GIGACHAT_DEFAULT_SCOPE, YANDEX_BASE_URL, YANDEX_DEFAULT_MODEL,
+};
 #[cfg(test)]
 use super::http::{
     basic_auth_header, key_fingerprint, needs_ru_roots, oauth_request_body, ru_ncc_certs,
     system_root_certs,
-};
-use super::endpoints::{
-    EVOLUTION_BASE_URL, EVOLUTION_DEFAULT_MODEL, GIGACHAT_BASE_URL, GIGACHAT_DEFAULT_MODEL,
-    GIGACHAT_DEFAULT_SCOPE, YANDEX_BASE_URL, YANDEX_DEFAULT_MODEL,
 };
 // Адрес oauth-обмена нужен только тестам.
 #[cfg(test)]
 use super::endpoints::GIGACHAT_OAUTH_URL;
 use super::streaming;
 use super::template::ChatTurn;
-use crate::events::{EventTx, JarvisEvent};
+use crate::store::events::{EventTx, JarvisEvent};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-
 
 /// Сколько раз пробуем запрос при 429/5xx и сетевых сбоях.
 const MAX_ATTEMPTS: usize = 3;
@@ -48,7 +47,6 @@ const RETRY_MAX_DELAY: Duration = Duration::from_secs(20);
 
 /// Таймаут записи: тело запроса маленькое, но зависший коннект — нельзя
 /// держать поток генерации.
-
 
 pub struct ApiEngine {
     /// Базовый адрес без хвостового `/`: например `https://llm.api.cloud.yandex.net/openai/v1`.
@@ -271,10 +269,8 @@ impl ApiEngine {
             &self.scope,
             &folder,
         )?;
-        *self
-            .models_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((models.clone(), Instant::now()));
+        *self.models_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((models.clone(), Instant::now()));
         Ok(models)
     }
 
@@ -747,21 +743,6 @@ fn parse_sse<R: std::io::BufRead>(
     }
     outcome
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 /// Retry-After из заголовка ответа: провайдер может попросить подождать.
 fn retry_after(value: Option<&ureq::http::HeaderValue>) -> Option<Duration> {

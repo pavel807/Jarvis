@@ -1,6 +1,6 @@
 //! Тесты разбора вывода hyprctl.
 
-use super::windows::parse_hypr_clients;
+use super::apps::parse_hypr_clients;
 
 #[test]
 fn hypr_clients_json_parses() {

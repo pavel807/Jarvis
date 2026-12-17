@@ -9,7 +9,7 @@
 //! работает.
 
 use crate::asr::audiocpp::StreamingAsr;
-use crate::stt::Stt;
+use crate::asr::stt::Stt;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 

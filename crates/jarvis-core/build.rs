@@ -7,7 +7,7 @@
 //! 2. иначе архив `audio-<ver>-lib-<платформа>-<бэкенд>` скачивается один раз
 //!    с релизов audio.cpp в `<репо>/models/audiocpp/lib/` и распаковывается;
 //! 3. на Linux ARM64 готового ассета нет: там библиотеку собирают из
-//!    исходников (tools/build_audiocpp.sh) и передают `AUDIOCPP_LIB_DIR`.
+//!    исходников (tools/audiocpp/build_audiocpp.sh) и передают `AUDIOCPP_LIB_DIR`.
 //!
 //! Разделяемая библиотека копируется рядом с бинарником (rpath
 //! `@loader_path` / `$ORIGIN`; на Windows DLL ищется рядом с exe), поэтому
@@ -348,9 +348,8 @@ fn main() {
             let mut found = None;
             for ver in versions {
                 let asset = asset_name(ver, platform);
-                let url = format!(
-                    "https://github.com/0xShug0/audio.cpp/releases/download/{ver}/{asset}"
-                );
+                let url =
+                    format!("https://github.com/0xShug0/audio.cpp/releases/download/{ver}/{asset}");
                 println!("cargo:warning=jarvis-core: скачиваю {asset} (библиотека audio.cpp)...");
                 let archive = lib_dir.join("download.bin");
                 match download_archive(&url, &archive) {
@@ -381,7 +380,7 @@ fn main() {
             let Some(found) = found else {
                 panic!(
                     "Не скачать библиотеку audio.cpp: {}\n\
-                     Собери её из исходников: tools/build_audiocpp.sh (или укажи \
+                     Собери её из исходников: tools/audiocpp/build_audiocpp.sh (или укажи \
                      AUDIOCPP_LIB_DIR с каталогом библиотеки; AUDIOCPP_SKIP_LINK=1 — сборка без TTS)",
                     tried.join("; ")
                 );
@@ -396,7 +395,7 @@ fn main() {
         panic!(
             "Библиотека audio.cpp несовместима ({}): {e}\n\
              Нужна версия >= v{}.{}.{} с C API (стриминг + GigaAM-v4). \
-             Пересобери: tools/build_audiocpp.sh",
+             Пересобери: tools/audiocpp/build_audiocpp.sh",
             lib_path.display(),
             MIN_VERSION.0,
             MIN_VERSION.1,

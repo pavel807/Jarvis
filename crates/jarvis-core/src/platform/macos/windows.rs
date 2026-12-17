@@ -1,12 +1,12 @@
 //! Окна macOS:.frontmost, AX-скрипты, список окон.
-use std::time::Duration;
 use super::apps::active_process;
 use super::apps::find_process;
 use super::apps::friendly_access_error;
 use super::apps::osascript;
 use super::apps::own_process_name;
-use crate::platform::process_matches;
 use super::apps::screen_bounds;
+use crate::platform::process_matches;
+use std::time::Duration;
 
 /// Действие над окном приложения.
 ///
@@ -298,7 +298,12 @@ pub(super) fn ambiguous_window_speech(
 ///
 /// `index` — номер окна в исходном списке `windows` (с единицы). `None` —
 /// прежнее поведение для одиночного окна/активного приложения.
-pub(super) fn window_run_index(target: &str, name: &str, action: &str, index: Option<usize>) -> String {
+pub(super) fn window_run_index(
+    target: &str,
+    name: &str,
+    action: &str,
+    index: Option<usize>,
+) -> String {
     let p = format!("\"{}\"", target.replace('\\', "\\\\").replace('"', "\\\""));
     // `set frontmost to true` — единственная валидная форма; `to frontmost
     // to true` давала -2740, которую никто не видел (ошибка активации
@@ -571,4 +576,3 @@ end joinList"#;
         Err(e) => format!("Ошибка: {e}"),
     }
 }
-

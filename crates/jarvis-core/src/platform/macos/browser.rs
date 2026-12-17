@@ -1,13 +1,12 @@
 //! Браузеры macOS: JavaScript, страницы, медиа, вход.
-use crate::platform::BrowserJsOutcome;
-use std::time::Duration;
 use super::apps::active_process;
 use super::apps::app_running;
 use super::apps::friendly_access_error;
 use super::apps::is_permission_error;
-use super::media::music_status;
 use super::apps::osascript;
 use super::apps::permission_hint;
+use crate::platform::BrowserJsOutcome;
+use std::time::Duration;
 
 /// Какое приложение реально играет музыку: нативная «Музыка» или браузер.
 ///
@@ -142,7 +141,10 @@ pub(super) fn browser_media_playing(browser: Browser) -> Option<bool> {
     let out = osascript(&browser.script(js)).ok()?;
     let value: serde_json::Value = serde_json::from_str(out.trim()).ok()?;
     let media = value.get("media").and_then(|v| v.as_u64()).unwrap_or(0);
-    let pause = value.get("pause").and_then(|v| v.as_bool()).unwrap_or(false);
+    let pause = value
+        .get("pause")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let play = value.get("play").and_then(|v| v.as_bool()).unwrap_or(false);
     Some(media > 0 || (pause && !play))
 }
@@ -593,7 +595,9 @@ pub(super) fn format_browser_js_result(raw: &str, code: &str) -> crate::platform
             // Проверка по несуществующему селектору — это не «не подтверждено»,
             // а «не проверяемо»: элемента на странице не было вовсе.
             if !expect_expr.is_empty() && !expect_is_checkable(&expect_expr, &map) {
-                out.push_str("\nПроверка expect: не проверяемо — селектор не найден в карте страницы");
+                out.push_str(
+                    "\nПроверка expect: не проверяемо — селектор не найден в карте страницы",
+                );
                 if !expect_value.is_empty() && expect_value != "false" {
                     out.push_str(&format!(" ({expect_value})"));
                 }
@@ -608,13 +612,8 @@ pub(super) fn format_browser_js_result(raw: &str, code: &str) -> crate::platform
     }
     // Клик по кнопке play при играющей музыке её ОСТАНОВИЛ. Модель обязана
     // это знать: иначе она «думает» и жмёт ещё раз (живой лог).
-    if clicked_play_control(code)
-        && before_playing == Some(true)
-        && media_playing == Some(false)
-    {
-        out.push_str(
-            "\nВнимание: клик по кнопке play остановил музыку — до клика она играла.",
-        );
+    if clicked_play_control(code) && before_playing == Some(true) && media_playing == Some(false) {
+        out.push_str("\nВнимание: клик по кнопке play остановил музыку — до клика она играла.");
     }
     // Состояние плеера: модель должна видеть, играет ли уже. Иначе она
     // «думает» и переключает кнопку play/pause туда-сюда (живой лог).
@@ -873,8 +872,8 @@ pub(super) fn decl_assignment(stmt: &str) -> Option<&str> {
 /// Начало конструкции без значения: возвращать нечего.
 pub(super) fn is_statement_start(stmt: &str) -> bool {
     pub(super) const KEYWORDS: &[&str] = &[
-        "var", "let", "const", "function", "class", "if", "for", "while", "switch", "try",
-        "throw", "return", "do", "else", "break", "continue",
+        "var", "let", "const", "function", "class", "if", "for", "while", "switch", "try", "throw",
+        "return", "do", "else", "break", "continue",
     ];
     let word = stmt
         .split(|c: char| !c.is_alphanumeric() && c != '_')
@@ -1028,7 +1027,7 @@ pub fn login_required() -> Option<String> {
         }
         // Форма входа может быть и на обычном хосте: смотрим текст страницы.
         if let Ok((_, text)) = rendered_page(browser)
-            && crate::web::looks_like_login_page(&url, &text)
+            && crate::net::web::looks_like_login_page(&url, &text)
         {
             println!("🔐 Форма входа на странице: {url}");
             return Some(LOGIN_REQUIRED_PROMPT.to_string());
@@ -1318,5 +1317,135 @@ pub(super) fn current_music_target(app: Option<&str>) -> Result<Option<MusicTarg
             "Музыка может играть в браузере или в «Музыке», но управлять не вышло: {reason}"
         )),
         None => Ok(None),
+    }
+}
+
+// =========================================================================
+// Музыка и активное окно macOS.
+// =========================================================================
+
+/// Активное приложение для наблюдения: имя frontmost-процесса.
+pub fn active_window() -> Option<(String, String)> {
+    let name = active_process().ok().flatten()?;
+    Some((name.clone(), name))
+}
+
+/// Статус плеера для наблюдения: Apple Music, если запущен.
+pub fn music_status() -> Option<String> {
+    if app_running("Music") {
+        osascript(r#"tell application "Music" to get player state as text"#)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    }
+}
+
+/// Действие над плеером. «Стоп» — это пауза (для просьбы «выключи музыку»
+/// пауза и остановка означают одно и то же). Состояние читается до и после
+/// команды: успешный osascript ещё не значит, что плеер остановился.
+pub fn music_control(action: &str, app: Option<&str>) -> Result<String, String> {
+    let pause_like = matches!(action, "pause" | "stop");
+    let verb = match action {
+        "play" => "play",
+        "pause" | "stop" => "pause",
+        "next" => "next",
+        "previous" => "previous",
+        other => return Err(format!("Не понимаю действие плеера: {other}")),
+    };
+
+    // Смотрим состояние ДО действия: иначе получается ложный успех, когда
+    // плеер и так стоял, а пользователь ждал, что музыка замолчит.
+    let target = current_music_target(app)?;
+    let music_state = if app_running("Music") {
+        osascript(r#"tell application "Music" to get player state as text"#)
+            .ok()
+            .map(|s| s.trim().to_string())
+    } else {
+        None
+    };
+
+    match target {
+        Some(MusicTarget::MusicApp) => {
+            if pause_like && music_state.as_deref() == Some("paused") {
+                return Err("Музыка уже на паузе".to_string());
+            }
+            if action == "play" && music_state.as_deref() == Some("playing") {
+                // Идемпотентность: «включи» на уже играющей музыке — это
+                // «уже играет», а не команда вслепую и не отказ.
+                return Ok("Музыка уже играет".to_string());
+            }
+            let script = format!(r#"tell application "Music" to {verb}"#);
+            match osascript(&script) {
+                // Читаем состояние после команды: успешный osascript ещё не
+                // значит, что плеер действительно остановился.
+                Ok(_) => {
+                    let after =
+                        osascript(r#"tell application "Music" to get player state as text"#)
+                            .ok()
+                            .map(|s| s.trim().to_string());
+                    let changed = after.as_deref() != music_state.as_deref();
+                    if !changed {
+                        return Err(format!(
+                            "Команда ушла в «Музыку», но состояние не изменилось ({})",
+                            after.as_deref().unwrap_or("неизвестно")
+                        ));
+                    }
+                    let said = match action {
+                        "play" => "Включаю музыку",
+                        "pause" => "Поставил на паузу",
+                        "stop" => "Остановил музыку",
+                        "next" => "Следующий трек",
+                        _ => "Предыдущий трек",
+                    };
+                    Ok(said.to_string())
+                }
+                Err(e) => Err(format!(
+                    "Не удалось управлять Музыкой: {}",
+                    friendly_access_error(&e)
+                )),
+            }
+        }
+
+        Some(MusicTarget::BrowserTab(browser)) => {
+            let name = browser.title();
+            // «Включи» на уже играющей вкладке — «уже играет».
+            if action == "play" && browser_media_playing(browser) == Some(true) {
+                return Ok(format!("В {name} уже играет"));
+            }
+            match control_browser_media(browser, verb) {
+                Some(Ok(n)) if n > 0 => {
+                    let said = match action {
+                        "play" => format!("Включаю музыку в {name}"),
+                        "pause" | "stop" => format!("Поставил на паузу в {name}"),
+                        "next" => format!("Переключаю трек в {name}"),
+                        _ => format!("Предыдущий трек в {name}"),
+                    };
+                    Ok(said)
+                }
+                Some(Ok(_)) => Err(format!("В {name} ничего не играет — останавливать нечего")),
+                Some(Err(e)) => Err(format!(
+                    "Музыка играет в {name}, но macOS не даёт им управлять: {e}. \
+                     Системные настройки → Конфиденциальность → Автоматизация: разреши Jarvis \
+                     управлять {name}; в самом браузере — «Вид → Разработка → Разрешить \
+                     JavaScript из AppleScript»"
+                )),
+                None => Err(format!(
+                    "«Музыка» запущена, но трек в ней не выбран, а управлять {name} не вышло"
+                )),
+            }
+        }
+
+        None => {
+            // Ничего не играет. Если приложение открыто — говорим прямо, что
+            // останавливать нечего, вместо бодрого «Поставил на паузу».
+            let hint = if app_running("Music") {
+                "В «Музыке» не выбран трек и в браузере ничего не играет"
+            } else {
+                "Ни «Музыка», ни браузер сейчас ничего не играют"
+            };
+            Err(format!("{hint} — останавливать нечего"))
+        }
     }
 }

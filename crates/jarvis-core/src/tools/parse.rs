@@ -1,26 +1,26 @@
 //! Разбор текста модели в tool-вызов.
+use super::aliases::normalize_name;
+use super::args::app_name_for_tool;
+use super::args::extract_args;
+use super::args::keyword_tool;
+use super::args::resolve_tool;
+use super::args::tool_blocks;
+use super::build::build;
+use super::naming::tool_name;
+use crate::io::shell::short_err;
 /// Разбирает ответ модели. Неизвестные/битые аргументы больше не приводят к
 /// молчаливому `None`: возвращается `Failed` с причиной.
-use crate::tool_call::ToolCall;
-use crate::tool_call::ToolParse;
+use crate::tools::tool_call::ToolCall;
+use crate::tools::tool_call::ToolParse;
+use crate::tools::tool_guard::balanced_json;
+use crate::tools::tool_guard::json_value_lossy;
 use serde_json::Value;
-use super::args::app_name_for_tool;
-use crate::tool_guard::balanced_json;
-use super::build::build;
-use super::args::extract_args;
-use crate::tool_guard::json_value_lossy;
-use super::args::keyword_tool;
-use super::aliases::normalize_name;
-use super::args::resolve_tool;
-use crate::shell::short_err;
-use super::args::tool_blocks;
-use super::naming::tool_name;
 
 /// Разбирает ответ модели. Неизвестные/битые аргументы больше не приводят к
 /// молчаливому `None`: возвращается `Failed` с причиной.
 pub fn parse(text: &str) -> ToolParse {
     // Нативный формат Qwen `<tool_call>…</tool_call>` — тот же вызов.
-    let canon = crate::tool_guard::canon_tags(text);
+    let canon = crate::tools::tool_guard::canon_tags(text);
     let text: &str = &canon;
     // Несколько tool-блоков в одном ответе: одинаковые — это повтор одного
     // вызова (выполняем первый, лишних раз не упоминаем), разные — исполняем
@@ -145,7 +145,7 @@ pub fn parse(text: &str) -> ToolParse {
 /// командой пользователя из commands.toml («Finder»), и тогда команду надо
 /// выполнить, а не гуглить её название.
 pub fn raw_call(text: &str) -> Option<(String, std::collections::HashMap<String, String>)> {
-    let canon = crate::tool_guard::canon_tags(text);
+    let canon = crate::tools::tool_guard::canon_tags(text);
     let inner = extract_tool_inner(&canon).ok()?;
     let v: Value = json_value_lossy(inner).ok()?;
     let raw_name = ["name", "tool", "function", "action"]
@@ -191,11 +191,10 @@ pub(super) fn extract_tool_inner(text: &str) -> Result<&str, String> {
     Err("tool-блок не закрыт </tool> (ответ обрезан)".into())
 }
 
-
 /// Разбор с починкой: если генерация оборвалась на середине JSON (например по
 /// лимиту токенов), закрываем скобки и тег, и только потом разбираем.
 pub fn parse_lenient(text: &str) -> ToolParse {
-    let canon = crate::tool_guard::canon_tags(text);
+    let canon = crate::tools::tool_guard::canon_tags(text);
     let text: &str = &canon;
     let first = parse(text);
     if !matches!(first, ToolParse::Failed(_)) {
@@ -204,7 +203,7 @@ pub fn parse_lenient(text: &str) -> ToolParse {
     // Оборванное посреди строки значение достраивать опасно: усечённый
     // `shell.cmd` или `file_write.content` — уже другая команда. Такие вызовы
     // исполняем только для безопасных инструментов (см. truncation_repair_ok).
-    let cut_in_string = crate::tool_guard::ends_inside_string(text);
+    let cut_in_string = crate::tools::tool_guard::ends_inside_string(text);
     // Незакрытый тег уже обрабатывается в extract_tool_inner, здесь чиним
     // именно недописанный JSON: строку и скобки.
     let base = strip_dangling_close(text);
@@ -396,7 +395,7 @@ pub(super) fn strip_dangling_close(text: &str) -> &str {
 /// или битый `<tool>`-блок (даже когда вопрос не про действие) — в чате и
 /// озвучке сырой JSON не нужен. Незакрытый блок режется вместе с хвостом.
 pub fn strip_tool_blocks(text: &str) -> String {
-    let canon = crate::tool_guard::canon_tags(text);
+    let canon = crate::tools::tool_guard::canon_tags(text);
     let text: &str = &canon;
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -422,8 +421,8 @@ pub(super) fn build_call(name: &str, args: &Value) -> Option<Result<ToolCall, St
     // Плагины — динамическая часть реестра: имя вида plugin_<имя>,
     // состав известен только загрузчику плагинов.
     #[cfg(not(target_os = "ios"))]
-    if crate::plugins::is_plugin_tool(name) {
-        if crate::plugins::find(name).is_none() {
+    if crate::net::plugins::is_plugin_tool(name) {
+        if crate::net::plugins::find(name).is_none() {
             return None;
         }
         return Some(Ok(ToolCall::PluginRun {

@@ -153,7 +153,7 @@ pub fn mirai_model_remove(name: &str) -> anyhow::Result<bool> {
         }
     }
     for alias in [name, dash.as_str()] {
-        let local = crate::paths::models_dir().join("uzu").join(alias);
+        let local = crate::io::paths::models_dir().join("uzu").join(alias);
         if local.is_dir() {
             std::fs::remove_dir_all(&local)
                 .with_context(|| format!("Не удалось удалить {}", local.display()))?;

@@ -89,7 +89,10 @@ fn omnivoice_streaming_works() {
         "OmniVoice: чанков {chunks} (с аудио {audio_chunks}), сэмплов {total}, \
          первый чанк через {first_chunk_ms} мс"
     );
-    assert!(audio_chunks >= 2, "потока нет: всего {audio_chunks} чанк(а) с аудио");
+    assert!(
+        audio_chunks >= 2,
+        "потока нет: всего {audio_chunks} чанк(а) с аудио"
+    );
     assert!(total > 24_000, "слишком мало аудио: {total} сэмплов");
 
     let wav = std::env::temp_dir().join("jarvis_live_tts.wav");
@@ -110,8 +113,11 @@ fn gigaam_v4_recognizes_speech() {
     } else {
         "cpu"
     };
-    let threads = (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) / 2)
-        .max(1) as i32;
+    let threads = (std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        / 2)
+    .max(1) as i32;
 
     // Metal может быть недоступен в локальной сборке библиотеки — тогда
     // пробуем CPU, распознавание от этого не меняется.
@@ -139,12 +145,19 @@ fn gigaam_v4_recognizes_speech() {
 
     // GigaAM ждёт 16 кГц mono.
     let pcm16 = jarvis_core::resample::resample_buffer(&samples, 24_000, 16_000);
-    let text = asr.transcribe(&pcm16, Head::E2e).expect("распознавание не удалось");
-    let raw = asr.transcribe(&pcm16, Head::Raw).expect("raw-голова не удалась");
+    let text = asr
+        .transcribe(&pcm16, Head::E2e)
+        .expect("распознавание не удалось");
+    let raw = asr
+        .transcribe(&pcm16, Head::Raw)
+        .expect("raw-голова не удалась");
 
     println!("GigaAM-v4 e2e: {text:?}");
     println!("GigaAM-v4 raw: {raw:?}");
-    assert!(!text.trim().is_empty(), "распознавание вернуло пустой текст");
+    assert!(
+        !text.trim().is_empty(),
+        "распознавание вернуло пустой текст"
+    );
 
     let wav = std::env::temp_dir().join("jarvis_live_asr.wav");
     write_wav(&wav, &pcm16, 16_000);

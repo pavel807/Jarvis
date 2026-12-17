@@ -1,12 +1,12 @@
 //! Тесты разбора окон и .desktop-записей.
 
-use super::windows::desktop_number;
+use super::apps::LinuxWindow;
+use super::apps::desktop_number;
 use super::apps::parse_desktop;
-use super::windows::parse_wmctrl_lx;
+use super::apps::parse_wmctrl_lx;
+use super::apps::split_action_number;
+use super::apps::window_matches;
 use super::system::parse_xrandr_connected;
-use super::windows::split_action_number;
-use super::windows::window_matches;
-use super::*;
 
 #[test]
 fn wmctrl_lines_parse_into_windows() {

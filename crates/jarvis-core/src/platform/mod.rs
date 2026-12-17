@@ -40,7 +40,18 @@ mod unsupported;
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 use unsupported as imp;
 
-pub use imp::*;
+#[cfg(target_os = "macos")]
+pub use imp::{LOGIN_REQUIRED_PROMPT, messages_buddies};
+pub use imp::{
+    active_window, add_note, alias, app_catalog, app_db_entries, app_lookup, app_open, app_quit,
+    app_resolve, app_running, bluetooth_enabled, browser_js, check_navigable_url, clipboard_read,
+    clipboard_write, create_event, dark_mode_enabled, get_volume, is_muted, known_contacts,
+    lock_screen, login_required, media_key, music_control, music_playing, music_status, notify,
+    power_action, read_browser_page, screenshot, send_message, set_bluetooth, set_brightness,
+    set_dark_mode, set_mute, set_volume, set_wifi, sleep_now, switch_input_source, system_info,
+    terminal_category_names, toggle_focus_mode, wifi_enabled, window_control,
+    window_control_checked, window_control_target,
+};
 
 /// Итог выполнения JavaScript в странице браузера.
 ///
@@ -216,7 +227,7 @@ pub(crate) fn tab_action_via_hotkey(verb: &str, title: &dyn Fn() -> Option<Strin
 /// а приложение резолвится по установленным эмуляторам (см.
 /// `terminal_app_name`).
 pub fn is_terminal_request(name: &str) -> bool {
-    let c = crate::text::compact_name(name);
+    let c = crate::core::text::compact_name(name);
     [
         "терминал",
         "терминалл",
@@ -297,7 +308,7 @@ pub fn terminal_app_name(installed: &[String], category_terminals: &[String]) ->
 /// `find_process` как имя чужого приложения: процесс называется `jarvis-app`,
 /// а «голосового помощника» вообще не совпадёт ни с одним процессом.
 pub fn is_self_window_target(target: &str) -> bool {
-    let compact = crate::text::compact_name(target);
+    let compact = crate::core::text::compact_name(target);
     if compact.chars().count() < 3 {
         return false;
     }
@@ -372,7 +383,7 @@ pub fn lookup_alias(
     word: &str,
     tables: &[&[(&'static str, &'static str)]],
 ) -> Option<&'static str> {
-    let wc = crate::text::compact_name(word);
+    let wc = crate::core::text::compact_name(word);
     if wc.is_empty() {
         return None;
     }
@@ -409,8 +420,8 @@ pub fn lookup_alias(
 /// Совпадает ли имя приложения/процесса с просьбой: компактно и через
 /// транслитерацию, чтобы «Zed» ↔ «зед» и «Telegram» ↔ «телеграм» сходились.
 pub fn process_matches(candidate: &str, want: &str) -> bool {
-    let wc = crate::text::compact_name(want);
-    let cc = crate::text::compact_name(candidate);
+    let wc = crate::core::text::compact_name(want);
+    let cc = crate::core::text::compact_name(candidate);
     if wc.is_empty() || cc.is_empty() {
         return false;
     }
@@ -422,9 +433,9 @@ pub fn process_matches(candidate: &str, want: &str) -> bool {
     if !wc_stem.is_empty() && (cc == wc_stem || cc.contains(&wc_stem)) {
         return true;
     }
-    let ct = crate::text::compact_name(&crate::text::translit_ru(candidate));
-    let wt = crate::text::compact_name(&crate::text::translit_ru(want));
-    let wt_stem = crate::text::compact_name(&crate::text::translit_ru(&wc_stem));
+    let ct = crate::core::text::compact_name(&crate::core::text::translit_ru(candidate));
+    let wt = crate::core::text::compact_name(&crate::core::text::translit_ru(want));
+    let wt_stem = crate::core::text::compact_name(&crate::core::text::translit_ru(&wc_stem));
     ct == wt
         || ct.contains(&wt)
         || (!wt_stem.is_empty() && (ct == wt_stem || ct.contains(&wt_stem)))
@@ -470,7 +481,7 @@ pub fn app_name_tokens(name: &str) -> Vec<String> {
 pub fn fuzzy_app_match(want: &str, candidates: &[String]) -> Option<String> {
     let want_tokens: Vec<String> = want
         .split_whitespace()
-        .map(|w| crate::text::compact_name(&crate::text::translit_ru(w)))
+        .map(|w| crate::core::text::compact_name(&crate::core::text::translit_ru(w)))
         .filter(|w| w.chars().count() >= 4)
         .collect();
     if want_tokens.is_empty() {
@@ -490,7 +501,7 @@ pub fn fuzzy_app_match(want: &str, candidates: &[String]) -> Option<String> {
             // сравнивались со звучанием, а не с буквами.
             let expanded = at_raw.replace('x', "ks");
             let at = expanded.as_str();
-            best = best.max(crate::text::word_similarity(wt, at));
+            best = best.max(crate::core::text::word_similarity(wt, at));
             let chars: Vec<char> = at.chars().collect();
             for size in wt_len.saturating_sub(1).max(3)..=wt_len + 1 {
                 if size >= chars.len() {
@@ -498,7 +509,7 @@ pub fn fuzzy_app_match(want: &str, candidates: &[String]) -> Option<String> {
                 }
                 for start in 0..=(chars.len() - size) {
                     let window: String = chars[start..start + size].iter().collect();
-                    best = best.max(crate::text::word_similarity(wt, &window));
+                    best = best.max(crate::core::text::word_similarity(wt, &window));
                 }
             }
         }

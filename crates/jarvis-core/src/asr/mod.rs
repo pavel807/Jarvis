@@ -7,8 +7,18 @@
 //!
 //! Состав:
 //! - [`audiocpp`] — офлайн-сессия ASR: реестр → модель → сессия (голова
-//!   raw/e2e) → запрос с аудио → текст.
+//!   raw/e2e) → запрос с аудио → текст;
+//! - [`stream_worker`] — потоковое распознавание в отдельном потоке;
+//! - [`stt`] — фасад [`stt::Stt`] для движка;
+//! - [`gguf_convert`] — конвертация чекпоинта GigaAM-v4 в GGUF;
+//! - [`audiocpp_ffi`] — FFI-привязки к C API audio.cpp (когда библиотека
+//!   прилинкована);
+//! - [`audiocpp_log`] — тихий приём логов audio.cpp.
 
 pub mod audiocpp;
+#[cfg(audiocpp_linked)]
+pub mod audiocpp_ffi;
+pub mod audiocpp_log;
 pub mod gguf_convert;
 pub mod stream_worker;
+pub mod stt;

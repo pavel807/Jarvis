@@ -235,9 +235,7 @@ impl Linear {
             .with_context(|| format!("Нет веса {name}"))?;
         let [w_out, w_in] = w.dims();
         if w_out != out || w_in != inn {
-            bail!(
-                "Вес {name}: ожидалась форма [{out}, {inn}], получена [{w_out}, {w_in}]"
-            );
+            bail!("Вес {name}: ожидалась форма [{out}, {inn}], получена [{w_out}, {w_in}]");
         }
         Ok(Self {
             w: w.t().reshape([inn, out]),
@@ -377,7 +375,10 @@ pub fn rope_cached(x: &Tensor<3>, tables: &RopeTables, start_pos: usize) -> Tens
     let cos_e = cos.expand(x1.dims());
     let sin_e = sin.expand(x1.dims());
 
-    let out1 = x1.clone().mul(cos_e.clone()).sub(x2.clone().mul(sin_e.clone()));
+    let out1 = x1
+        .clone()
+        .mul(cos_e.clone())
+        .sub(x2.clone().mul(sin_e.clone()));
     let out2 = x2.mul(cos_e).add(x1.mul(sin_e));
 
     Tensor::cat(vec![out1, out2], 2).cast(x.dtype())
@@ -407,7 +408,10 @@ mod tests {
         let dev = Device::default();
         let x = Tensor::<2>::from_data(TensorData::new(vec![3.0f32, 4.0], [1, 2]), &dev);
         let w = Tensor::<1>::from_data(TensorData::new(vec![1.0f32, 1.0], [2]), &dev);
-        let y = rms_norm(&x, &w, 1e-6).into_data().try_to_vec::<f32>().unwrap();
+        let y = rms_norm(&x, &w, 1e-6)
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
         // RMSNorm делит на sqrt(среднего квадратов), а не на корень суммы.
         let norm = ((9.0f32 + 16.0) / 2.0).sqrt();
         assert!((y[0] - 3.0 / norm).abs() < 1e-5);

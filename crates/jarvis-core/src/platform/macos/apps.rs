@@ -1,14 +1,14 @@
 //! Приложения macOS: алиасы, запуск, закрытие, AppleScript.
 use crate::platform::COMMON_ALIASES;
-use std::process::Command;
-use std::time::Duration;
-use std::collections::HashMap;
-use std::time::Instant;
-use std::sync::Mutex;
-use std::sync::OnceLock;
 use crate::platform::fuzzy_app_match;
 use crate::platform::lookup_alias;
 use crate::platform::process_matches;
+use std::collections::HashMap;
+use std::process::Command;
+use std::sync::Mutex;
+use std::sync::OnceLock;
+use std::time::Duration;
+use std::time::Instant;
 
 /// Частые русские названия → фрагмент настоящего имени приложения/процесса.
 /// Пользователь говорит «сверни хром», а процесс называется «Google Chrome».
@@ -48,7 +48,7 @@ pub(crate) fn osascript(script: &str) -> Result<String, String> {
     // 1. Прямой путь: NSAppleScript в процессе Джарвиса. Системный запрос на
     //    автоматизацию приходит от самого приложения — его можно выдать один
     //    раз, и он действует на все последующие скрипты.
-    if let Some(result) = crate::applescript::run(script) {
+    if let Some(result) = crate::net::applescript::run(script) {
         return result.map(|out| out.trim().to_string());
     }
 

@@ -68,7 +68,6 @@ pub fn login_required() -> Option<String> {
     None
 }
 
-
 pub fn music_control(_action: &str, _app: Option<&str>) -> Result<String, String> {
     Err("Управление музыкой поддерживается на macOS, Linux и Windows".to_string())
 }

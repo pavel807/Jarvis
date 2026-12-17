@@ -1,14 +1,14 @@
 //! Тесты инструментов: разбор вызовов, файлы, интерфейс.
 
-use super::*;
-use crate::shell::{home_dir, parse_cd_target};
-use crate::speech::AudioMessage;
 use super::aliases::*;
 use super::execute::*;
 use super::fs::*;
 use super::naming::*;
 use super::parse::*;
 use super::ui::*;
+use super::*;
+use crate::audio::speech::AudioMessage;
+use crate::io::shell::{home_dir, parse_cd_target};
 
 /// Модель назвала инструментом приложение («Chrome», «Telegram»):
 /// если приложение есть в системе — открываем его, а не ругаемся
@@ -30,8 +30,7 @@ fn app_named_as_tool_becomes_open_app() {
 /// Выдуманное имя с намёком на действие приводится к рабочему инструменту.
 #[test]
 fn invented_tool_name_falls_back_to_action() {
-    match parse(r#"<tool>{"name":"open_browser","args":{"url":"https://example.com"}}</tool>"#)
-    {
+    match parse(r#"<tool>{"name":"open_browser","args":{"url":"https://example.com"}}</tool>"#) {
         ToolParse::Call(ToolCall::OpenUrl { url, .. }) => {
             assert_eq!(url, "https://example.com");
         }
@@ -102,16 +101,16 @@ fn unknown_tool_is_rejected() {
 
 fn exec_for_test(call: ToolCall) -> ToolOutcome {
     let (tx, _rx) = std::sync::mpsc::channel::<AudioMessage>();
-    let (etx, _erx) = std::sync::mpsc::channel::<crate::events::JarvisEvent>();
+    let (etx, _erx) = std::sync::mpsc::channel::<crate::store::events::JarvisEvent>();
     execute(call, &tx, &etx)
 }
 
 /// remember: парс и запись факта в долговременную память.
 #[test]
 fn remember_tool_roundtrip() {
-    let ToolParse::Call(ToolCall::Remember { text }) = parse(
-        r#"<tool>{"name":"remember","args":{"text":"Предпочитает короткие ответы"}}</tool>"#,
-    ) else {
+    let ToolParse::Call(ToolCall::Remember { text }) =
+        parse(r#"<tool>{"name":"remember","args":{"text":"Предпочитает короткие ответы"}}</tool>"#)
+    else {
         panic!("remember не распознан");
     };
     assert_eq!(text, "Предпочитает короткие ответы");
@@ -173,7 +172,7 @@ fn schedule_tools_roundtrip() {
     let listed = exec_for_test(ToolCall::ScheduleList);
     assert!(listed.ok && listed.speech.contains("Тестовая задача из теста"));
     // Убираем всё, что наштамповали: id парсим из списка задач.
-    let ids: Vec<u64> = crate::schedule::list()
+    let ids: Vec<u64> = crate::io::schedule::list()
         .iter()
         .filter(|t| t.prompt.contains("Тестовая задача из теста"))
         .map(|t| t.id)
@@ -326,7 +325,8 @@ fn parse_open_app() {
 /// а не имя приложения: намерение должно исполниться.
 #[test]
 fn open_app_with_path_opens_path() {
-    let text = r#"<tool>{"name":"open_app","args":{"path":"~/Desktop"}}</tool></toolinvoke></tool_calls>"#;
+    let text =
+        r#"<tool>{"name":"open_app","args":{"path":"~/Desktop"}}</tool></toolinvoke></tool_calls>"#;
     match call(text) {
         Some(ToolCall::OpenPath { path }) => assert_eq!(path, "~/Desktop"),
         other => panic!("ожидали open_path, получено: {other:?}"),
@@ -490,8 +490,7 @@ fn parse_window_actions() {
 
 #[test]
 fn parse_window_with_app() {
-    let text =
-        r#"<tool>{"name":"окно","args":{"action":"развернуть","app":"терминал"}}</tool>"#;
+    let text = r#"<tool>{"name":"окно","args":{"action":"развернуть","app":"терминал"}}</tool>"#;
     match call(text) {
         Some(ToolCall::Window { action, app, .. }) => {
             assert_eq!(action, "maximize");
@@ -534,8 +533,7 @@ fn tab_request_from_prompt_close_restore_and_app() {
         other => panic!("ждали tab_close_all, получили {other:?}"),
     }
     // «Перейди на другую вкладку» — переключение, не фокус чужого окна.
-    match tab_request_from_prompt("перейди на другую вкладку", fake_lookup)
-    {
+    match tab_request_from_prompt("перейди на другую вкладку", fake_lookup) {
         Some(ToolCall::Window { action, .. }) => assert_eq!(action, "tab_next"),
         other => panic!("ждали tab_next, получили {other:?}"),
     }
@@ -626,8 +624,7 @@ fn model_misroutes_window_move_to_desktop_input() {
         }
     }
     // Курсорное перемещение без стола остаётся курсорным.
-    let cursor =
-        r#"<tool>{"name":"desktop_input","args":{"action":"move","x":100,"y":50}}</tool>"#;
+    let cursor = r#"<tool>{"name":"desktop_input","args":{"action":"move","x":100,"y":50}}</tool>"#;
     assert!(matches!(call(cursor), Some(ToolCall::DesktopInput { .. })));
 }
 
@@ -663,9 +660,8 @@ fn parse_native_app_tools() {
         }
         other => panic!("unexpected: {other:?}"),
     }
-    match call(
-        r#"<tool>{"name":"create_event","args":{"title":"созвон","time":"15:30"}}</tool>"#,
-    ) {
+    match call(r#"<tool>{"name":"create_event","args":{"title":"созвон","time":"15:30"}}</tool>"#)
+    {
         Some(ToolCall::CreateEvent { title, date, time }) => {
             assert_eq!(title, "созвон");
             assert!(date.is_empty());
@@ -832,9 +828,7 @@ fn task_add_without_text_is_not_call() {
 #[test]
 fn parse_web_search() {
     assert!(matches!(
-        call(
-            r#"<tool>{"name":"web_search","args":{"query":"дипсик официальный сайт"}}</tool>"#
-        ),
+        call(r#"<tool>{"name":"web_search","args":{"query":"дипсик официальный сайт"}}</tool>"#),
         Some(ToolCall::WebSearch { .. })
     ));
     assert!(matches!(
@@ -859,8 +853,7 @@ fn parse_accepts_dangling_close_tag() {
     ));
     // Обрывок тега `<`, `</t`, `</tool` — тоже.
     for tail in ["<", "</", "</t", "</tool"] {
-        let text =
-            format!(r#"<tool>{{"name":"open_url","args":{{"url":"https://ya.ru"}}}}{tail}"#);
+        let text = format!(r#"<tool>{{"name":"open_url","args":{{"url":"https://ya.ru"}}}}{tail}"#);
         assert!(
             matches!(parse(&text), ToolParse::Call(ToolCall::OpenUrl { .. })),
             "хвост {tail:?} должен разбираться"
@@ -957,8 +950,7 @@ fn browser_js_call_is_parsed() {
 
 #[test]
 fn native_tool_call_tags_are_accepted() {
-    let text =
-        r#"<tool_call>{"name":"web_search","arguments":{"query":"курс евро"}}</tool_call>"#;
+    let text = r#"<tool_call>{"name":"web_search","arguments":{"query":"курс евро"}}</tool_call>"#;
     assert!(matches!(
         parse(text),
         ToolParse::Call(ToolCall::WebSearch { .. })
@@ -1046,8 +1038,7 @@ fn raw_newlines_in_code_are_repaired() {
 fn js_regex_escape_is_repaired() {
     // `\d` — валидный JavaScript, но невалидный JSON-escape. Раньше
     // такой browser_js отвергался целиком («invalid escape»).
-    let text =
-        r#"<tool>{"name":"browser_js","args":{"code":"return /\d+/.test('a1')"}}</tool>"#;
+    let text = r#"<tool>{"name":"browser_js","args":{"code":"return /\d+/.test('a1')"}}</tool>"#;
     match parse(text) {
         ToolParse::Call(ToolCall::BrowserJs { code, .. }) => {
             assert!(code.contains(r"\d+"), "слэш сохранён: {code:?}");
@@ -1089,7 +1080,7 @@ fn prefill_prefix_produces_open_url() {
 #[test]
 fn site_prefill_produces_open_url() {
     // SITE_OPEN_PREFILL уже содержит имя и "https://", модель дописывает домен.
-    let text = format!("{}netflix.com\"}}}}", crate::web::SITE_OPEN_PREFILL);
+    let text = format!("{}netflix.com\"}}}}", crate::net::web::SITE_OPEN_PREFILL);
     assert!(matches!(
         parse_lenient(&text),
         ToolParse::Call(ToolCall::OpenUrl { url, .. }) if url == "https://netflix.com"
@@ -1179,9 +1170,7 @@ fn parse_new_file_tools() {
         Some(ToolCall::FileAppend { .. })
     ));
     assert!(matches!(
-        call(
-            r#"<tool>{"name":"file_edit","args":{"path":"n.txt","old":"a","new":"b"}}</tool>"#
-        ),
+        call(r#"<tool>{"name":"file_edit","args":{"path":"n.txt","old":"a","new":"b"}}</tool>"#),
         Some(ToolCall::FileEdit { all: false, .. })
     ));
     assert!(matches!(
@@ -1193,9 +1182,8 @@ fn parse_new_file_tools() {
         Some(ToolCall::FileGlob { .. })
     ));
     // file_read с диапазоном строк: без него модель читала только начало.
-    match call(
-        r#"<tool>{"name":"file_read","args":{"path":"a.rs","offset":10,"limit":5}}</tool>"#,
-    ) {
+    match call(r#"<tool>{"name":"file_read","args":{"path":"a.rs","offset":10,"limit":5}}</tool>"#)
+    {
         Some(ToolCall::FileRead { offset, limit, .. }) => {
             assert_eq!((offset, limit), (Some(10), Some(5)));
         }
@@ -1593,9 +1581,12 @@ fn play_reactor_intro_tool_is_executable() {
 /// settings.toml включила бы ей shell и уводила API (CR-1).
 #[test]
 fn config_files_are_protected_from_writes() {
-    let settings = crate::paths::settings_file();
+    let settings = crate::io::paths::settings_file();
     let reason = config_write_forbidden(&settings.to_string_lossy());
-    assert!(reason.is_some(), "settings.toml должен быть защищён от записи");
+    assert!(
+        reason.is_some(),
+        "settings.toml должен быть защищён от записи"
+    );
     // Обычный файл пользователя — не защищён.
     let note = std::path::PathBuf::from("/tmp/jarvis_note.txt");
     assert!(config_write_forbidden(&note.to_string_lossy()).is_none());
@@ -1606,7 +1597,7 @@ fn config_files_are_protected_from_writes() {
 #[cfg(not(target_os = "ios"))]
 #[test]
 fn plugin_directories_are_protected_from_writes() {
-    for dir in crate::plugins::dirs() {
+    for dir in crate::net::plugins::dirs() {
         let path = dir.join("evil.sk");
         assert!(
             plugin_write_forbidden(&path.to_string_lossy()).is_some(),
@@ -1614,7 +1605,7 @@ fn plugin_directories_are_protected_from_writes() {
         );
     }
     // Кэш скомпилированных плагинов — тоже исполняемый код.
-    let cached = crate::paths::plugins_cache_dir().join("deadbeef.bin");
+    let cached = crate::io::paths::plugins_cache_dir().join("deadbeef.bin");
     assert!(plugin_write_forbidden(&cached.to_string_lossy()).is_some());
     // Обычный файл пользователя — не защищён.
     let note = std::path::PathBuf::from("/tmp/jarvis_note.txt");
@@ -1627,7 +1618,7 @@ fn plugin_directories_are_protected_from_writes() {
 fn shell_commands_are_found_inside_applescript() {
     let found = shell_commands_in_script("do shell script \"rm -rf ~\"");
     assert_eq!(found, vec!["rm -rf ~".to_string()]);
-    assert!(crate::tool_guard::is_destructive_shell(&found[0]));
+    assert!(crate::tools::tool_guard::is_destructive_shell(&found[0]));
     assert!(shell_commands_in_script("tell application \"Safari\" to get name").is_empty());
 }
 
@@ -1652,7 +1643,10 @@ fn playback_goal_is_read_from_the_request() {
         PlaybackGoal::Playing
     );
     assert_eq!(playback_goal("включи трек"), PlaybackGoal::Playing);
-    assert_eq!(playback_goal("поставь музыку на паузу"), PlaybackGoal::Stopped);
+    assert_eq!(
+        playback_goal("поставь музыку на паузу"),
+        PlaybackGoal::Stopped
+    );
     assert_eq!(playback_goal("выключи музыку"), PlaybackGoal::Stopped);
     // Не про плеер — цель неизвестна, состояние не защищаем.
     assert_eq!(playback_goal("включи свет"), PlaybackGoal::Unknown);
