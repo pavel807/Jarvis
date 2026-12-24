@@ -1,0 +1,47 @@
+name: Jarvis native builds
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Install build dependencies
+        shell: pwsh
+        run: |
+          if (!(Test-Path "C:\Program Files\LLVM\bin\libclang.dll")) { choco install llvm --no-progress -y }
+          $version = "2026.22.1"
+          $archive = Join-Path $env:RUNNER_TEMP slang.tar.gz
+          Invoke-WebRequest "https://github.com/shader-slang/slang/releases/download/v$version/slang-$version-windows-x86_64.tar.gz" -OutFile $archive
+          New-Item -ItemType Directory -Force -Path tools\slang | Out-Null
+          tar -xf $archive -C tools\slang
+      - name: Test, build and package
+        shell: cmd
+        run: call Build-Windows.cmd
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Jarvis-windows-x64
+          path: dist/Jarvis/
+          if-no-files-found: error
+  mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check Metal
+        run: xcrun --find metal || xcodebuild -downloadComponent MetalToolchain
+      - name: Test and build
+        run: |
+          bash crates/jarvis-ui/verify-voice-ui.sh
+          bash Build.command
+          ditto -c -k --keepParent "Jarvis.app" Jarvis-Mac.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Jarvis-mac
+          path: Jarvis-Mac.zip
+          if-no-files-found: error

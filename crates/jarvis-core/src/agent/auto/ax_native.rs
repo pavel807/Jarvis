@@ -55,14 +55,13 @@ unsafe extern "C" {
     fn AXUIElementPerformAction(
         element: AXUIElementRef,
         action: CFStringRef,
-        arguments: CFTypeRef,
     ) -> AXError;
     fn AXUIElementSetAttributeValue(
         element: AXUIElementRef,
         attribute: CFStringRef,
         value: CFTypeRef,
     ) -> AXError;
-    fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, timeout: f64) -> AXError;
+    fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, timeout: f32) -> AXError;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -285,16 +284,16 @@ pub fn collect(pid: i32) -> Result<NativeSnapshot, String> {
     // SAFETY: элемент создан выше и живёт до конца вызова.
     unsafe { AXUIElementSetMessagingTimeout(app.0, 1.0) };
 
-    let windows = attribute_children(app.0);
+    let windows: Vec<_> = attribute_children(app.0).into_iter().map(Owned).collect();
     let mut elements: Vec<Element> = Vec::new();
     let mut refs: Vec<AXUIElementRef> = Vec::new();
     let mut window_title = String::new();
 
     for (index, window) in windows.iter().take(MAX_WINDOWS).enumerate() {
         if window_title.is_empty() {
-            window_title = attribute_string(*window, "AXTitle").unwrap_or_default();
+            window_title = attribute_string(window.0, "AXTitle").unwrap_or_default();
         }
-        walk(*window, 1, index + 1, &mut elements, &mut refs, &mut 0usize);
+        walk(window.0, 1, index + 1, &mut elements, &mut refs, &mut 0usize);
     }
 
     let snapshot = ScreenSnapshot::new(String::new(), window_title, elements);
@@ -369,7 +368,7 @@ pub fn press(snapshot: &NativeSnapshot, id: usize) -> Result<(), String> {
         .ok_or_else(|| "элемент не найден в снимке".to_string())?;
     let action = cf_str("AXPress");
     // SAFETY: действие и элемент живы до конца вызова.
-    let err = unsafe { AXUIElementPerformAction(element, cf_string_ref(&action), ptr::null()) };
+    let err = unsafe { AXUIElementPerformAction(element, cf_string_ref(&action)) };
     match err {
         0 => Ok(()),
         AX_ERROR_ILLEGAL_ARGUMENT | AX_ERROR_CANNOT_PERFORM => {

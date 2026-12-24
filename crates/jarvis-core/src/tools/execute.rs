@@ -497,6 +497,10 @@ pub(super) fn execute_inner(
     events: &EventTx,
     log: &dyn Fn(String),
 ) -> ToolOutcome {
+    #[cfg(any(windows, target_os = "macos"))]
+    if let Some(outcome) = crate::dive::browser_tool(&call) {
+        return outcome;
+    }
     let outcome = match call {
         ToolCall::Shell { cmd } => {
             if is_dangerous(&cmd) {
@@ -960,7 +964,8 @@ pub(super) fn execute_inner(
             println!("🔧 screen_read");
             log("🖥 screen_read: скриншот + OCR".into());
             match crate::platform::ocr::read_screen_text() {
-                Ok((lines, _path)) => {
+                Ok((lines, path)) => {
+                    let _ = std::fs::remove_file(path);
                     let detail = crate::platform::ocr::format_lines(&lines);
                     if detail.trim().is_empty() {
                         ToolOutcome::fail(
@@ -1057,57 +1062,9 @@ pub(super) fn execute_inner(
             }
         }
 
-        ToolCall::BrowserJs {
-            code,
-            app,
-            expect,
-            goal,
-        } => {
-            let brief = code.chars().take(120).collect::<String>();
-            println!("🔧 browser_js: {brief}");
-            log(format!("🧩 browser_js: {brief}"));
-            match crate::platform::browser_js(&code, app.as_deref(), expect.as_deref(), goal) {
-                Ok(out) => {
-                    // Результат целиком — модели (она решает, что делать
-                    // дальше), пользователю — короткая фраза.
-                    let detail = if out.text.trim().is_empty() {
-                        "Выполнено, результата нет".to_string()
-                    } else {
-                        out.text
-                    };
-                    // В консоль — по коду видно, что агент просил, а без
-                    // ответа непонятно, сработало ли: агент шёл восемь
-                    // проб подряд, и без этого не видно, что они возвращали.
-                    println!(
-                        "🧩 browser_js → {}",
-                        detail.chars().take(200).collect::<String>()
-                    );
-                    // Ошибка самого кода — это отказ, а не успех: иначе
-                    // счётчик подряд идущих неудач в агентном цикле не
-                    // остановит слепые пробы.
-                    if detail.starts_with("ОШИБКА JS") {
-                        ToolOutcome::fail_with_detail("JavaScript не выполнился", detail)
-                    } else {
-                        let mut outcome =
-                            ToolOutcome::with_detail("Выполнил JavaScript в браузере", detail);
-                        // Пустой результат — признак застревания (LG-3):
-                        // серия таких ответов останавливает цикл.
-                        outcome.blank = out.empty;
-                        // Проверка состояния — доказательство, а не текст.
-                        outcome.verified = out.verified;
-                        // Состояние плеера: нужно, чтобы агент видел, играет
-                        // ли уже, и не переключал назад.
-                        outcome.media_playing = out.media_playing;
-                        outcome.started_playing = out.started_playing;
-                        outcome
-                    }
-                }
-                Err(e) => {
-                    println!("⚠️ browser_js не выполнен: {e}");
-                    ToolOutcome::fail(format!("JavaScript не выполнен: {e}"))
-                }
-            }
-        }
+        ToolCall::BrowserJs { .. } => ToolOutcome::fail(
+            "Скрипты отключены. Для навигации укажите видимую кнопку или поле поиска.",
+        ),
 
         ToolCall::LockScreen => {
             println!("🔧 lock_screen");

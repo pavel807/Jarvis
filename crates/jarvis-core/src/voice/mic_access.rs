@@ -122,17 +122,13 @@ mod tcc {
         }
     }
 
-    /// Повторный запрос из Настроек: не завязан на REQUEST_FIRED, поэтому
-    /// показывает системный диалог снова, если статус notDetermined.
-    /// После отказа macOS диалог не показывает — вернётся "denied",
-    /// и вызывающий откроет Системные настройки.
+    /// Share the single pending request with the voice engine. macOS
+    /// keeps a denial until the user changes it in System Settings.
     pub fn request_access() -> &'static str {
-        if status() == Some(NOT_DETERMINED) {
+        if status() == Some(NOT_DETERMINED) && !REQUEST_FIRED.swap(true, Ordering::SeqCst) {
             fire_request();
-            "pending"
-        } else {
-            status_str()
         }
+        status_str()
     }
 }
 

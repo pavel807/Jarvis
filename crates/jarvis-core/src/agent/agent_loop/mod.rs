@@ -358,6 +358,18 @@ pub fn ask(
     // она читает именно как вопрос.
     let route_text = crate::core::text::clean_prompt_text(&prompt);
 
+    // Dispatch only exact desktop phrases. A user-configured command wins.
+    if system == CHAT_SYSTEM_PROMPT
+        && let Some((action, target)) = crate::desktop_intent::resolve(&route_text)
+        && !crate::store::commands::matches_user_command(&route_text)
+    {
+        let _ = events.send(JarvisEvent::UiAction {
+            action: action.to_string(),
+            target,
+        });
+        return None;
+    }
+
     // Детерминированный план системной команды: «открой Max», «сверни окно
     // голосового помощника», «закрой телеграм». Считаем ДО кэша сайтов,
     // иначе установленное приложение проигрывает запомненному домену.

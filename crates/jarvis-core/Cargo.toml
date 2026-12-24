@@ -4,7 +4,10 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+tempfile = "3"
 anyhow.workspace = true
+png = "0.18"
+base64 = "0.22"
 # Голосовой стек: микрофон (cpal/CoreAudio), Silero TTS и GigaAM-v4 RNN-T STT
 # на audio.cpp, wav-чтение (hound), токенизаторы. Всё это работает и на
 # iOS: tap-to-talk вместо wake-слова, модели качаются в отдельную папку.
@@ -26,7 +29,7 @@ tar.workspace = true
 flate2.workspace = true
 # cookies — постоянная сессия сайтов: вход, который пользователь уже
 # сделал (или сделает) в HTTP-клиенте, переживает перезапуск Джарвиса.
-ureq = { workspace = true, features = ["json", "cookies"] }
+ureq = { workspace = true, features = ["json", "cookies", "platform-verifier"] }
 # Локальное время для планировщика («каждое утро в 8»).
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 regex.workspace = true
@@ -37,8 +40,8 @@ rubato.workspace = true
 # tokio нужен uzu_backend на всех платформах: свой multi-thread runtime
 # (Engine uzu требует tokio-контекст) и таймауты на сетевые операции.
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time"] }
-# --- Freefall (экспериментальный computer-use агент) ---
-freefall = { path = "../Freefall_experemental", optional = true }
+# --- Dive (jarvis-dive_exp, экспериментальный computer-use агент) ---
+jarvis-dive_exp = { path = "../jarvis-dive_exp" }
 
 # spark (плагины с десктопной автоматизацией) и wake-слово (RustPotter) —
 # только не-iOS: на телефоне нет окон/клавиатуры/мыши, а слушание включается
@@ -104,6 +107,7 @@ atspi = { version = "0.30", default-features = true, features = ["tokio", "zbus"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+jarvis-endpoint = { path = "../adaptive/endpoint" }
 # Windows считает на CPU, как Linux: без этого speakrs падает на сборке
 # с «needs an inference backend».
 speakrs = { workspace = true, features = ["cpu"] }
@@ -127,10 +131,9 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 [features]
 default = []
 # Экспериментальная фича: Freefall-агент (computer-use). Нестабильно.
-freefall_agent = ["dep:freefall", "freefall/freefall"]
+freefall_agent = ["jarvis-dive_exp/freefall"]
 
 [dev-dependencies]
-tempfile = "3"
 # Примерам нужен burn: создание устройства и чтение логитов для сверки.
 burn.workspace = true
 

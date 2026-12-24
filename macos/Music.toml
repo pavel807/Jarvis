@@ -1,0 +1,5 @@
+[workspace]
+members = ["adaptive", "adaptive/native", "adaptive/endpoint"]
+exclude = ["jarvis-ui"]
+default-members = ["adaptive"]
+resolver = "3"

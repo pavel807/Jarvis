@@ -488,6 +488,7 @@ pub fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> O
     h.llm_cancel.store(false, Ordering::SeqCst);
     // Номер обращения: фоновый веб-поиск проверит его перед озвучкой.
     let req_id = llm::new_request();
+    crate::dive::cancel();
 
     // Ожидается ответ на выбор окна: «второе», «2» или название. Явная
     // отмена закрывает выбор; нераспознанная фраза снимает его и идёт
@@ -497,6 +498,12 @@ pub fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> O
         | crate::core::choice::ChoiceResolution::Cancelled { .. } => return Outcome::Followup,
         crate::core::choice::ChoiceResolution::Unrecognized
         | crate::core::choice::ChoiceResolution::NotPending => {}
+    }
+
+    // A fresh local navigation request cannot become the body of a pending message.
+    if let Some(_worker) = crate::dive::start(text, h.audio_tx.clone(), h.events.clone(),h.llm.clone()) {
+        crate::net::messaging::clear();
+        return Outcome::Followup;
     }
 
     // Отправка сообщения ждёт недостающих данных: «Кому писать?» → «Что

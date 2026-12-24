@@ -1,7 +1,8 @@
 //! Диагностика прав: без них управление ПК не работает, а молча выглядит
 //! как «ассистент не понял».
 //!
-//! На macOS три отдельных разрешения:
+//! Проверка управления интерфейсом на macOS охватывает три разрешения.
+//! Микрофон и звук проверяются отдельно в панели Jarvis.
 //! - **Универсальный доступ** (Accessibility) — читать и нажимать элементы
 //!   интерфейса. Без него `System Events` возвращает пустоту, а не ошибку:
 //!   запрос выглядит как «на экране ничего нет».
@@ -12,8 +13,7 @@
 //! Linux: доступность — шина AT-SPI2 (`at-spi2-core`), ввод — `xdotool`
 //! (X11) или `ydotool` (Wayland), графическая сессия — переменные окружения.
 //!
-//! Проверка идёт через системные API, а не через «похоже, работает»: пра��
-//! в списке должно совпадать с тем, что реально доступно.
+//! Статус доступа к интерфейсу проверяется через системные API.
 
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -126,88 +126,7 @@ pub fn check() -> PermissionReport {
 // =========================================================================
 
 #[cfg(target_os = "macos")]
-mod macos {
-    use super::Permission;
-
-    // Системные проверки разрешений macOS.
-    //
-    // `AXIsProcessTrusted` — единственный честный ответ «выдано ли право
-    // на управление интерфейсом»: без него System Events возвращает
-    // пустоту, и агент думает, что на экране ничего нет.
-    #[link(name = "ApplicationServices", kind = "framework")]
-    // SAFETY: функция без аргументов и без указателей: вызов не может
-    // привести к UB.
-    unsafe extern "C" {
-        fn AXIsProcessTrusted() -> bool;
-    }
-
-    /// Доступ к элементам интерфейса выдан?
-    pub fn accessibility_granted() -> bool {
-        // SAFETY: функция без аргументов и без указателей.
-        unsafe { AXIsProcessTrusted() }
-    }
-
-    /// Запись экрана выдана?
-    ///
-    /// Проверяется настоящим снимком: утилита `screencapture` без
-    /// разрешения падает, а с разрешением пишет файл.
-    pub fn screen_recording_granted() -> bool {
-        let path = std::env::temp_dir().join("jarvis_perm_probe.png");
-        let _ = std::fs::remove_file(&path);
-        let ok = std::process::Command::new("screencapture")
-            .args(["-x", &path.to_string_lossy()])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        let written = path.metadata().map(|m| m.len() > 0).unwrap_or(false);
-        let _ = std::fs::remove_file(&path);
-        ok && written
-    }
-
-    /// Управление другими приложениями (Apple Events) — проверяется по
-    /// тому, отвечает ли System Events на запрос окон.
-    pub fn automation_works() -> bool {
-        crate::platform::macos::osascript(
-            "tell application \"System Events\" to return count of application processes",
-        )
-        .is_ok()
-    }
-
-    pub fn check() -> Vec<Permission> {
-        vec![
-            Permission::new(
-                "accessibility",
-                "Универсальный доступ",
-                accessibility_granted(),
-                "Чтение элементов интерфейса: кнопки, поля, меню — и нажатие по ним",
-                "Системные настройки → Конфиденциальность и безопасность → Универсальный доступ → включите Jarvis",
-                Some(
-                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
-                        .to_string(),
-                ),
-            ),
-            Permission::new(
-                "screen_recording",
-                "Запись экрана",
-                screen_recording_granted(),
-                "Снимки экрана и распознавание того, что на экране",
-                "Системные настройки → Конфиденциальность и безопасность → Запись экрана → включите Jarvis",
-                Some(
-                    "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
-                        .to_string(),
-                ),
-            ),
-            Permission::new(
-                "automation",
-                "Автоматизация",
-                automation_works(),
-                "Управление другими приложениями: открыть, свернуть, прочитать окно",
-                "При первом обращении macOS спросит сама — разрешите Jarvis",
-                None,
-            ),
-        ]
-    }
-}
+pub mod macos;
 
 // =========================================================================
 // Linux

@@ -43,3 +43,4 @@ schedule.json
 /repomix-output.xml
 /.opencode/
 /*.wav
+*.app/

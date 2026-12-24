@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key><string>ru</string>
+  <key>CFBundleExecutable</key><string>Jarvis</string>
+  <key>CFBundleIdentifier</key><string>local.jarvis.adaptive.voice</string>
+  <key>CFBundleName</key><string>Jarvis</string>
+  <key>CFBundleDisplayName</key><string>Jarvis</string>
+  <key>CFBundleIconFile</key><string>Reactor.icns</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>7.0.5</string>
+  <key>CFBundleVersion</key><string>70503</string>
+  <key>LSMinimumSystemVersion</key><string>14.2</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>Джарвис использует микрофон для фразы активации и голосовых команд.</string>
+  <key>NSAppleEventsUsageDescription</key><string>Джарвис запрашивает доступ для выполнения ваших команд в других приложениях.</string>
+  <key>NSAudioCaptureUsageDescription</key><string>Остров анализирует системный звук для эквалайзера и управления звуком источника.</string>
+</dict>
+</plist>

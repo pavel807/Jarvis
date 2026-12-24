@@ -380,9 +380,12 @@ pub(super) fn system_error_text(stderr: &[u8]) -> String {
 }
 
 pub fn screenshot() -> Option<String> {
-    let path = crate::io::paths::temp_path("jarvis_screenshot.png");
-    let ok = Command::new("screencapture")
-        .args(["-x", &path])
+    capture_screen(crate::io::paths::temp_path("jarvis_screenshot.png"), false)
+}
+pub(crate) fn capture_screen(path: String, primary: bool) -> Option<String> {
+    let mut capture = Command::new("screencapture");
+    if primary { capture.arg("-m"); }
+    let ok = capture.args(["-x", &path])
         .status()
         .map(|s| s.success())
         .unwrap_or(false);

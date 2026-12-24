@@ -595,6 +595,7 @@ fn agent_page() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
         let config = ureq::Agent::config_builder()
+            .proxy(None)
             .timeout_resolve(Some(Duration::from_millis(1500)))
             .timeout_connect(Some(Duration::from_secs(6)))
             .timeout_global(Some(Duration::from_secs(20)))

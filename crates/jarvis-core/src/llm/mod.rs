@@ -536,7 +536,7 @@ pub fn spawn_llm_loader(shared: &SharedLlm, events: &EventTx) {
     let shared = Arc::clone(shared);
     let events = events.clone();
 
-    std::thread::spawn(move || {
+    std::thread::Builder::new().name("Jarvis LLM".into()).spawn(move || {
         let generation = shared.generation.load(Ordering::SeqCst);
         let _ = events.send(JarvisEvent::LlmStatus {
             status: "loading".into(),
@@ -635,7 +635,7 @@ pub fn spawn_llm_loader(shared: &SharedLlm, events: &EventTx) {
                 });
             }
         }
-    });
+    }).expect("Jarvis LLM worker");
 }
 
 /// Перезагрузка LLM на лету: смена бэкенда/модели в настройках.
@@ -703,4 +703,15 @@ pub fn generate_blocking(
         .context("LLM недоступна")?;
     let engine = guard.as_mut().context("LLM недоступна")?;
     engine.generate_streaming(system, history, user, cancel, |_| {}, |_| {})
+}
+
+/// Run Dive with the local engine only. Check the actual backend under the same
+/// lock as generation so a concurrent settings change cannot send OCR to an API.
+pub fn dive_local(shared:&SharedLlm,system:&str,user:&str,cancel:&AtomicBool)->Result<String>{
+    let mut slot=shared.engine.try_lock().map_err(|_|anyhow::anyhow!("Модель занята. Повторите после ответа."))?;
+    let engine=slot.as_mut().context("Локальная модель ещё не готова")?;
+    if matches!(&engine.backend,Backend::Api(_)){
+        anyhow::bail!("Для Dive выберите локальную модель в настройках");
+    }
+    engine.generate_streaming(system,&[],user,cancel,|_|{},|_|{})
 }

@@ -68,14 +68,9 @@ pub(crate) fn ps_command(script: &str) -> Command {
         "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;$ErrorActionPreference='Stop';{script}"
     );
     let mut cmd = Command::new("powershell");
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        &full,
-    ]);
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &full]);
     cmd
 }
 
@@ -403,7 +398,8 @@ pub fn app_open(name: &str) -> Result<String, String> {
             return Ok(format!("{display} уже открыт"));
         }
         let script = format!(
-            "try {{ Start-Process ('shell:AppsFolder\' + '{appid}') -ErrorAction Stop; 'STARTED' }} catch {{ 'NOMATCH' }}"
+            r"{}try {{ Start-Process ('shell:AppsFolder\' + $want) -ErrorAction Stop; 'STARTED' }} catch {{ 'NOMATCH' }}",
+            want_var(&b64(&appid))
         );
         if ps_run(&script).as_deref() == Ok("STARTED") {
             return Ok(format!("Открыл {display}"));
@@ -700,18 +696,19 @@ try {{
     matches!(ps_run(&script).as_deref(), Ok("KEY"))
 }
 
-/// Управление текущим медиа-плеером через SMTC: состояние читается до и
-/// после команды — как на macOS, чтобы «Поставил на паузу» не звучало при
-/// тишине. SMTC недоступен — честное нажатие медиа-клавиши.
-/// Наблюдение на Windows: честная заглушка — активное окно по имени
-/// не читается, плеер по SMTC требует отдельного чтения. Отчёт скажет
-/// «данных нет», а не выдумает.
+/// Real window handle and PID, not just the executable name.
 pub fn active_window() -> Option<(String, String)> {
-    None
+    jarvis_endpoint::foreground()
 }
-
 pub fn music_status() -> Option<String> {
-    None
+    let status=ps_run(r#"
+Add-Type -AssemblyName System.Runtime.WindowsRuntime | Out-Null
+$t=[Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Windows.Media.Control,ContentType=WindowsRuntime]
+$m=([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+$task=$m.MakeGenericMethod($t).Invoke($null,@($t::RequestAsync()))
+if($task.Wait(2000)){$s=$task.Result.GetCurrentSession();if($s){$s.GetPlaybackInfo().PlaybackStatus.ToString()}}
+"#).ok()?.to_lowercase();
+    matches!(status.as_str(), "playing" | "paused" | "stopped").then_some(status)
 }
 
 /// Выполнить JavaScript на активной вкладке браузера.
@@ -721,7 +718,7 @@ pub fn browser_js(
     _expect: Option<&str>,
     _goal: crate::platform::PlaybackGoal,
 ) -> Result<super::BrowserJsOutcome, String> {
-    Err("Выполнение JavaScript в браузере поддерживается только на macOS".to_string())
+    Err("Скрипты отключены. Для навигации укажите видимую кнопку или поле поиска.".to_string())
 }
 
 /// Прочитать отрисованную страницу из браузера. На Windows — нет; вызывающий
@@ -736,10 +733,9 @@ pub fn login_required() -> Option<String> {
     None
 }
 
-/// Играет ли сейчас звук: на Windows состояние SMTC-плеера не читается
-/// без отдельного скрипта — честный отказ вместо выдумки.
+/// Current Windows media session.
 pub fn music_playing(_app: Option<&str>) -> Option<bool> {
-    None
+    music_status().map(|s| s == "playing")
 }
 
 /// Проверка «не угадывай адрес»: вне macOS браузерного слоя нет.
@@ -763,7 +759,7 @@ Add-Type -AssemblyName System.Runtime.WindowsRuntime | Out-Null;
 $asTaskGeneric=([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{ $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' }})[0];
 function Await($op, $t) {{
 $task=$asTaskGeneric.MakeGenericMethod($t).Invoke($null, @($op));
-$task.Wait(-1) | Out-Null;
+if (-not $task.Wait(3000)) {{ throw 'SMTC timeout' }};
 $task.Result
 }};
 $mgrType=[Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Windows.Media.Control,ContentType=WindowsRuntime];
@@ -772,7 +768,9 @@ $session=$mgr.GetCurrentSession();
 if (-not $session) {{ 'NONE' }}
 else {{
 $before=''+$session.GetPlaybackInfo().PlaybackStatus;
-$null=Await ($session.{action_word}()) ([bool]);
+$accepted=Await ($session.{action_word}()) ([bool]);
+if (-not $accepted) {{ 'REFUSED'; return }};
+Start-Sleep -Milliseconds 120;
 $after=''+$session.GetPlaybackInfo().PlaybackStatus;
 ('{{0}}|{{1}}' -f $before, $after)
 }}
@@ -782,8 +780,9 @@ $after=''+$session.GetPlaybackInfo().PlaybackStatus;
 
     match ps_run(&script)?.trim() {
         "NONE" => Err("Сейчас ничего не играет — управлять нечем".to_string()),
+        "REFUSED" => Err("Плеер отклонил команду".into()),
         "NOAPI" => {
-            if send_media_key(action) {
+            if matches!(action, "next" | "previous" | "stop") && send_media_key(action) {
                 let said = match action {
                     "play" => "Отправил плееру команду «играть»",
                     "pause" => "Отправил плееру команду «пауза»",
@@ -833,62 +832,12 @@ $after=''+$session.GetPlaybackInfo().PlaybackStatus;
 // Системные действия
 // =========================================================================
 
-/// Громкость через CoreAudio (IAudioEndpointVolume): абсолютные проценты.
-const VOLUME_CS: &str = r#"
-Add-Type @'
-using System;
-using System.Runtime.InteropServices;
-namespace JA {
-[ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class MMDeviceEnumeratorComObject { }
-[Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-interface IMMDeviceEnumerator {
-    int NotImpl1();
-    int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppDevice);
-}
-[Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-interface IMMDevice {
-    int Activate(ref Guid iid, int dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
-}
-[Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-interface IAudioEndpointVolume {
-    int RegisterControlChangeNotify(IntPtr pNotify);
-    int UnregisterControlChangeNotify(IntPtr pNotify);
-    int GetChannelCount(out uint pnChannelCount);
-    int SetMasterVolumeLevel(float fLevelDB, ref Guid pguidEventContext);
-    int SetMasterVolumeLevelScalar(float fLevel, ref Guid pguidEventContext);
-    int SetChannelVolumeLevel(uint nChannel, float fLevelDB, ref Guid pguidEventContext);
-    int SetChannelVolumeLevelScalar(uint nChannel, float fLevel, ref Guid pguidEventContext);
-    int SetMute([MarshalAs(UnmanagedType.Bool)] bool bMute, ref Guid pguidEventContext);
-    int GetMute(out bool pbMute);
-}
-public static class VolumeControl {
-    public static void Set(float scalar) {
-        var enumerator = (IMMDeviceEnumerator)(object)new MMDeviceEnumeratorComObject();
-        IMMDevice device;
-        Marshal.ThrowExceptionForHR(enumerator.GetDefaultAudioEndpoint(0, 1, out device));
-        Guid iid = typeof(IAudioEndpointVolume).GUID;
-        object o;
-        Marshal.ThrowExceptionForHR(device.Activate(ref iid, 23, IntPtr.Zero, out o));
-        var vol = (IAudioEndpointVolume)o;
-        Guid ctx = Guid.Empty;
-        Marshal.ThrowExceptionForHR(vol.SetMasterVolumeLevelScalar(scalar, ref ctx));
-        Marshal.ThrowExceptionForHR(vol.SetMute(false, ref ctx));
-    }
-}
-}
-'@
-"#;
-
+/// Shared with the island and main window.
 pub fn set_volume(percent: u8) -> bool {
-    let scalar = (percent as f32 / 100.0).clamp(0.0, 1.0);
-    let script = format!("{VOLUME_CS}[JA.VolumeControl]::Set({scalar:.2}f); 'OK'");
-    matches!(ps_run(&script).as_deref(), Ok("OK"))
+    jarvis_endpoint::change_volume(Some(percent.min(100)), 0)
 }
-
-/// Readback громкости на Windows не реализован: честное «не проверено»
-/// вместо выдуманного значения.
 pub fn get_volume() -> Option<u8> {
-    None
+    jarvis_endpoint::system_sound().0
 }
 
 pub fn set_brightness(percent: u8) -> bool {
@@ -904,7 +853,9 @@ $m | ForEach-Object {{ $null = $_.WmiSetBrightness(1, {percent}) }};
 }
 
 pub fn screenshot() -> Option<String> {
-    let path = crate::io::paths::temp_path("jarvis_screenshot.png");
+    capture_screen(crate::io::paths::temp_path("jarvis_screenshot.png"), false)
+}
+pub(crate) fn capture_screen(path: String, primary: bool) -> Option<String> {
     // Старый файл не должен сойти за свежий снимок.
     let _ = std::fs::remove_file(&path);
     let script = format!(
@@ -912,7 +863,7 @@ pub fn screenshot() -> Option<String> {
 Add-Type -AssemblyName System.Windows.Forms,System.Drawing | Out-Null;
 Add-Type -Namespace JD -Name Dpi -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();' | Out-Null;
 [JD.Dpi]::SetProcessDPIAware() | Out-Null;
-$b=[System.Windows.Forms.SystemInformation]::VirtualScreen;
+$b=if ({primary}) {{ [System.Windows.Forms.Screen]::PrimaryScreen.Bounds }} else {{ [System.Windows.Forms.SystemInformation]::VirtualScreen }};
 $bmp=New-Object System.Drawing.Bitmap $b.Width, $b.Height;
 $g=[System.Drawing.Graphics]::FromImage($bmp);
 $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size);
@@ -920,7 +871,8 @@ $p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{}'));
 $bmp.Save($p, [System.Drawing.Imaging.ImageFormat]::Png);
 'OK'
 "#,
-        b64(&path)
+        b64(&path),
+        primary = if primary { "$true" } else { "$false" }
     );
     match ps_run(&script) {
         Ok(_) if std::path::Path::new(&path).exists() => Some(path),
@@ -1008,12 +960,51 @@ pub fn known_contacts() -> Vec<String> {
     Vec::new()
 }
 
-pub fn add_note(_title: &str, _body: &str) -> Result<String, String> {
-    Err("Заметки системного приложения не поддерживаются на Windows".to_string())
+fn save_record(folder: &str, ext: &str, body: &str) -> Result<std::path::PathBuf, String> {
+    use std::{fs, io::Write};
+    let dir = crate::io::paths::app_data_dir().join(folder);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(format!(
+        "{}-{}.{}",
+        chrono::Local::now().format("%Y%m%d-%H%M%S-%f"),
+        std::process::id(),
+        ext
+    ));
+    let mut file = fs::File::create_new(&path).map_err(|e| e.to_string())?;
+    file.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(path)
 }
 
-pub fn create_event(_title: &str, _date: &str, _time: &str) -> Result<String, String> {
-    Err("Календарь системного приложения не поддерживается на Windows".to_string())
+pub fn add_note(title: &str, body: &str) -> Result<String, String> {
+    let path = save_record("Notes", "txt", &format!("{title}\r\n\r\n{body}\r\n"))?;
+    Ok(format!("Заметка сохранена в {}", path.display()))
+}
+pub fn create_event(title: &str, date: &str, time: &str) -> Result<String, String> {
+    use chrono::{Local, NaiveDate, NaiveTime, Utc};
+    let day = if date.trim().is_empty() {
+        Local::now().date_naive()
+    } else {
+        NaiveDate::parse_from_str(date.trim(), "%Y-%m-%d").map_err(|_| "Уточните дату события")?
+    };
+    let hour =
+        NaiveTime::parse_from_str(time.trim(), "%H:%M").map_err(|_| "Уточните время события")?;
+    let start = day.and_time(hour).format("%Y%m%dT%H%M%S");
+    let now = Utc::now();
+    let title = title
+        .replace('\\', "\\\\")
+        .replace(['\r', '\n'], " ")
+        .replace(',', "\\,")
+        .replace(';', "\\;");
+    let draft = format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Jarvis//Pulse//RU\r\nBEGIN:VEVENT\r\nUID:{}@jarvis.local\r\nDTSTAMP:{}\r\nDTSTART:{start}\r\nDURATION:PT1H\r\nSUMMARY:{title}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        now.timestamp_micros(),
+        now.format("%Y%m%dT%H%M%SZ")
+    );
+    let path = save_record("Calendar", "ics", &draft)?;
+    Ok(format!(
+        "Подготовил файл события для импорта в календарь: {}",
+        path.display()
+    ))
 }
 
 #[cfg(test)]
@@ -1053,55 +1044,110 @@ mod tests {
 // =========================================================================
 // Тонкие настройки системы: звук, медиа, оформление, сеть, питание
 //
-// Реализованы для macOS. На других ОС — честный отказ с причиной:
-// лучше сказать «не поддерживается», чем сделать вид, что действие
-// выполнено.
-// =========================================================================
 
-pub fn set_mute(_muted: bool) -> Result<String, String> {
-    Err("Заглушение звука поддерживается только на macOS".to_string())
+pub fn set_mute(muted: bool) -> Result<String, String> {
+    if !jarvis_endpoint::system_mute(Some(muted)) || is_muted() != Some(muted) {
+        return Err("Системный звук не изменился".into());
+    }
+    Ok(if muted {
+        "Звук выключен"
+    } else {
+        "Звук включён"
+    }
+    .into())
 }
-
 pub fn is_muted() -> Option<bool> {
-    None
+    jarvis_endpoint::system_sound().1
 }
-
-pub fn media_key(_action: &str) -> Result<String, String> {
-    Err("Системные медиа-клавиши поддерживаются только на macOS".to_string())
+pub fn media_key(action: &str) -> Result<String, String> {
+    let action = match action {
+        "prev" => "previous",
+        "toggle" | "play_pause" => "toggle",
+        "play" | "pause" | "previous" | "next" | "stop" => action,
+        _ => return Err("Неизвестная медиаклавиша".into()),
+    };
+    if send_media_key(action) {
+        Ok("Команда отправлена плееру".into())
+    } else {
+        Err("Медиаклавиша недоступна".into())
+    }
 }
-
-pub fn set_dark_mode(_enabled: bool) -> Result<String, String> {
-    Err("Переключение тёмной темы поддерживается только на macOS".to_string())
+const THEME: &str = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+pub fn set_dark_mode(enabled: bool) -> Result<String, String> {
+    ps_run(&format!(
+        r#"
+$p='{THEME}'
+Set-ItemProperty -Path $p -Name AppsUseLightTheme -Type DWord -Value {v}
+Set-ItemProperty -Path $p -Name SystemUsesLightTheme -Type DWord -Value {v}
+'OK'
+"#,
+        v = u8::from(!enabled)
+    ))?;
+    if dark_mode_enabled() != Some(enabled) {
+        return Err("Не удалось проверить тему Windows".into());
+    }
+    Ok("Тема Windows изменена. Некоторым приложениям нужен перезапуск.".into())
 }
-
 pub fn dark_mode_enabled() -> Option<bool> {
-    None
+    match ps_run(&format!(
+        "(Get-ItemProperty -Path '{THEME}').AppsUseLightTheme"
+    ))
+    .ok()?
+    .trim()
+    {
+        "0" => Some(true),
+        "1" => Some(false),
+        _ => None,
+    }
 }
 
 pub fn toggle_focus_mode() -> Result<String, String> {
-    Err("Режим «Не беспокоить» управляется только на macOS".to_string())
+    open::that("ms-settings:notifications").map_err(|e| e.to_string())?;
+    Ok("Открыл параметры уведомлений. Выберите режим «Не беспокоить».".into())
 }
-
-pub fn set_wifi(_enabled: bool) -> Result<String, String> {
-    Err("Управление Wi-Fi поддерживается только на macOS".to_string())
+fn change_radio(wifi: bool, enabled: bool) -> Result<String, String> {
+    let name = if wifi { "Wi-Fi" } else { "Bluetooth" };
+    if jarvis_endpoint::radio(wifi, Some(enabled)) != Some(enabled) {
+        return Err(format!(
+            "Не удалось переключить {name}. Проверьте устройство и разрешения Windows."
+        ));
+    }
+    Ok(format!(
+        "{} {}",
+        name,
+        if enabled {
+            "включён"
+        } else {
+            "выключен"
+        }
+    ))
 }
-
+pub fn set_wifi(enabled: bool) -> Result<String, String> {
+    change_radio(true, enabled)
+}
 pub fn wifi_enabled() -> Option<bool> {
-    None
+    jarvis_endpoint::radio(true, None)
 }
-
-pub fn set_bluetooth(_enabled: bool) -> Result<String, String> {
-    Err("Управление Bluetooth поддерживается только на macOS".to_string())
+pub fn set_bluetooth(enabled: bool) -> Result<String, String> {
+    change_radio(false, enabled)
 }
-
 pub fn bluetooth_enabled() -> Option<bool> {
-    None
+    jarvis_endpoint::radio(false, None)
 }
-
-pub fn power_action(_action: &str) -> Result<String, String> {
-    Err("Управление питанием и сеансом поддерживается только на macOS".to_string())
+pub fn power_action(action: &str) -> Result<String, String> {
+    match action {
+        "sleep" if sleep_now() => Ok("Переход в спящий режим".into()),
+        "lock" if lock_screen() => Ok("Экран заблокирован".into()),
+        "shutdown" | "restart" | "logout" | "reboot" => {
+            ps_run("$s=New-Object -ComObject Shell.Application; $s.ShutdownWindows(); 'OK'")?;
+            Ok("Выберите действие и подтвердите его в окне Windows.".into())
+        }
+        _ => Err("Действие питания недоступно".into()),
+    }
 }
-
 pub fn switch_input_source() -> Result<String, String> {
-    Err("Переключение раскладки поддерживается только на macOS".to_string())
+    use super::desktop::{DesktopAction, execute};
+    execute(&DesktopAction::Hotkey {
+        keys: vec!["super".into(), "space".into()],
+    })
 }

@@ -138,9 +138,7 @@ fn main() -> Result<()> {
                 JarvisEvent::UiAction { action, target } => println!(
                     "🖥 Интерфейс: {}{}",
                     action,
-                    target
-                        .map(|t| format!(" → {t}"))
-                        .unwrap_or_default()
+                    target.map(|t| format!(" → {t}")).unwrap_or_default()
                 ),
                 JarvisEvent::RouterVerdict {
                     intent,
@@ -221,9 +219,7 @@ fn main() -> Result<()> {
                 // Не падаем с «ошибкой загрузки»: модель можно докачать из
                 // приложения, где для этого есть кнопка.
                 println!("⚠️  Распознавание речи не запустилось: {e:#}");
-                println!(
-                    "   Скачай GigaAM-v4 в приложении (Настройки → Модели) и запусти снова."
-                );
+                println!("   Скачай GigaAM-v4 в приложении (Настройки → Модели) и запусти снова.");
                 None
             }
         }

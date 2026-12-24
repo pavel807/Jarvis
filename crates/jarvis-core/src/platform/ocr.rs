@@ -33,8 +33,35 @@ pub struct OcrLine {
 /// Считать текст с текущего экрана: скриншот + OCR.
 /// Возвращает строки в порядке чтения (сверху вниз) и путь к скриншоту.
 pub fn read_screen_text() -> Result<(Vec<OcrLine>, String), String> {
-    let path =
-        crate::platform::screenshot().ok_or_else(|| "Не удалось сделать скриншот".to_string())?;
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    let path = {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let name = crate::io::paths::temp_path(&format!(
+            "jarvis-ocr-{}-{now}-{id}.png",
+            std::process::id()
+        ));
+        if super::imp::capture_screen(name.clone(), true).is_none() {
+            let _ = std::fs::remove_file(&name);
+            return Err("Не удалось сделать скриншот".into());
+        }
+        name
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    let path = String::new();
+    let result = recognize(path.clone());
+    if result.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    result
+}
+
+fn recognize(path: String) -> Result<(Vec<OcrLine>, String), String> {
     #[cfg(target_os = "windows")]
     {
         let (scale, lines) = run_ocr(&path)?;

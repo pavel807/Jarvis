@@ -21,7 +21,7 @@ pub(crate) mod macos;
 #[cfg(target_os = "macos")]
 use macos as imp;
 
-// Реализации Linux и Windows зависят только от std (утилиты вызываются
+// Реализация Linux зависит только от std (утилиты вызываются
 // процессами), поэтому компилируются на всех ОС: так их чистая логика —
 // разбор вывода wmctrl/playerctl/tasklist, словари, base64 — проверяется
 // тестами на любой машине разработчика, а не только на целевой ОС.
@@ -30,7 +30,7 @@ pub mod linux;
 #[cfg(target_os = "linux")]
 use linux as imp;
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
 use windows as imp;
@@ -163,7 +163,7 @@ pub const COMMON_ALIASES: &[(&str, &str)] = &[
 
 /// Сочетание вкладочной команды: клавиатура активному приложению,
 /// не оконная система. Ctrl-вариант — универсальный; macOS «Command»
-/// подставляет нормализация ключей (cmd → super → cliclick cmd).
+/// подставляет нормализация ключей (cmd → super → Core Graphics cmd).
 pub(crate) fn tab_hotkey(verb: &str) -> &'static [&'static str] {
     match verb {
         "tab_close" => &["CTRL", "W"],
@@ -177,7 +177,7 @@ pub(crate) fn tab_hotkey(verb: &str) -> &'static [&'static str] {
 
 /// Вкладка — хоткей активному приложению + подтверждение сменой заголовка
 /// переднего окна. Кроссплатформенно: механизм хоткеев платформенный
-/// (macOS cliclick, Windows SendInput), Hyprland не требуется.
+/// (macOS Core Graphics, Windows SendInput), Hyprland не требуется.
 /// `title` — платформовый читатель заголовка переднего окна.
 #[allow(dead_code)] // на Linux вкладки идут через Hyprland, helper не зовётся
 pub(crate) fn tab_action_via_hotkey(verb: &str, title: &dyn Fn() -> Option<String>) -> String {

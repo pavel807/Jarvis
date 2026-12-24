@@ -12,7 +12,7 @@
 //!   в наш формат `<tool>{...}</tool>`.
 
 use super::config::{self, GenerationParams};
-use super::streaming::{push_delta, speakable};
+use super::streaming::SpeechBuffer;
 use super::template::ChatTurn;
 use anyhow::{Context, Result, anyhow, bail};
 use std::sync::Arc;
@@ -63,7 +63,7 @@ fn home_dir() -> Option<std::path::PathBuf> {
 /// модели с «:» → «-». Резолв по этому пути не ходит в сеть.
 fn mirai_cache_model_dir(uz_id: &str) -> Option<std::path::PathBuf> {
     let home = home_dir()?;
-    let dash_id = uz_id.replace(':', "-");
+    let dash_id = uz_id.replace([':', '/'], "-");
     let root = std::path::PathBuf::from(home)
         .join(".cache")
         .join("mirai")
@@ -79,6 +79,7 @@ fn mirai_cache_model_dir(uz_id: &str) -> Option<std::path::PathBuf> {
     for entry in std::fs::read_dir(&root).ok()?.flatten() {
         let candidate = entry.path().join("config.json");
         if candidate.is_file()
+            && mirai_weights_present(&entry.path())
             && let Ok(modified) = entry.metadata().and_then(|m| m.modified())
             && best.as_ref().is_none_or(|(t, _)| modified > *t)
         {
@@ -90,7 +91,7 @@ fn mirai_cache_model_dir(uz_id: &str) -> Option<std::path::PathBuf> {
     // safetensors нет) не считается моделью: она затеняла каталог Mirai,
     // и движок не докачивал веса — LLM падал «пуст или неполон»
     // (репорт 2026-11-21: в кэше 128 КБ вместо ~2 ГБ).
-    if !mirai_weights_present(&dir) {
+    if !dir.join("config.json").is_file() || !mirai_weights_present(&dir) {
         return None;
     }
     Some(dir)
@@ -111,7 +112,18 @@ fn mirai_weights_present(dir: &std::path::Path) -> bool {
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
-            if meta.is_file() && meta.len() >= MIN_WEIGHT_BYTES {
+            if meta.is_file()
+                && meta.len() >= MIN_WEIGHT_BYTES
+                && !path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .starts_with('.')
+                && !matches!(
+                    path.extension().and_then(|x| x.to_str()),
+                    Some("part" | "tmp" | "partial" | "download")
+                )
+            {
                 return true;
             }
             if meta.is_dir() && depth < 3 {
@@ -201,32 +213,68 @@ pub fn download_mirai_model(name: &str, progress: &mut dyn FnMut(u8)) -> Result<
         .context("Uzu: ошибка запроса каталога")?
         .with_context(|| format!("Uzu: модель {uz_id} не найдена в каталоге Mirai"))?;
 
-    // Уже скачана — ничего не качаем.
-    if rt.block_on(engine.model_path(&model)).is_some() {
-        progress(100);
-        return Ok(());
-    }
-
-    let stream = rt
-        .block_on(engine.download(&model))
-        .context("Uzu: не удалось начать скачивание модели")?;
-    let mut last = 0u8;
-    while let Some(state) = rt.block_on(stream.next()) {
-        match &state.phase {
-            DownloadPhase::Error { message } => {
-                bail!("Uzu: ошибка скачивания модели: {message}")
-            }
-            DownloadPhase::Downloaded {} => break,
-            phase if phase.is_in_progress() => {
-                let pct = (state.progress() * 100.0) as u8;
-                if pct >= last + 2 {
-                    last = pct;
+    // A closed progress stream can also mean "paused" or a failed
+    // request. Poll the authoritative state, including the first update.
+    rt.block_on(async {
+        use tokio::time::{sleep, timeout};
+        let call = Duration::from_secs(40);
+        let mut path = timeout(call, engine.model_path(&model))
+            .await
+            .context("Mirai не ответил при проверке кэша")?;
+        if path.is_none() {
+            let downloader = engine.downloader(&model);
+            timeout(call, downloader.resume())
+                .await
+                .context("Mirai не начал загрузку за 40 с")?
+                .context("Не удалось начать загрузку Mirai")?;
+            let mut bytes = -1;
+            let mut last_change = Instant::now();
+            let mut last = None;
+            loop {
+                let state = timeout(call, downloader.state())
+                    .await
+                    .context("Mirai перестал отвечать")?
+                    .context("В Mirai нет задания на загрузку")?;
+                match &state.phase {
+                    DownloadPhase::Downloaded {} => break,
+                    DownloadPhase::Error { message } => bail!("Mirai — {message}"),
+                    DownloadPhase::Paused {} => {
+                        bail!("Загрузка приостановлена. Нажмите «Повторить».")
+                    }
+                    DownloadPhase::NotDownloaded {}
+                        if last_change.elapsed() > Duration::from_secs(10) =>
+                    {
+                        bail!("Mirai не начал скачивание. Повторите попытку.")
+                    }
+                    _ => {}
+                }
+                if state.downloaded_bytes != bytes {
+                    bytes = state.downloaded_bytes;
+                    last_change = Instant::now();
+                }
+                if last_change.elapsed() >= Duration::from_secs(120) {
+                    let _ = timeout(Duration::from_secs(3), downloader.pause()).await;
+                    bail!(
+                        "Две минуты без новых данных Mirai. Проверьте сеть и повторите загрузку."
+                    );
+                }
+                let pct = (state.progress() * 100.0).clamp(0.0, 99.0) as u8;
+                if last != Some(pct) {
+                    last = Some(pct);
                     progress(pct);
                 }
+                sleep(Duration::from_millis(300)).await;
             }
-            _ => {}
+            path = timeout(call, engine.model_path(&model))
+                .await
+                .context("Mirai не ответил при проверке файлов")?;
         }
-    }
+        let folder = std::path::PathBuf::from(path.context("Mirai не подтвердил установку")?);
+        if !folder.join("config.json").is_file() || !mirai_weights_present(&folder) {
+            bail!("Mirai не нашёл полные веса модели в {}", folder.display());
+        }
+        Ok::<(), anyhow::Error>(())
+    })?;
     progress(100);
     Ok(())
 }
@@ -493,7 +541,7 @@ impl UzuEngine {
             let stream = session.reply_with_stream(messages, reply_config).await;
             let cancel_token = stream.cancel_token();
             let mut text = String::new();
-            let mut buf = String::new();
+            let mut buf = SpeechBuffer::new();
             let mut forced_tool_text: Option<String> = None;
 
             loop {
@@ -532,7 +580,7 @@ impl UzuEngine {
                         if full.len() > text.len() && full.starts_with(&text) {
                             let delta = full[text.len()..].to_string();
                             text = full;
-                            push_delta(&mut buf, &delta, &mut on_sentence);
+                            buf.push(&delta, &mut on_sentence);
                             on_progress(&text);
                         } else if full != text {
                             text = full;
@@ -547,14 +595,8 @@ impl UzuEngine {
                 }
             }
 
-            if forced_tool_text.is_none()
-                && !cancel.load(Ordering::SeqCst)
-                && !buf.trim().is_empty()
-                && !buf.contains("<tool>")
-                && !buf.contains("</tool>")
-                && speakable(&buf)
-            {
-                on_sentence(&buf);
+            if forced_tool_text.is_none() && !cancel.load(Ordering::SeqCst) {
+                buf.finish(&mut on_sentence);
             }
             Ok(forced_tool_text.unwrap_or(text))
         });

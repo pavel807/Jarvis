@@ -18,14 +18,14 @@ pub(super) fn playerctl_status() -> Option<String> {
     }
 }
 
-/// Выполнить JavaScript на активной вкладке браузера.
+/// Совместимость с сохранёнными командами. Скрипты не исполняются.
 pub fn browser_js(
     _code: &str,
     _app: Option<&str>,
     _expect: Option<&str>,
     _goal: crate::platform::PlaybackGoal,
 ) -> Result<crate::platform::BrowserJsOutcome, String> {
-    Err("Выполнение JavaScript в браузере поддерживается только на macOS".to_string())
+    Err("Скрипты на страницах отключены.".to_string())
 }
 
 /// Прочитать отрисованную страницу из браузера. На Linux — нет; вызывающий
@@ -215,7 +215,9 @@ pub fn get_volume() -> Option<u8> {
 }
 
 pub fn screenshot() -> Option<String> {
-    let path = crate::io::paths::temp_path("jarvis_screenshot.png");
+    capture_screen(crate::io::paths::temp_path("jarvis_screenshot.png"), false)
+}
+pub(crate) fn capture_screen(path: String, _primary: bool) -> Option<String> {
     // Старый файл от прошлого раза не должен сойти за свежий снимок:
     // иначе проверка «файл существует» прошла бы даже при неудаче утилиты.
     let _ = std::fs::remove_file(&path);

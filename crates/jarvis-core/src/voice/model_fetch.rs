@@ -81,16 +81,6 @@ pub fn burn_archive(name: &str) -> String {
     format!("{name}.tar.gz")
 }
 
-/// Есть ли ассет в релизе: Some(true) — есть, Some(false) — нет (404),
-/// None — сервер не ответил (сеть).
-fn remote_asset_exists(asset: &str) -> Option<bool> {
-    let url = format!("{}/{}", base_url(), asset);
-    match agent_download().head(url).call() {
-        Ok(response) => Some(response.status().as_u16() == 200),
-        Err(_) => None,
-    }
-}
-
 /// Гарантирует наличие модели в `dir` (каталог модели в models/).
 pub fn ensure_burn_model_with_progress(
     dir: &Path,
@@ -102,13 +92,6 @@ pub fn ensure_burn_model_with_progress(
         return Ok(());
     }
     let asset = burn_archive(name);
-    if remote_asset_exists(&asset) == Some(false) {
-        bail!(
-            "Весов модели «{name}» в релизе пока нет ({}): {}",
-            base_url(),
-            asset
-        );
-    }
     ensure_archive(&asset, progress)?;
     if qwen35_ready(dir) {
         Ok(())
@@ -157,7 +140,7 @@ pub fn ensure_gigaam_with_progress(progress: &mut dyn FnMut(u8)) -> Result<()> {
     let dir = crate::io::paths::models_dir().join("gigaam");
     std::fs::create_dir_all(&dir).with_context(|| format!("не создать {}", dir.display()))?;
     let gguf = dir.join(crate::asr::audiocpp::GGUF_NAME);
-    if gguf.exists() {
+    if gguf_looks_like_model(&gguf) {
         progress(100);
         return Ok(());
     }
@@ -285,7 +268,9 @@ fn cleanup_partials(dir: &Path) {
 
 /// Готова ли модель GigaAM-v4: пакет GGUF на месте.
 pub fn gigaam_ready() -> bool {
-    crate::asr::audiocpp::gguf_path(&crate::io::paths::models_dir()).exists()
+    gguf_looks_like_model(&crate::asr::audiocpp::gguf_path(
+        &crate::io::paths::models_dir(),
+    ))
 }
 
 /// Размер файлов GigaAM, если модель на месте; иначе None.
@@ -347,7 +332,11 @@ pub fn qwen35_remove(dir: &Path) -> Result<()> {
 }
 
 pub fn qwen35_ready(dir: &Path) -> bool {
-    if !dir.join("config.json").is_file() || !dir.join("tokenizer.json").is_file() {
+    if ["config.json", "tokenizer.json"].iter().any(|f| {
+        !dir.join(f)
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() > 0)
+    }) {
         return false;
     }
     has_safetensors(dir)
@@ -360,7 +349,7 @@ fn has_safetensors(dir: &Path) -> bool {
     entries.flatten().any(|e| {
         let name = e.file_name();
         let name = name.to_string_lossy();
-        name.starts_with("model.safetensors") && name.ends_with(".safetensors")
+        name == "model.safetensors" && e.metadata().is_ok_and(|m| m.is_file() && m.len() > 8)
     })
 }
 
@@ -372,14 +361,37 @@ fn ensure_archive(asset: &str, progress: &mut dyn FnMut(u8)) -> Result<()> {
         .with_context(|| format!("Не удалось создать {}", models.display()))?;
 
     let url = format!("{}/{}", base_url(), asset);
-    let tmp = std::env::temp_dir().join(format!("jarvis-{asset}"));
-    let expected = remote_size(&url);
-
-    println!("📥 Загрузка модели: {url}");
     let started = Instant::now();
-    download(&url, &tmp, expected, progress)?;
-    extract(&tmp, &models)?;
-    let _ = std::fs::remove_file(&tmp);
+    // A GET is sufficient even when HEAD is blocked. Stage on the same
+    // volume so an interrupted download does not look like a model.
+    let staging = tempfile::Builder::new()
+        .prefix(".jarvis-fetch-")
+        .tempdir_in(&models)?;
+    let tmp = staging.path().join("model.tar.gz");
+    download(&url, &tmp, 0, &mut |p| progress(p.min(99)))?;
+    ensure_not_cancelled()?;
+    let unpacked = staging.path().join("unpacked");
+    std::fs::create_dir(&unpacked)?;
+    extract(&tmp, &unpacked)?;
+    let name = asset
+        .strip_suffix(".tar.gz")
+        .context("Некорректное имя архива")?;
+    let data = unpacked.join(name);
+    if !qwen35_ready(&data) {
+        bail!("Неполный архив {asset}. Нужны конфигурация, токенизатор и веса.");
+    }
+    ensure_not_cancelled()?;
+    let dest = models.join(name);
+    if !dest.exists() {
+        std::fs::rename(data, &dest)?;
+    } else {
+        // Preserve extra files in an existing, incomplete model directory.
+        extract(&tmp, &models)?;
+    }
+    if !qwen35_ready(&dest) {
+        bail!("Не удалось проверить файлы модели {name}");
+    }
+    progress(100);
     println!("✅ Модель получена за {:.1?}", started.elapsed());
     Ok(())
 }
@@ -389,28 +401,21 @@ fn ensure_archive(asset: &str, progress: &mut dyn FnMut(u8)) -> Result<()> {
 fn agent_download() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
+        // Use the OS certificate store, including user-configured trusted
+        // network roots. Keep both hostname and chain verification enabled.
+        let tls = ureq::tls::TlsConfig::builder()
+            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+            .build();
         ureq::Agent::config_builder()
-            .timeout_resolve(Some(Duration::from_secs(3)))
+            .tls_config(tls)
+            .timeout_per_read(Some(Duration::from_secs(90)))
+            .timeout_resolve(Some(Duration::from_secs(15)))
+            .timeout_recv_response(Some(Duration::from_secs(60)))
             .timeout_connect(Some(Duration::from_secs(20)))
             .max_idle_connections_per_host(2)
             .build()
             .new_agent()
     })
-}
-
-/// Размер ассета в релизе (Content-Length) и признак его существования.
-/// 0 — ассета нет (не выложен) или размер неизвестен: опциональный файл
-/// пропускается без ошибки.
-fn remote_size(url: &str) -> u64 {
-    match agent_download().head(url).call() {
-        Ok(response) => {
-            if response.status().as_u16() != 200 {
-                return 0;
-            }
-            content_length(&response).unwrap_or(0)
-        }
-        Err(_) => 0,
-    }
 }
 
 /// Последний Content-Length из заголовков ответа (после редиректов — итог).
@@ -468,7 +473,7 @@ const K2FSA_PACKAGE_FILES: &[&str] = &[
 pub fn omnivoice_model_path() -> Option<PathBuf> {
     let dir = omnivoice_dir();
     let gguf = dir.join(OMNIVOICE_GGUF);
-    if gguf.exists() {
+    if gguf_looks_like_model(&gguf) {
         return Some(gguf);
     }
     // Пакет k2-fsa готов, только когда ВСЕ его файлы на месте: половина
@@ -502,7 +507,12 @@ pub fn ensure_omnivoice_with_progress(progress: &mut dyn FnMut(u8)) -> Result<()
     let gguf = dir.join(OMNIVOICE_GGUF);
     let direct_url = std::env::var("JARVIS_OMNIVOICE_GGUF_URL")
         .unwrap_or_else(|_| format!("{}/{}", base_url(), OMNIVOICE_GGUF));
-    let download_gguf = download(&direct_url, &gguf, 0, progress);
+    let download_gguf = download(&direct_url, &gguf, 0, progress).and_then(|_| {
+        if !gguf_looks_like_model(&gguf) {
+            bail!("Файл OmniVoice неполон");
+        }
+        Ok(())
+    });
     if download_gguf.is_ok() {
         progress(100);
         return Ok(());
@@ -587,10 +597,20 @@ fn download(url: &str, dest: &Path, _expected: u64, progress: &mut dyn FnMut(u8)
     }
     let expected = content_length(&response).unwrap_or(0);
 
-    let tmp = dest.with_extension(format!("part{}", std::process::id()));
+    if response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.starts_with("text/html"))
+    {
+        bail!("Сервер вернул веб-страницу вместо файла модели");
+    }
+    let dir = dest.parent().context("У файла модели нет каталога")?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".jarvis-part-")
+        .tempfile_in(dir)?;
     let mut reader = response.into_body().into_reader();
-    let mut file = std::fs::File::create(&tmp)
-        .with_context(|| format!("не создать файл {}", tmp.display()))?;
+    let file = tmp.as_file_mut();
 
     let cancel_msg = "Загрузка отменена";
     let mut buf = vec![0u8; 64 * 1024];
@@ -599,7 +619,6 @@ fn download(url: &str, dest: &Path, _expected: u64, progress: &mut dyn FnMut(u8)
     loop {
         ensure_not_cancelled()?;
         let n = reader.read(&mut buf).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
             if downloads_cancelled() {
                 anyhow::Error::msg(cancel_msg)
             } else {
@@ -609,9 +628,12 @@ fn download(url: &str, dest: &Path, _expected: u64, progress: &mut dyn FnMut(u8)
         if n == 0 {
             break;
         }
-        std::io::Write::write_all(&mut file, &buf[..n])
+        std::io::Write::write_all(file, &buf[..n])
             .map_err(|e| anyhow::Error::new(e).context("запись файла модели"))?;
         total += n as u64;
+        if total == n as u64 {
+            progress(0);
+        }
         if expected > 0 {
             let pct = ((total.min(expected) as f64 / expected as f64) * 100.0) as u8;
             if pct != last {
@@ -620,17 +642,13 @@ fn download(url: &str, dest: &Path, _expected: u64, progress: &mut dyn FnMut(u8)
             }
         }
     }
-    std::io::Write::flush(&mut file).ok();
-    drop(file);
-    if downloads_cancelled() {
-        let _ = std::fs::remove_file(&tmp);
-        bail!("{cancel_msg}");
+    std::io::Write::flush(file).context("Не удалось завершить запись файла модели")?;
+    ensure_not_cancelled()?;
+    if total == 0 || (expected > 0 && total != expected) {
+        bail!("скачано {total} из {expected} байт — файл пуст или оборвался");
     }
-    if expected > 0 && total < expected {
-        let _ = std::fs::remove_file(&tmp);
-        bail!("скачано {total} из {expected} байт — файл оборвался");
-    }
-    std::fs::rename(&tmp, dest).with_context(|| format!("не переименовать {}", tmp.display()))?;
+    tmp.persist(dest)
+        .with_context(|| format!("Не удалось сохранить {}", dest.display()))?;
     progress(100);
     Ok(())
 }
@@ -665,6 +683,21 @@ fn dir_size(dir: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_card_rejects_empty_or_incomplete_weights() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        for f in ["config.json","tokenizer.json"] {
+            std::fs::write(dir.join(f),b"{}").unwrap();
+        }
+        let weights = dir.join("model.safetensors");
+        std::fs::write(&weights,b"").unwrap();
+        std::fs::write(dir.join("model.safetensors.part"),[0;16]).unwrap();
+        assert!(!qwen35_ready(dir));
+        std::fs::write(&weights,[0;16]).unwrap();
+        assert!(qwen35_ready(dir));
+    }
 
     #[test]
     fn extract_packs_tar_gz_back() {

@@ -1,0 +1,38 @@
+[package]
+name = "jarvis-dive_exp"
+version.workspace = true
+edition.workspace = true
+description = "Jarvis Dive. Native foreground navigation and optional local computer-use planner."
+
+[features]
+default = []
+# The native driver is part of the default library. The planner and CLI need freefall.
+freefall = ["dep:serde", "dep:serde_json", "dep:base64", "dep:regex", "dep:unicode-normalization", "dep:rusqlite"]
+
+[dependencies]
+anyhow = { workspace = true, optional = true }
+base64 = { version = "0.22", optional = true }
+regex = { workspace = true, optional = true }
+rusqlite = { version = "0.44", features = ["bundled"], optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+unicode-normalization = { version = "0.1", optional = true }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lib]
+name = "jarvis_dive_exp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "jarvis_dive_exp"
+path = "src/main.rs"
+required-features = ["freefall"]
+
+[target.'cfg(windows)'.dependencies]
+jarvis-endpoint = { path = "../adaptive/endpoint" }
+windows = { version = "0.62.2", features = [
+ "Win32_UI_Accessibility","Win32_UI_WindowsAndMessaging","Win32_UI_Input_KeyboardAndMouse",
+ "Win32_System_Com","Win32_System_Ole","Win32_System_Variant","Win32_Foundation"
+] }

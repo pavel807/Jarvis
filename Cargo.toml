@@ -3,15 +3,20 @@ resolver = "2"
 members = [
     "crates/spark",
     "crates/jarvis-core",
-    "crates/jarvis-cli", "crates/freefall_experimental",
+    "crates/jarvis-cli",
+    "crates/jarvis-dive_exp",
+    "crates/jarvis-ui",
+    "crates/adaptive",
+    "crates/adaptive/native",
+    "crates/adaptive/endpoint",
 ]
 
 [workspace.package]
-version = "7.0.4"
+version = "7.0.5"
 edition = "2024"
 
 [workspace.dependencies]
-# Ядро ассистента: Tauri-приложение и CLI собирают один и тот же крейт.
+# Ядро ассистента: GPUI-приложение и CLI собирают один и тот же крейт.
 anyhow = "1"
 cpal = "0.18.2"
 hound = "3.5"

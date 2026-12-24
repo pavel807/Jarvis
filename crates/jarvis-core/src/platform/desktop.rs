@@ -1,14 +1,12 @@
 //! Общий интерфейс управления клавиатурой и мышью.
 //!
-//! Использует штатные средства ОС или небольшие системные утилиты, не
-//! добавляя тяжёлых C/C++ зависимостей в Rust-ядро. На macOS нужен cliclick,
-//! на Linux — xdotool (X11) либо ydotool + ydotoold (Wayland), Windows
-//! использует Win32 SendInput через встроенный PowerShell.
+//! macOS использует Core Graphics, Windows — Win32 SendInput.
+//! На Linux нужны xdotool (X11) либо ydotool + ydotoold (Wayland).
 
 use serde::Serialize;
 // Утилиты вывода процессов нужны только настольным ОС: на iOS до сюда
 // не доходит (вся автоматизация — unsupported).
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[cfg(target_os = "linux")]
 use std::process::{Command, Output};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -189,7 +187,7 @@ fn is_modifier(key: &str) -> bool {
     )
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[cfg(target_os = "linux")]
 fn command_output(bin: &str, args: &[String]) -> Result<String, String> {
     let output = Command::new(bin)
         .args(args)
@@ -198,7 +196,7 @@ fn command_output(bin: &str, args: &[String]) -> Result<String, String> {
     output_text(bin, output)
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[cfg(target_os = "linux")]
 fn output_text(bin: &str, output: Output) -> Result<String, String> {
     if output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -231,136 +229,45 @@ fn output_text(bin: &str, output: Output) -> Result<String, String> {
 
 #[cfg(target_os = "macos")]
 fn execute_macos(action: &DesktopAction) -> Result<String, String> {
-    let bin = ["/opt/homebrew/bin/cliclick", "/usr/local/bin/cliclick"]
-        .iter()
-        .find(|p| std::path::Path::new(p).is_file())
-        .map(|s| (*s).to_string())
-        .or_else(|| find_on_path("cliclick"))
-        .ok_or_else(|| {
-            "Для мыши и клавиатуры macOS установи cliclick: brew install cliclick".to_string()
-        })?;
-
-    let mut args: Vec<String> = vec!["-w".into(), "40".into()];
+    use jarvis_dive_exp::drive::manual;
+    let key_name =
+        |key: &str| normalize_key(key).ok_or_else(|| format!("Неизвестная клавиша «{key}»"));
     match action {
-        DesktopAction::TypeText { text } => args.push(format!("t:{text}")),
-        DesktopAction::PressKey { key } => args.push(cliclick_press(key)?),
+        DesktopAction::TypeText { text } => manual::type_text(text)?,
+        DesktopAction::PressKey { key } => manual::chord(&[key_name(key)?])?,
         DesktopAction::Hotkey { keys } => {
-            let mut modifiers = Vec::new();
-            let mut primary = None;
-            for key in keys {
-                let normalized =
-                    normalize_key(key).ok_or_else(|| format!("Неизвестная клавиша «{key}»"))?;
-                if is_modifier(&normalized) {
-                    modifiers.push(cliclick_modifier(&normalized)?.to_string());
-                } else {
-                    primary = Some(normalized);
-                }
-            }
-            args.push(format!("kd:{}", modifiers.join(",")));
-            let primary = primary.ok_or("В сочетании отсутствует основная клавиша")?;
-            args.push(cliclick_press_normalized(&primary)?);
-            args.push(format!("ku:{}", modifiers.join(",")));
+            let keys = keys
+                .iter()
+                .map(|k| key_name(k))
+                .collect::<Result<Vec<_>, _>>()?;
+            manual::chord(&keys)?;
         }
+        DesktopAction::Move { x, y } => manual::point(*x, *y, 0, 0)?,
         DesktopAction::Click {
             x,
             y,
             button,
             count,
-        } => match button {
-            MouseButton::Left if *count == 1 => args.push(format!("c:{x},{y}")),
-            MouseButton::Left if *count == 2 => args.push(format!("dc:{x},{y}")),
-            MouseButton::Left => args.push(format!("tc:{x},{y}")),
-            MouseButton::Right => {
-                for _ in 0..*count {
-                    args.push(format!("rc:{x},{y}"));
-                }
-            }
-            MouseButton::Middle => {
-                return Err("cliclick не предоставляет надёжную команду для средней кнопки".into());
-            }
-        },
-        DesktopAction::Move { x, y } => args.push(format!("m:{x},{y}")),
-        DesktopAction::Scroll { direction, amount } => {
-            let key = match direction {
-                ScrollDirection::Up => "page-up",
-                ScrollDirection::Down => "page-down",
-                ScrollDirection::Left | ScrollDirection::Right => {
-                    return Err("cliclick не поддерживает горизонтальную прокрутку; используй Page Up / Page Down".into());
-                }
+        } => {
+            let button = match button {
+                MouseButton::Left => 0,
+                MouseButton::Right => 1,
+                MouseButton::Middle => 2,
             };
-            for _ in 0..*amount {
-                args.push(format!("kp:{key}"));
-            }
+            manual::point(*x, *y, button, *count)?;
+        }
+        DesktopAction::Scroll { direction, amount } => {
+            let n = i32::from(*amount);
+            let (v, h) = match direction {
+                ScrollDirection::Up => (n, 0),
+                ScrollDirection::Down => (-n, 0),
+                ScrollDirection::Left => (0, n),
+                ScrollDirection::Right => (0, -n),
+            };
+            manual::scroll(v, h)?;
         }
     }
-    command_output(&bin, &args).map(|_| match action {
-        // Конкретика в обратной связи: GUI-агент по ней понимает, что уже
-        // сделано, и не повторяет одно и то же действие.
-        DesktopAction::TypeText { text } => {
-            let shown: String = text.chars().take(80).collect();
-            format!("Введён текст: {shown}")
-        }
-        DesktopAction::PressKey { key } => format!("Нажата клавиша {key}"),
-        DesktopAction::Hotkey { keys } => format!("Нажато сочетание {}", keys.join("+")),
-        DesktopAction::Click { x, y, button, count } => format!(
-            "Клик ({button:?}, x{count}) по координатам {x},{y}"
-        ),
-        DesktopAction::Move { x, y } => format!("Курсор перемещён в {x},{y}"),
-        DesktopAction::Scroll { .. } => "Прокрутка отправлена как Page Up / Page Down".into(),
-    }).map_err(|e| {
-        let lower = e.to_lowercase();
-        if lower.contains("not authorized") || lower.contains("accessibility") || lower.contains("assistive") {
-            format!("macOS заблокировала ввод. Разреши Jarvis или cliclick в Системные настройки → Конфиденциальность и безопасность → Универсальный доступ. Подробности: {e}")
-        } else {
-            e
-        }
-    })
-}
-
-#[cfg(target_os = "macos")]
-fn cliclick_modifier(key: &str) -> Result<&'static str, String> {
-    match key {
-        "ctrl" => Ok("ctrl"),
-        "shift" => Ok("shift"),
-        "alt" => Ok("alt"),
-        "super" => Ok("cmd"),
-        _ => Err(format!("«{key}» не является модификатором")),
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn cliclick_press(key: &str) -> Result<String, String> {
-    let normalized = normalize_key(key).ok_or_else(|| format!("Неизвестная клавиша «{key}»"))?;
-    cliclick_press_normalized(&normalized)
-}
-
-#[cfg(target_os = "macos")]
-fn cliclick_press_normalized(key: &str) -> Result<String, String> {
-    if key.len() == 1 && key.as_bytes()[0].is_ascii_alphanumeric() {
-        return Ok(format!("t:{key}"));
-    }
-    let name = match key {
-        "ctrl" => "control",
-        "super" => "command",
-        "alt" => "option",
-        "esc" => "esc",
-        "pageup" => "page-up",
-        "pagedown" => "page-down",
-        other => other,
-    };
-    Ok(format!("kp:{name}"))
-}
-
-#[cfg(target_os = "macos")]
-fn find_on_path(bin: &str) -> Option<String> {
-    std::env::var_os("PATH")
-        .map(|paths| {
-            std::env::split_paths(&paths)
-                .map(|p| p.join(bin))
-                .find(|p| p.is_file())
-                .map(|p| p.to_string_lossy().to_string())
-        })
-        .flatten()
+    Ok("Команда ввода отправлена системе".into())
 }
 
 #[cfg(target_os = "linux")]
@@ -743,104 +650,41 @@ fn find_binary(candidates: &[&str]) -> Option<String> {
 
 #[cfg(target_os = "windows")]
 fn execute_windows(action: &DesktopAction) -> Result<String, String> {
-    // На Windows нормализуем синонимы (Command/Return/стрелка-вниз и т.п.)
-    // до передачи в PowerShell: Win32 получает только канонические имена.
-    let canonical = match action {
-        DesktopAction::PressKey { key } => DesktopAction::PressKey {
-            key: normalize_key(key).ok_or_else(|| format!("Неизвестная клавиша «{key}»"))?,
-        },
-        DesktopAction::Hotkey { keys } => DesktopAction::Hotkey {
-            keys: keys
-                .iter()
-                .map(|key| normalize_key(key).ok_or_else(|| format!("Неизвестная клавиша «{key}»")))
-                .collect::<Result<Vec<_>, _>>()?,
-        },
-        other => other.clone(),
-    };
-    let json = serde_json::to_string(&canonical)
-        .map_err(|e| format!("Не удалось сериализовать действие: {e}"))?;
-    let encoded = base64(json.as_bytes());
-    let script = format!(
-        r#"
-$ErrorActionPreference = 'Stop'
-$payload = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}'))
-$a = ConvertFrom-Json -InputObject $payload
-Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-[StructLayout(LayoutKind.Sequential)] public struct JDKBDINPUT {{ public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public UIntPtr dwExtraInfo; }}
-[StructLayout(LayoutKind.Sequential)] public struct JDMOUSEINPUT {{ public int dx; public int dy; public uint mouseData; public uint dwFlags; public uint time; public UIntPtr dwExtraInfo; }}
-[StructLayout(LayoutKind.Explicit)] public struct JDUNION {{ [FieldOffset(0)] public JDKBDINPUT ki; [FieldOffset(0)] public JDMOUSEINPUT mi; }}
-[StructLayout(LayoutKind.Sequential)] public struct JDINPUT {{ public uint type; public JDUNION U; }}
-public static class JarvisNativeInput {{
- [DllImport("user32.dll", SetLastError=true)] public static extern uint SendInput(uint nInputs, JDINPUT[] pInputs, int cbSize);
- [DllImport("user32.dll", SetLastError=true)] public static extern bool SetCursorPos(int X, int Y);
- public static void Key(ushort vk, bool down) {{ var i = new JDINPUT(); i.type=1; i.U.ki=new JDKBDINPUT(); i.U.ki.wVk=vk; i.U.ki.dwFlags=down?0u:2u; Send(new JDINPUT[]{{i}}); }}
- public static void Unicode(char ch, bool down) {{ var i = new JDINPUT(); i.type=1; i.U.ki=new JDKBDINPUT(); i.U.ki.wScan=(ushort)ch; i.U.ki.dwFlags=4u | (down?0u:2u); Send(new JDINPUT[]{{i}}); }}
- public static void Mouse(uint flags, uint data) {{ var i = new JDINPUT(); i.type=0; i.U.mi=new JDMOUSEINPUT(); i.U.mi.mouseData=data; i.U.mi.dwFlags=flags; Send(new JDINPUT[]{{i}}); }}
- static void Send(JDINPUT[] a) {{ if (SendInput((uint)a.Length,a,Marshal.SizeOf(typeof(JDINPUT))) != (uint)a.Length) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()); }}
-}}
-'@ | Out-Null
-function Get-Vk([string]$key) {{
- $k = ($key -replace '[^a-zA-Z0-9]', '').ToLowerInvariant()
- switch ($k) {{
-  'ctrl' {{ return 0x11 }} 'shift' {{ return 0x10 }} 'alt' {{ return 0x12 }} 'super' {{ return 0x5B }} 'command' {{ return 0x5B }} 'meta' {{ return 0x5B }} 'win' {{ return 0x5B }} 'windows' {{ return 0x5B }}
-  'enter' {{ return 0x0D }} 'esc' {{ return 0x1B }} 'tab' {{ return 0x09 }} 'space' {{ return 0x20 }}
-  'backspace' {{ return 0x08 }} 'delete' {{ return 0x2E }} 'insert' {{ return 0x2D }} 'home' {{ return 0x24 }} 'end' {{ return 0x23 }}
-  'pageup' {{ return 0x21 }} 'pagedown' {{ return 0x22 }} 'up' {{ return 0x26 }} 'down' {{ return 0x28 }} 'left' {{ return 0x25 }} 'right' {{ return 0x27 }} 'capslock' {{ return 0x14 }}
-  default {{ if ($k -match '^f([1-9]|1[0-2])$') {{ return (0x70 + [int]$Matches[1] - 1) }}; if ($k -match '^[a-z0-9]$') {{ return [int][char]$k.ToUpperInvariant() }}; throw "Неизвестная клавиша: $key" }}
- }}
-}}
-function Send-Key([string]$key) {{ $vk = [ushort](Get-Vk $key); [JarvisNativeInput]::Key($vk,$true); [JarvisNativeInput]::Key($vk,$false) }}
-switch ($a.type) {{
- 'type_text' {{ foreach ($ch in $a.text.ToCharArray()) {{ [JarvisNativeInput]::Unicode($ch,$true); [JarvisNativeInput]::Unicode($ch,$false) }} }}
- 'press_key' {{ Send-Key $a.key }}
- 'hotkey' {{ $mods=@(); $main=$null; foreach ($key in $a.keys) {{ $n=($key -replace '[^a-zA-Z0-9]','').ToLowerInvariant(); if ($n -in @('ctrl','shift','alt','super','command','meta','win','windows')) {{ $mods += $key }} else {{ $main=$key }} }}; foreach($key in $mods) {{ [JarvisNativeInput]::Key([ushort](Get-Vk $key),$true) }}; Send-Key $main; for($i=$mods.Count-1;$i -ge 0;$i--) {{ [JarvisNativeInput]::Key([ushort](Get-Vk $mods[$i]),$false) }} }}
- 'move' {{ if(-not [JarvisNativeInput]::SetCursorPos([int]$a.x,[int]$a.y)) {{ throw 'SetCursorPos failed' }} }}
- 'click' {{ if(-not [JarvisNativeInput]::SetCursorPos([int]$a.x,[int]$a.y)) {{ throw 'SetCursorPos failed' }}; $down=0x0002; $up=0x0004; if($a.button -eq 'right') {{ $down=0x0008; $up=0x0010 }} elseif($a.button -eq 'middle') {{ $down=0x0020; $up=0x0040 }}; for($i=0;$i -lt [int]$a.count;$i++) {{ [JarvisNativeInput]::Mouse($down,0); [JarvisNativeInput]::Mouse($up,0); Start-Sleep -Milliseconds 70 }} }}
- 'scroll' {{ $flags=0x0800; $data=120 * [int]$a.amount; if($a.direction -eq 'down') {{ $data=-$data }} elseif($a.direction -eq 'left' -or $a.direction -eq 'right') {{ $flags=0x1000; if($a.direction -eq 'left') {{ $data=-$data }} }}; [JarvisNativeInput]::Mouse([uint32]$flags,[uint32]($data -band 0xFFFFFFFF)) }}
- default {{ throw "Неизвестное действие: $($a.type)" }}
-}}
-'OK'
-"#
-    );
-    let output = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            &script,
-        ])
-        .output()
-        .map_err(|e| format!("Не удалось запустить PowerShell: {e}"))?;
-    output_text("PowerShell/Win32", output).map(|_| "Ввод отправлен активному окну".into())
-}
-
-#[cfg(target_os = "windows")]
-fn base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = *chunk.get(1).unwrap_or(&0);
-        let b2 = *chunk.get(2).unwrap_or(&0);
-        let n = ((b0 as u32) << 16) | ((b1 as u32) << 8) | b2 as u32;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 63) as usize] as char
-        } else {
-            '='
-        });
+    use jarvis_endpoint::input;
+    let key = |s: &String| normalize_key(s).ok_or_else(|| format!("Неизвестная клавиша «{s}»"));
+    match action {
+        DesktopAction::PressKey { key: k } => input::chord(&[key(k)?]),
+        DesktopAction::Hotkey { keys } => {
+            input::chord(&keys.iter().map(key).collect::<Result<Vec<_>, _>>()?)
+        }
+        DesktopAction::TypeText { text } => input::type_text(text),
+        DesktopAction::Move { x, y } => input::point(*x, *y, 0, 0),
+        DesktopAction::Click {
+            x,
+            y,
+            button,
+            count,
+        } => input::point(
+            *x,
+            *y,
+            match button {
+                MouseButton::Left => 0,
+                MouseButton::Right => 1,
+                MouseButton::Middle => 2,
+            },
+            *count,
+        ),
+        DesktopAction::Scroll { direction, amount } => {
+            let horizontal = matches!(direction, ScrollDirection::Left | ScrollDirection::Right);
+            let sign = if matches!(direction, ScrollDirection::Down | ScrollDirection::Left) {
+                -1
+            } else {
+                1
+            };
+            input::scroll(horizontal, sign * i32::from(*amount))
+        }
     }
-    out
+    .map(|_| "Ввод отправлен активному окну".into())
 }
 
 #[cfg(test)]

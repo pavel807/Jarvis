@@ -11,7 +11,7 @@
 use super::burn_common::{self, DType};
 use super::config;
 use super::qwen35::{Qwen35Cache, Qwen35Model};
-use super::streaming::{MAX_SENTENCE_CHARS, find_chunk_end, speakable, strip_think};
+use super::streaming::{SpeechBuffer, strip_think};
 use super::template;
 use anyhow::{Context, Result, bail};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -255,7 +255,7 @@ impl BurnEngine {
         let t_prefill = t_prefill.elapsed();
         let t_decode = Instant::now();
         let mut text = String::new();
-        let mut buf = String::new();
+        let mut buf = SpeechBuffer::new();
 
         // Флаг tool-call: если ответ начинается с <tool>, весь текст идёт
         // только в буфер, минуя TTS.
@@ -343,31 +343,10 @@ impl BurnEngine {
                 continue;
             }
 
-            buf.push_str(&piece);
-
-            while let Some(pos) = find_chunk_end(&buf) {
-                let sentence: String = buf.drain(..pos).collect();
-                if sentence.contains("<tool>") || sentence.contains("</tool>") {
-                    continue;
-                }
-                if speakable(&sentence) {
-                    on_sentence(&sentence);
-                    on_progress(&text);
-                }
-            }
-
-            if buf.chars().count() > MAX_SENTENCE_CHARS
-                && let Some(pos) = buf.rfind(' ')
-            {
-                let piece_flush: String = buf.drain(..pos + 1).collect();
-                if !piece_flush.contains("<tool>")
-                    && !piece_flush.contains("</tool>")
-                    && speakable(&piece_flush)
-                {
-                    on_sentence(&piece_flush);
-                    on_progress(&text);
-                }
-            }
+            buf.push(&piece, |sentence| {
+                on_sentence(sentence);
+                on_progress(&text);
+            });
 
             if context.len() - prompt_len >= token_budget {
                 break;
@@ -381,10 +360,7 @@ impl BurnEngine {
         }
 
         if is_tool_call != Some(true) && !cancel.load(Ordering::SeqCst) {
-            let tail = std::mem::take(&mut buf);
-            if !tail.contains("<tool>") && !tail.contains("</tool>") && speakable(&tail) {
-                on_sentence(&tail);
-            }
+            buf.finish(&mut on_sentence);
         }
 
         let decoded = context.len() - prompt_len;

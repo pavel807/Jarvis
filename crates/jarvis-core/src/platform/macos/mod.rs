@@ -71,3 +71,5 @@ pub use windows::terminal_category_names;
 pub use windows::window_control;
 pub use windows::window_control_checked;
 pub use windows::window_control_target;
+
+pub(crate) use system::capture_screen;

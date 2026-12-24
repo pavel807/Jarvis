@@ -36,3 +36,5 @@ pub use system::{
     music_status, notify, read_browser_page, screenshot, send_message, set_brightness, set_volume,
     sleep_now, system_info,
 };
+
+pub(crate) use system::capture_screen;

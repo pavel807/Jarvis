@@ -430,7 +430,9 @@ pub(super) fn build_call(name: &str, args: &Value) -> Option<Result<ToolCall, St
             args: args.clone(),
         }));
     }
-    if !crate::agent::KNOWN_NAMES.contains(&name) {
+    // Keep stale calls parseable only so execute_inner can reject them explicitly.
+    // They must not be reinterpreted as application names or plugin requests.
+    if name != "browser_js" && !crate::agent::KNOWN_NAMES.contains(&name) {
         return None;
     }
     Some(build(name, args))

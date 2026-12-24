@@ -18,8 +18,11 @@ pub mod agent;
 pub mod asr;
 pub mod audio;
 pub mod core;
+pub mod desktop_intent;
+pub mod dive;
 #[cfg(not(target_os = "ios"))]
 pub mod engine;
+mod latency;
 pub mod io;
 pub mod llm;
 pub mod net;

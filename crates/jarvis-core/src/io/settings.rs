@@ -586,9 +586,12 @@ impl Settings {
         if ui.llm_source == "cloud" {
             self.llm_backend = "api".into();
         } else {
-            // Локальный рантайм выбирает платформа: uzu на macOS, burn на
-            // остальных.
-            self.llm_backend = crate::llm::config::local_backend().to_string();
+            // The chosen weights determine the runtime, including after
+            // saving unrelated settings or switching back from the cloud.
+            self.llm_backend = crate::llm::catalog::model_by_name(&self.llm_model)
+                .map(|m| m.runtime.id())
+                .unwrap_or_else(crate::llm::config::local_backend)
+                .to_string();
         }
     }
 
@@ -1007,6 +1010,24 @@ pub fn spawn_settings_watcher_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_runtime_survives_ui_roundtrip() {
+        for m in crate::llm::catalog::MODELS {
+            let mut cfg = Settings::default();
+            let mut dto = cfg.to_ui();
+            dto.llm_local_model = m.name.to_owned();
+            dto.llm_source = "cloud".into();
+            cfg.apply_ui(&dto);
+            assert_eq!(cfg.llm_backend, "api");
+            dto.llm_source = "local".into();
+            cfg.apply_ui(&dto);
+            assert_eq!(cfg.llm_backend, m.runtime.id());
+            cfg.apply_ui(&cfg.to_ui());
+            assert_eq!(cfg.llm_model, m.name);
+            assert_eq!(cfg.llm_backend, m.runtime.id());
+        }
+    }
 
     #[test]
     fn default_model_matches_default_backend() {

@@ -926,7 +926,20 @@ fn looks_like_call_detects_stuck_call() {
     assert!(!looks_like_call("Готово, всё сделал"));
 }
 
-/// JavaScript в странице браузера: код и имя браузера.
+#[test]
+fn legacy_browser_js_is_never_dispatched() {
+    assert!(spec_for("browser_js").is_none());
+    let (audio, _arx) = std::sync::mpsc::channel::<AudioMessage>();
+    let (events, _erx) = std::sync::mpsc::channel::<crate::store::events::JarvisEvent>();
+    let ToolParse::Call(call) = parse(r#"<tool>{"name":"browser_js","args":{"code":"return 1"}}</tool>"#) else {
+        panic!("legacy tool must be recognized");
+    };
+    let result = call.execute(&audio, &events);
+    assert!(!result.ok);
+    assert!(result.speech.contains("отключены"));
+}
+
+/// Старые обращения должны разбираться для явного отказа.
 #[test]
 fn browser_js_call_is_parsed() {
     match parse(

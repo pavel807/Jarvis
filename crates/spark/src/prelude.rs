@@ -26,8 +26,7 @@ static SPARK_CAPS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::ne
 /// Флаг «список выдан явно». В бинарнике плагина он не поднимается:
 /// там список приходит из очищенного окружения.
 #[allow(dead_code)]
-static SPARK_CAPS_SET: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static SPARK_CAPS_SET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Выдать плагину возможности. Пустой список — не выдано ничего: плагин
 /// остаётся в безопасном минимуме.
@@ -49,7 +48,10 @@ pub fn set_capabilities(caps: &[&str]) {
 fn cap_allowed(name: &str) -> bool {
     let hit = |entry: &str| entry == name || entry.starts_with(&format!("{name}:"));
     if SPARK_CAPS_SET.load(std::sync::atomic::Ordering::Relaxed) {
-        return SPARK_CAPS.lock().map(|g| g.iter().any(|e| hit(e))).unwrap_or(false);
+        return SPARK_CAPS
+            .lock()
+            .map(|g| g.iter().any(|e| hit(e)))
+            .unwrap_or(false);
     }
     std::env::var("JARVIS_PLUGIN_CAPS")
         .map(|v| v.split(';').any(|e| hit(e.trim())))

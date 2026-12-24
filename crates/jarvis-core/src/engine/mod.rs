@@ -230,7 +230,12 @@ pub fn wait_for_verdict(
 pub fn say_once(text: &str, h: &EngineHandles) {
     let deadline = Instant::now() + Duration::from_secs(120);
     let mut guard = h.llm.engine.lock().unwrap_or_else(|e| e.into_inner());
-    while guard.is_none() && !h.llm.failed.load(Ordering::SeqCst) && Instant::now() < deadline {
+    let local = crate::dive::recognizes(text);
+    while !local
+        && guard.is_none()
+        && !h.llm.failed.load(Ordering::SeqCst)
+        && Instant::now() < deadline
+    {
         let (g, _) = h
             .llm
             .condvar
@@ -240,17 +245,17 @@ pub fn say_once(text: &str, h: &EngineHandles) {
     }
     let llm_ready = guard.is_some();
     drop(guard);
-    if !llm_ready {
+    if !local && !llm_ready {
         // Движка нет: фраза всё равно пройдёт свой путь и честно откажется.
         println!("⚠️ LLM не готова — фраза пойдёт без неё");
     }
     let mut rng = rand::thread_rng();
     // Текстовый ввод без микрофона: акустики нет, тон не передаём.
+    let before = llm::asks_completed();
     handle_transcript(text, h, &mut rng);
     // ask() ведёт действие в фоне: ждём его конца — иначе CLI выйдет
     // посреди действия и эффект не случится.
     let done_deadline = Instant::now() + Duration::from_secs(180);
-    let before = llm::asks_completed();
     while Instant::now() < done_deadline && llm::asks_completed() <= before {
         std::thread::sleep(Duration::from_millis(150));
     }
@@ -472,6 +477,7 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
     // Итог живого потока: приходит раньше офлайна и подменяет его, если тот
     // не узнал ничего.
     let mut stream_final: Option<String> = None;
+    let fast_response = crate::latency::fast();
 
     let _ = h.events.send(JarvisEvent::StateChanged {
         state: "wake_word".into(),
@@ -518,8 +524,6 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
             (wake::SAMPLE_RATE as f32 * settings_snap.min_command_duration_secs) as usize;
         let max_command_samples =
             (wake::SAMPLE_RATE as f32 * settings_snap.max_command_duration_secs) as usize;
-        let silence_trigger_samples =
-            (wake::SAMPLE_RATE as f32 * settings_snap.silence_timeout_secs) as usize;
         // Речь короче 0.35 с — почти наверняка щелчок или шумовой всплеск.
         let min_voiced_samples = (wake::SAMPLE_RATE as f32 * 0.25) as usize;
         // Насколько высоко вообще можно поднять порог (чтобы не оглохнуть).
@@ -849,7 +853,12 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
 
         let chunk = match pending_audio.pop_front() {
             Some(c) => c,
-            None => match mic_rx.recv_timeout(Duration::from_millis(50)) {
+            None => match mic_rx.recv_timeout(if fast_response && state == AppState::Processing {
+                // Pick up a completed STT job promptly even between microphone frames.
+                Duration::from_millis(10)
+            } else {
+                Duration::from_millis(50)
+            }) {
                 Ok(c) => c,
                 Err(_) => continue,
             },
@@ -1319,7 +1328,17 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                     // порога речи (silence_timeout_secs), либо исчерпан лимит
                     // длины фразы.
                     let reached_max = command_buffer.len() >= max_command_samples;
-                    let endpoint = silence_samples >= silence_trigger_samples || reached_max;
+                    let silence_trigger_samples = crate::latency::end_pause(
+                        settings_snap.silence_timeout_secs,
+                        voiced_samples,
+                        wake::SAMPLE_RATE as usize,
+                        fast_response,
+                    );
+                    // A shorter pause must never disqualify an otherwise valid short word.
+                    let enough_audio = command_buffer.len() >= min_command_samples;
+                    let usual = (wake::SAMPLE_RATE as f32 * settings_snap.silence_timeout_secs) as usize;
+                    let endpoint = reached_max || silence_samples >= usual
+                        || (enough_audio && silence_samples >= silence_trigger_samples);
 
                     if endpoint {
                         // Мало и буфера, и собственно речи — это шум, а не фраза.

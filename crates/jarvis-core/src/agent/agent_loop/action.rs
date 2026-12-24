@@ -61,10 +61,6 @@ pub(super) fn run_action(
             println!("🧠 Запомнил: «{prompt}» → {} шагов без LLM", steps.len());
         }
     };
-    // Отказы browser_js подряд: без доступа к JavaScript модель пробовала
-    // снова и снова, пока не кончались шаги. Три честных отказа — достаточно,
-    // чтобы остановиться и объяснить причину.
-    let mut browser_js_failures = 0usize;
     // Пустые ответы модели: ход не должен заканчиваться тишиной (P1).
     let mut empty_guard = EmptyGuard::new();
     // Последнее выполненное действие — для честного «остановился на шаге N».
@@ -381,7 +377,7 @@ pub(super) fn run_action(
                         user_msg = format!(
                             "Страница {page} уже открыта в этом цикле. Не открывай её снова. \
                              Чтобы перейти в другой раздел сайта, открой его точный адрес; чтобы \
-                             прочитать или нажать на странице — используй read_page или browser_js."
+                             прочитать или нажать на странице — используй ui_read и ui_click."
                         );
                         loop_history.push((user_msg.clone(), step_note(&text)));
                         continue;
@@ -458,7 +454,7 @@ pub(super) fn run_action(
                     refused_key = Some(call_key.clone());
                     user_msg = "Это действие уже выполнялось в предыдущем шаге, и я НЕ стал \
                         выполнять его снова: повтор может сработать дважды (двойной клик, \
-                        двойное добавление в корзину). Проверь результат (browser_js с expect) \
+                        двойное добавление в корзину). Проверь результат (ui_read) \
                         и скажи, что видишь."
                         .to_string();
                     loop_history.push((user_msg.clone(), step_note(&text)));
@@ -555,37 +551,6 @@ pub(super) fn run_action(
                     && outcome.ok
                 {
                     crate::io::site_cache::remember(site_prompt, &url);
-                }
-                // JavaScript не выполняется (нет разрешения, битый код) —
-                // считаем подряд идущие отказы; после третьего останавливаемся,
-                // а не жжём оставшиеся шаги на те же грабли.
-                if matches!(&call, tools::ToolCall::BrowserJs { .. }) {
-                    if outcome.ok {
-                        browser_js_failures = 0;
-                    } else {
-                        browser_js_failures += 1;
-                        if browser_js_failures >= 3 {
-                            // Причина — в detail (ошибка JS, ответ браузера),
-                            // а не в общем «не выполнился»: иначе пользователь
-                            // слышит отказ без объяснения.
-                            let reason = if outcome.detail.trim().is_empty() {
-                                outcome.speech.as_str()
-                            } else {
-                                outcome.detail.trim()
-                            };
-                            let reason: String = reason.chars().take(300).collect();
-                            let speech = format!(
-                                "JavaScript в браузере не выполняется: {reason}. Останавливаюсь."
-                            );
-                            if let Some(task) = active_task.take() {
-                                offer_close_task(audio_tx, events, &task);
-                            } else {
-                                speak_cancelable(audio_tx, events, &speech, cancel);
-                            }
-                            commit_action_history(history, prompt, &speech);
-                            return;
-                        }
-                    }
                 }
                 // Застревание по ответу: пустая серия или три одинаковых
                 // ответа подряд. Модель девять шагов подряд тыкала в DOM и

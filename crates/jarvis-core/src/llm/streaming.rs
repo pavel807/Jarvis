@@ -67,32 +67,62 @@ pub(crate) fn strip_think(piece: &str, suppress: &mut bool) -> String {
     out
 }
 
-/// Пушит дельту `delta` в буфер предложений и отдаёт готовые куски в TTS.
-///
-/// У uzu чанки стрима несут накопленный текст, поэтому дельту считаем
-/// снаружи, а здесь — только резка и фильтрация.
-pub(crate) fn push_delta(buf: &mut String, delta: &str, on_sentence: &mut dyn FnMut(&str)) {
-    buf.push_str(delta);
-
-    while let Some(pos) = find_chunk_end(buf) {
-        let sentence: String = buf.drain(..pos).collect();
-        if sentence.contains("<tool>") || sentence.contains("</tool>") {
-            continue;
-        }
-        if speakable(&sentence) {
-            on_sentence(&sentence);
+/// Split only the first long phrase earlier. Later phrases keep their normal
+/// length to avoid a string of short TTS jobs. Each answer has its own buffer.
+pub(crate) struct SpeechBuffer {
+    text: String,
+    early: bool,
+}
+impl SpeechBuffer {
+    pub(crate) fn new() -> Self {
+        Self {
+            text: String::new(),
+            early: crate::latency::fast(),
         }
     }
-
-    if buf.chars().count() > MAX_SENTENCE_CHARS
-        && let Some(pos) = buf.rfind(' ')
-    {
-        let piece_flush: String = buf.drain(..pos + 1).collect();
-        if !piece_flush.contains("<tool>")
-            && !piece_flush.contains("</tool>")
-            && speakable(&piece_flush)
+    pub(crate) fn clear(&mut self) {
+        self.text.clear();
+    }
+    pub(crate) fn push(&mut self, delta: &str, mut emit: impl FnMut(&str)) {
+        self.text.push_str(delta);
+        loop {
+            let buf = &self.text;
+            if let Some(start) = buf.find("<tool>") {
+                if start > 0 {
+                    let before: String = self.text.drain(..start).collect();
+                    if speakable(&before) {
+                        self.early = false;
+                        emit(&before);
+                    }
+                    continue;
+                }
+                let Some(end) = buf.find("</tool>") else {
+                    break;
+                };
+                self.text.drain(..end + 7);
+                continue;
+            }
+            let limit = if self.early { 48 } else { MAX_SENTENCE_CHARS };
+            let boundary = find_chunk_end(buf).or_else(|| {
+                if buf.chars().nth(limit).is_none() {
+                    return None;
+                }
+                let pos = buf.rfind(' ')?;
+                // Avoid isolated articles before a very long word or URL.
+                (buf[..pos].trim().chars().count() >= MIN_CLAUSE_CHARS).then_some(pos + 1)
+            });
+            let Some(end) = boundary else { break };
+            let part: String = self.text.drain(..end).collect();
+            if !part.contains("</tool>") && speakable(&part) {
+                self.early = false;
+                emit(&part);
+            }
+        }
+    }
+    pub(crate) fn finish(self, mut emit: impl FnMut(&str)) {
+        if !self.text.contains("<tool>") && !self.text.contains("</tool>") && speakable(&self.text)
         {
-            on_sentence(&piece_flush);
+            emit(&self.text);
         }
     }
 }
@@ -147,11 +177,47 @@ mod tests {
 
     #[test]
     fn push_delta_emits_sentences() {
-        let mut buf = String::new();
+        let mut buf = SpeechBuffer::new();
         let mut out = Vec::new();
-        push_delta(&mut buf, "При", &mut |s| out.push(s.to_string()));
+        buf.push("При", |s| out.push(s.to_string()));
         assert!(out.is_empty());
-        push_delta(&mut buf, "вет.", &mut |s| out.push(s.to_string()));
+        buf.push("вет.", |s| out.push(s.to_string()));
         assert_eq!(out, vec!["Привет.".to_string()]);
+    }
+
+    #[test]
+    fn faster_first_phrase_preserves_all_words() {
+        let text = "Сегодня прекрасный день для небольшой прогулки по городу вместе с друзьями после окончания уроков и до ужина.";
+        for early in [true, false] {
+            let mut chunks = Vec::new();
+            let mut buf = SpeechBuffer {
+                text: String::new(),
+                early,
+            };
+            for c in text.chars() {
+                buf.push(&c.to_string(), |s| chunks.push(s.to_string()));
+            }
+            buf.finish(|s| chunks.push(s.to_string()));
+            assert_eq!(chunks.concat(), text);
+            assert_eq!(chunks[0].chars().count() < 60, early);
+        }
+    }
+    #[test]
+    fn never_say_tool_payload_even_across_chunks() {
+        let mut buf = SpeechBuffer::new();
+        let mut out = String::new();
+        for token in [
+            "<to",
+            "ol>",
+            "internal data. ",
+            "hidden ".repeat(20).as_str(),
+            "</to",
+            "ol>Готово.",
+            "<tool>omit",
+        ] {
+            buf.push(token, |s| out.push_str(s));
+        }
+        buf.finish(|s| out.push_str(s));
+        assert_eq!(out, "Готово.");
     }
 }

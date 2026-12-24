@@ -616,23 +616,20 @@ impl ApiEngine {
 
         // Разбор SSE: строки `data: {json}`, конец — `data: [DONE]`.
         let reader = std::io::BufReader::new(response.into_body().into_reader());
-        let mut buf = String::new();
+        let mut buf = streaming::SpeechBuffer::new();
         let mut suppress_think = false;
         let outcome = parse_sse(reader, cancel, &mut |delta, accumulated| {
             let clean = streaming::strip_think(delta, &mut suppress_think);
             if !clean.is_empty() {
-                streaming::push_delta(&mut buf, &clean, &mut on_sentence);
+                buf.push(&clean, &mut on_sentence);
             }
             // Прогресс по каждой дельте — как у локальных бэкендов: интерфейс
             // показывает текст, а не молчит до конца ответа.
             on_progress(accumulated);
         });
         // Хвост, который не дорос до конца предложения.
-        if !buf.trim().is_empty() {
-            let tail = std::mem::take(&mut buf);
-            if streaming::speakable(&tail) {
-                on_sentence(&tail);
-            }
+        if !cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            buf.finish(&mut on_sentence);
         }
         if outcome.bad_chunks > 0 {
             let _ = self.events.send(JarvisEvent::Log {

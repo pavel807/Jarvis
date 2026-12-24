@@ -252,7 +252,11 @@ fn lib_variants(dir: &Path) -> Vec<PathBuf> {
         if path.is_file()
             && path
                 .file_name()
-                .is_some_and(|f| f.to_string_lossy().starts_with(prefix))
+                .is_some_and(|f| {
+                    let name=f.to_string_lossy();
+                    name.starts_with(prefix) || cfg!(windows) &&
+                        (name.starts_with("ggml") || name.starts_with("libggml")) && name.ends_with(".dll")
+                })
         {
             out.push(path);
         }
@@ -406,10 +410,10 @@ fn main() {
     let lib_parent = lib_path.parent().unwrap_or(Path::new(".")).to_path_buf();
     println!("cargo:rustc-link-search=native={}", lib_parent.display());
     println!("cargo:rustc-link-lib=dylib=audiocpp");
-    if let Some(import) = import_lib
-        && find_file(&lib_parent, import).is_some()
-    {
-        println!("cargo:rustc-link-search=native={}", lib_parent.display());
+    if let Some(import) = import_lib {
+        let import_path=find_file(&lib_dir,import)
+            .unwrap_or_else(||panic!("Missing {import} in {}",lib_dir.display()));
+        println!("cargo:rustc-link-search=native={}",import_path.parent().unwrap().display());
     }
 
     // Библиотека рядом с бинарником: rpath по месту запуска.
