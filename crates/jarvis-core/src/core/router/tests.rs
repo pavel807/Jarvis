@@ -689,3 +689,13 @@ fn window_layout_phrases_classify_as_action() {
         );
     }
 }
+
+#[test]
+fn spoken_compound_uses_the_system_browser_and_then_quiet() {
+    let source = crate::core::text::prompt_for_llm("Джарвис, открой браузер, замолчи!");
+    let parts = crate::core::phrases::clauses(&source);
+    assert_eq!(parts.len(), 2);
+    assert!(matches!(plan_system_command_with(&parts[0],|_|None),
+        Some(crate::tools::tool_call::ToolCall::OpenApp{name}) if name=="браузер"));
+    assert!(crate::core::phrases::quiet(&parts[1]));
+}

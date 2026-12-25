@@ -12,7 +12,7 @@
 //! Пресет «openai»: `Authorization: Bearer <ключ>`, модель как введена.
 //!
 //! Стриминг: `stream: true`, разбор `data:`-строк SSE, дельты текста
-//! отдаются в TTS по предложениям — общие помощники из `streaming.rs`.
+//! собираются до завершения потока. Повреждённый ответ не публикуется.
 
 use super::http::{agent_for, bearer_header, gigachat_access_token, models_request};
 // Вспомогательные функции HTTP-слоя нужны только тестам.
@@ -28,7 +28,6 @@ use super::http::{
 // Адрес oauth-обмена нужен только тестам.
 #[cfg(test)]
 use super::endpoints::GIGACHAT_OAUTH_URL;
-use super::streaming;
 use super::template::ChatTurn;
 use crate::store::events::{EventTx, JarvisEvent};
 use anyhow::{Context, Result, anyhow, bail};
@@ -545,8 +544,8 @@ impl ApiEngine {
         params_override: Option<super::config::GenerationParams>,
         cancel: &AtomicBool,
         prefill: Option<&str>,
-        mut on_sentence: impl FnMut(&str),
-        mut on_progress: impl FnMut(&str),
+        on_sentence: impl FnMut(&str),
+        on_progress: impl FnMut(&str),
     ) -> Result<String> {
         let params = params_override.unwrap_or_else(|| {
             super::config::generation_params()
@@ -561,7 +560,6 @@ impl ApiEngine {
         let body = self.request_body(messages.clone(), &params);
 
         let url = self.chat_url();
-        on_progress("запрос…");
 
         let mut auth = self.auth_header(false)?;
         let mut response = self.send_with_retry(&url, &body, &auth, cancel)?;
@@ -616,50 +614,17 @@ impl ApiEngine {
 
         // Разбор SSE: строки `data: {json}`, конец — `data: [DONE]`.
         let reader = std::io::BufReader::new(response.into_body().into_reader());
-        let mut buf = streaming::SpeechBuffer::new();
-        let mut suppress_think = false;
-        let outcome = parse_sse(reader, cancel, &mut |delta, accumulated| {
-            let clean = streaming::strip_think(delta, &mut suppress_think);
-            if !clean.is_empty() {
-                buf.push(&clean, &mut on_sentence);
-            }
-            // Прогресс по каждой дельте — как у локальных бэкендов: интерфейс
-            // показывает текст, а не молчит до конца ответа.
-            on_progress(accumulated);
-        });
-        // Хвост, который не дорос до конца предложения.
-        if !cancel.load(std::sync::atomic::Ordering::SeqCst) {
-            buf.finish(&mut on_sentence);
+        let outcome = parse_sse(reader, cancel, &mut |_, _| {});
+        if outcome.cancelled || cancel.load(Ordering::Acquire) {
+            return Err(anyhow!("Генерация отменена."));
         }
         if outcome.bad_chunks > 0 {
-            let _ = self.events.send(JarvisEvent::Log {
-                message: format!(
-                    "Облако: битых чанков в ответе — {} (текст собран из остальных)",
-                    outcome.bad_chunks
-                ),
-            });
+            return Err(anyhow!("Повреждён ответ модели. Черновик отброшен."));
         }
-        if outcome.cancelled {
-            return Ok(outcome.text);
-        }
-        // Поток закрылся без `[DONE]` и без finish_reason — ответ оборван.
-        // Молча вернуть обрывок нельзя: пользователь решит, что это весь
-        // ответ, и задаст следующий вопрос вслепую.
-        if !outcome.done && outcome.finish_reason.is_none() {
-            if outcome.text.trim().is_empty() {
-                return Err(anyhow!(
-                    "облачная модель закрыла поток, не ответив ни слова"
-                ));
-            }
-            let _ = self.events.send(JarvisEvent::Log {
-                message: "Ответ облачной модели оборван: поток данных прерван до конца".into(),
-            });
-            return Ok(format!(
-                "{}\n\n[ответ оборван: поток данных прерван]",
-                outcome.text
-            ));
-        }
-        Ok(outcome.text)
+        super::final_answer::check_end(outcome.finish_reason.as_deref(), outcome.done)
+            .map_err(anyhow::Error::msg)?;
+        super::final_answer::finish(&outcome.text, cancel, on_sentence, on_progress)
+            .map_err(anyhow::Error::msg)
     }
 }
 
@@ -698,7 +663,10 @@ fn parse_sse<R: std::io::BufRead>(
             outcome.cancelled = true;
             break;
         }
-        let Ok(line) = line else { break };
+        let Ok(line) = line else {
+            outcome.bad_chunks += 1;
+            break;
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -722,12 +690,25 @@ fn parse_sse<R: std::io::BufRead>(
                 continue;
             }
         };
+        if chunk.get("error").is_some_and(|e| !e.is_null()) {
+            outcome.bad_chunks += 1;
+            break;
+        }
         if let Some(reason) = chunk
             .pointer("/choices/0/finish_reason")
             .and_then(Value::as_str)
             && !reason.is_empty()
         {
             outcome.finish_reason = Some(reason.to_string());
+        }
+        // An explicit message is an authoritative snapshot, not another delta.
+        if let Some(full) = chunk
+            .pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+        {
+            outcome.text = full.to_owned();
+            on_delta(full, &outcome.text);
+            continue;
         }
         let Some(delta) = chunk
             .pointer("/choices/0/delta/content")
@@ -739,6 +720,37 @@ fn parse_sse<R: std::io::BufRead>(
         on_delta(delta, &outcome.text);
     }
     outcome
+}
+
+#[cfg(test)]
+mod revision_checks {
+    use super::*;
+    #[test]
+    fn only_a_complete_replacement_is_published() {
+        let data = concat!(
+            r#"data: {"choices":[{"delta":{"reasoning_content":"мысль"}}]}"#,
+            "\n",
+            r#"data: {"choices":[{"delta":{"content":"<tool>старый вариант</tool>"}}]}"#,
+            "\n",
+            r#"data: {"choices":[{"message":{"content":"Итог."},"finish_reason":"stop"}]}"#,
+            "\n",
+            "data: [DONE]\n"
+        );
+        let out = parse_sse(data.as_bytes(), &AtomicBool::new(false), &mut |_, _| {});
+        assert!(out.done && !out.cancelled && out.bad_chunks == 0);
+        assert_eq!(out.text, "Итог.");
+        assert_eq!(out.finish_reason.as_deref(), Some("stop"));
+    }
+    #[test]
+    fn stream_errors_are_fatal_even_with_done() {
+        for data in [
+            "data: {broken}\ndata: [DONE]\n",
+            "data: {\"error\":{}}\ndata: [DONE]\n",
+        ] {
+            let out = parse_sse(data.as_bytes(), &AtomicBool::new(false), &mut |_, _| {});
+            assert!(out.bad_chunks > 0);
+        }
+    }
 }
 
 /// Retry-After из заголовка ответа: провайдер может попросить подождать.

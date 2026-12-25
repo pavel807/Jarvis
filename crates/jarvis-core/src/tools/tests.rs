@@ -184,34 +184,63 @@ fn schedule_tools_roundtrip() {
     }
 }
 
-/// file_write: перечитывание после записи — успешный сценарий.
 #[test]
-fn file_write_verifies_content() {
+fn files_readable_but_never_writable() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("write_test.txt");
-    let outcome = exec_for_test(ToolCall::FileWrite {
-        path: path.to_string_lossy().to_string(),
-        content: "hello".into(),
-    });
-    assert!(outcome.ok, "{}", outcome.speech);
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello");
+    let file = dir.path().join("notes.txt");
+    std::fs::write(&file, "исходный текст").unwrap();
+    let path = file.to_string_lossy().to_string();
+    for call in [
+        ToolCall::FileWrite {
+            path: path.clone(),
+            content: "other".into(),
+        },
+        ToolCall::FileAppend {
+            path: path.clone(),
+            content: "other".into(),
+        },
+        ToolCall::FileEdit {
+            path: path.clone(),
+            old: "текст".into(),
+            new: "".into(),
+            all: true,
+        },
+        ToolCall::FileWrite {
+            path: dir.path().join("new.txt").display().to_string(),
+            content: "x".into(),
+        },
+    ] {
+        let outcome = exec_for_test(call);
+        assert!(!outcome.ok);
+        assert_eq!(outcome.speech, policy::PROTECTED);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "исходный текст");
+        assert!(!dir.path().join("new.txt").exists());
+    }
+    assert!(
+        exec_for_test(ToolCall::FileRead {
+            path,
+            offset: None,
+            limit: None
+        })
+        .ok
+    );
 }
-
-/// file_append: дописанное оказывается в конце файла.
 #[test]
-fn file_append_verifies_tail() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("append_test.txt");
-    std::fs::write(&path, "first").unwrap();
-    let outcome = exec_for_test(ToolCall::FileAppend {
-        path: path.to_string_lossy().to_string(),
-        content: "second".into(),
-    });
-    assert!(outcome.ok, "{}", outcome.speech);
-    // append_to_file нормализует переносы: дописанное идёт с новой строки.
-    let actual = std::fs::read_to_string(&path).unwrap();
-    assert!(actual.starts_with("first"), "{actual}");
-    assert!(actual.trim_end().ends_with("second"), "{actual}");
+fn final_tool_must_be_unambiguous() {
+    let a = r#"<tool>{"name":"system_info","args":{}}</tool>"#;
+    let b = r#"<tool>{"name":"clipboard_read","args":{}}</tool>"#;
+    for t in [
+        format!("{a}{b}"),
+        format!("draft {a}"),
+        format!("{a} отмена"),
+        a.trim_end_matches("</tool>").into(),
+    ] {
+        assert!(matches!(parse_final(&t), ToolParse::Failed(_)));
+    }
+    assert!(matches!(
+        parse_final(&format!("{a}{a}")),
+        ToolParse::Call(ToolCall::SystemInfo)
+    ));
 }
 
 /// Запись в точки входа автозапуска запрещена: это не «файл», а
@@ -246,22 +275,6 @@ fn autostart_guard_survives_parent_traversal() {
         autostart_write_forbidden(&path).is_some(),
         "обход через .. должен быть распознан: {path}"
     );
-}
-
-/// file_edit: старый фрагмент обязан исчезнуть.
-#[test]
-fn file_edit_verifies_replacement() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("edit_test.txt");
-    std::fs::write(&path, "one two three").unwrap();
-    let outcome = exec_for_test(ToolCall::FileEdit {
-        path: path.to_string_lossy().to_string(),
-        old: "two".into(),
-        new: "два".into(),
-        all: false,
-    });
-    assert!(outcome.ok, "{}", outcome.speech);
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "one два three");
 }
 
 #[test]
@@ -931,7 +944,9 @@ fn legacy_browser_js_is_never_dispatched() {
     assert!(spec_for("browser_js").is_none());
     let (audio, _arx) = std::sync::mpsc::channel::<AudioMessage>();
     let (events, _erx) = std::sync::mpsc::channel::<crate::store::events::JarvisEvent>();
-    let ToolParse::Call(call) = parse(r#"<tool>{"name":"browser_js","args":{"code":"return 1"}}</tool>"#) else {
+    let ToolParse::Call(call) =
+        parse(r#"<tool>{"name":"browser_js","args":{"code":"return 1"}}</tool>"#)
+    else {
         panic!("legacy tool must be recognized");
     };
     let result = call.execute(&audio, &events);
@@ -1644,7 +1659,7 @@ fn applescript_is_gated_by_setting() {
         script: "return 1".into(),
     });
     assert!(!outcome.ok);
-    assert!(outcome.speech.contains("AppleScript"), "{}", outcome.speech);
+    assert_eq!(outcome.speech, policy::PROTECTED);
 }
 
 /// Цель воспроизведения читается из просьбы: без неё агент не знает,

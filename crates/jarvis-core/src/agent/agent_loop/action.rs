@@ -154,6 +154,9 @@ pub(super) fn run_action(
     // содержательные проверки: три одинаковых вызова подряд, три пустых или
     // одинаковых результата, серия провалов browser_js и отмена.
     for step in 1usize.. {
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
         // Между шагами агент ждёт модель — это минуты на облаке. Без такой
         // пометки пауза выглядит как зависание.
         if step > 1 {
@@ -178,11 +181,7 @@ pub(super) fn run_action(
             let Some(engine) = guard.as_mut() else {
                 return;
             };
-            let progress = |full: &str| {
-                let _ = events.send(JarvisEvent::LlmChunk {
-                    text: full.to_string(),
-                });
-            };
+            let progress = |_: &str| {};
 
             if step == 1 && force_tool {
                 let prefill = if fast_site {
@@ -216,6 +215,7 @@ pub(super) fn run_action(
 
         let text = match generated {
             Ok(t) => t,
+            Err(_) if cancel.load(Ordering::Acquire) => return,
             Err(e) => {
                 eprintln!("⚠️ Ошибка генерации LLM: {e}");
                 let _ = events.send(JarvisEvent::Error {
@@ -239,10 +239,7 @@ pub(super) fn run_action(
             Some(prefill) => join_prefill(prefill, text),
             None => text,
         };
-        let parsed = match tools::parse_lenient(&text) {
-            tools::ToolParse::None => tools::parse_bare(&text),
-            other => other,
-        };
+        let parsed = tools::parse_final(&text);
         match parsed {
             tools::ToolParse::Call(tools::ToolCall::TaskRun { id }) => {
                 let task = id
@@ -434,7 +431,7 @@ pub(super) fn run_action(
                 // «добавить в корзину» дважды — это уже другая операция.
                 // Вместо повтора модель получает требование проверить
                 // результат (LG-3).
-                if repeats >= 1 && tools::is_side_effect_call(&call) {
+                if tools::is_side_effect_call(&call) && done_calls.contains(&call_key) {
                     done_calls.push(call_key.clone());
                     if refused_key.as_deref() == Some(call_key.as_str()) {
                         let speech = format!(
@@ -478,7 +475,18 @@ pub(super) fn run_action(
                 done_calls.push(call_key.clone());
 
                 let playback_try = tools::is_playback_attempt(&call);
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
                 let outcome = tools::execute(call.clone(), audio_tx, events);
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                if outcome.speech == tools::policy::PROTECTED {
+                    speak_cancelable(audio_tx, events, &outcome.speech, cancel);
+                    commit_action_history(history, prompt, &outcome.speech);
+                    return;
+                }
                 // Последнее действие — для финального «остановился на шаге N».
                 last_action = format!(
                     "{} ({})",
@@ -658,7 +666,7 @@ pub(super) fn run_action(
                         {
                             " Действие на экране не удалось. Сперва ui_read — узнай реальные \
                              имена элементов, затем попробуй другое имя/роль или другой путь \
-                             (applescript, desktop_input с точными координатами). \
+                             через разрешённые элементы интерфейса. \
                              Скажи пользователю причину."
                         } else {
                             ""
@@ -688,26 +696,7 @@ pub(super) fn run_action(
                     reason: reason.clone(),
                     raw: text.chars().take(400).collect(),
                 });
-                // Выдуманный инструмент может совпадать с командой
-                // пользователя из commands.toml («Finder»): выполняем ЕЁ, а не
-                // гуглим её название. Команды с поиском (web/search) не
-                // берём: им нужна выдача для модели, а не голосовой ответ.
-                if let Some((name, args)) = tools::raw_call(&text)
-                    && let Ok(cfg) = crate::store::commands::CommandsConfig::load(
-                        &crate::io::paths::commands_file(),
-                    )
-                    && let Some(cmd) = cfg.find_command_by_name(&name)
-                    && !matches!(cmd.action_type.trim(), "web" | "search")
-                {
-                    println!(
-                        "🔧 Выдуманный инструмент «{name}» — это команда «{}»: выполняю её",
-                        cmd.name
-                    );
-                    let outcome =
-                        crate::store::commands::run_command_from(&cfg, &cmd.name, &args, events);
-                    speak(audio_tx, events, &outcome.speech);
-                    return;
-                }
+                // Invalid or competing proposals must never execute by alias.
                 // Роутер не был уверен, а модель выдумала инструмент. Второй
                 // раз требовать tool бессмысленно: отвечаем как на вопрос.
                 if !force_tool && step == 1 {

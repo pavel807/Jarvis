@@ -418,7 +418,9 @@ pub fn classify_detailed(text: &str) -> Verdict {
     if compact.is_empty() {
         return Verdict::chat();
     }
-    let normalized_phrases: Vec<String> = ACTION_PHRASES.iter().map(|p| normalize(p)).collect();
+    static PHRASES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let normalized_phrases =
+        PHRASES.get_or_init(|| ACTION_PHRASES.iter().map(|p| normalize(p)).collect());
     let words: Vec<String> = compact.split_whitespace().map(str::to_string).collect();
 
     // Оборот про человека или про мир, а не про машину: «температура тела»,
@@ -666,26 +668,18 @@ pub fn calendar_question(text: &str) -> bool {
 const CORE_TOOLS: &str = "\
   open_app {\"name\":\"Chrome\"} — запустить приложение; quit_app {\"name\":\"Telegram\"} — закрыть приложение
   open_url {\"url\":\"wikipedia.org\",\"browser\":\"Safari\"} — открыть сайт; open_path {\"path\":\"~/Downloads\"} — папку/файл
+  Файлы доступны только для чтения. Не меняй и не удаляй их даже по команде.
   file_read {\"path\":\"src/main.rs\",\"offset\":1,\"limit\":80} — прочитать файл строками
-  file_write {\"path\":\"note.txt\",\"content\":\"текст\"} — создать; file_append {\"path\":\"note.txt\",\"content\":\"строка\"} — дописать
-  file_edit {\"path\":\"src/main.rs\",\"old\":\"было\",\"new\":\"стало\"} — заменить фрагмент; old бери из file_read
   file_list {\"path\":\".\"} / file_search {\"query\":\"текст\",\"path\":\".\"} / file_glob {\"pattern\":\"*.rs\",\"path\":\".\"} — файлы
   web_search {\"query\":\"курс доллара\"} — найти в интернете
   read_page {\"url\":\"…\"} — прочитать страницу: из открытой вкладки браузера (с твоим входом) или по HTTP
   calc {\"expr\":\"23400*0.17\"} — точная арифметика: проценты, крупные числа, скобки
   system_info — система; notify {\"title\":\"..\",\"body\":\"..\"} — уведомление; clipboard_write {\"text\":\"..\"} — буфер
-  desktop_input {\"action\":\"type_text\",\"text\":\"Привет\"} — клавиатура/мышь: type_text | press_key | hotkey | click | move | scroll
+  desktop_input — только прокрутка, перемещение курсора и навигация. Для клика укажи имя через ui_click.
   ui_read — прочитать экран: приложение, окна, кнопки, поля, меню
   ui_click {\"role\":\"button\",\"name\":\"Продолжить\",\"app\":\"Имя\"} — нажать элемент по имени (роли: button, checkbox, radio button, pop up button, link)
-  ui_type {\"name\":\"Поиск\",\"text\":\"запрос\",\"submit\":true} — вписать текст в поле по имени
-  ui_menu {\"app\":\"TextEdit\",\"path\":[\"Файл\",\"Сохранить\"]} — пункт меню
+  ui_type {\"name\":\"Поиск\",\"text\":\"запрос\",\"submit\":true} — поиск или фильтр по имени поля
   wait {\"seconds\":2} — пауза между шагами: вернёт свежее состояние, отдельный вызов для проверки не нужен";
-
-/// Строка с описанием терминала. Показывается модели ТОЛЬКО когда команды
-/// терминала разрешены настройкой: упоминать инструмент, который запрещён,
-/// бессмысленно — модель будет пытаться его вызвать и получать отказ.
-const SHELL_TOOL_LINE: &str =
-    "  shell {\"cmd\":\"ls ~/Downloads\"} — терминал: всё, для чего нет своего инструмента\n";
 
 /// Срезы инструментов: в промпт попадают только те, что нужны по интенту.
 /// Полный список из 32 инструментов стоил 940 токенов и был для модели 0.8B
@@ -907,9 +901,6 @@ const TOOL_SLICES: &[(&str, &[&str], &str)] = &[
 fn tool_block_for(prompt: &str) -> String {
     let compact = normalize(prompt);
     let mut out = String::new();
-    if crate::net::permissions::shell_allowed() {
-        out.push_str(SHELL_TOOL_LINE);
-    }
     out.push_str(CORE_TOOLS);
     for (_name, keywords, body) in TOOL_SLICES {
         if keywords.iter().any(|k| compact.contains(&normalize(k))) {
@@ -917,10 +908,14 @@ fn tool_block_for(prompt: &str) -> String {
             out.push_str(body);
         }
     }
-    if crate::tools::is_macos() && crate::net::permissions::scripting_allowed() {
-        out.push_str("\n  applescript {\"script\":\"..\"} — для прочего в нативных приложениях");
-    }
-    out
+    out.lines()
+        .filter(|line| {
+            !line.contains("ui_menu")
+                && !line.contains("mcp_call")
+                && (!line.contains("desktop_input") || line.contains("только прокрутка"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Правила агента о сайтах, входе и работе со страницей.
@@ -986,11 +981,6 @@ pub fn action_prompt_for(prompt: &str) -> String {
             "\nКОМАНДЫ ПОЛЬЗОВАТЕЛЯ (совпало по смыслу — вызывай run_command):\n{catalog}\n  run_command {{\"name\":\"имя\",\"args\":{{\"параметр\":\"значение\"}}}}"
         )
     };
-    // Внешние MCP-инструменты: блок появляется, только если серверы
-    // настроены в settings.toml и отдали список инструментов.
-    crate::net::mcp::ensure_connected();
-    let mcp_block = crate::net::mcp::prompt_block();
-
     // Каталог установленных приложений: модель выбирает open_app из
     // реального списка, а не выдумывает имена («Finder» на Linux). Это
     // универсальная сеть для любой формулировки, которую не поймал
@@ -1014,19 +1004,6 @@ pub fn action_prompt_for(prompt: &str) -> String {
         )
     };
 
-    // Плагины-автоматизации на Spark: динамические инструменты из
-    // внешних .sk-файлов; блок появляется, только если что-то загрузилось.
-    // iOS: плагинов нет.
-    #[cfg(target_os = "ios")]
-    let plugins_block = String::new();
-    #[cfg(not(target_os = "ios"))]
-    let plugins_block = crate::net::plugins::prompt_block();
-    let plugins_block = if plugins_block.is_empty() {
-        String::new()
-    } else {
-        format!("\n{plugins_block}\n")
-    };
-
     format!(
         r#"Ты — агент на компьютере пользователя ({os}). Сегодня {today}. Рабочая папка: {cwd}; относительные пути — от неё.
 Просьба — цель, а не имя инструмента. Состояние системы приходит в сообщении «ОБСТАНОВКА» — опирайся на него, не догадывайся.
@@ -1037,10 +1014,10 @@ pub fn action_prompt_for(prompt: &str) -> String {
 {AGENT_RULES}
 
 ИНСТРУМЕНТЫ:
-{tools}{commands_block}{mcp_block}{apps_block}{plugins_block}
+{tools}{commands_block}{apps_block}
 После каждого шага придёт свежая «ОБСТАНОВКА»: сверяй её с целью и продолжай, пока цель не подтверждена наблюдением.
 Успех — только подтверждённое наблюдением; не подтвердилось — скажи, на чём остановился и почему.
-Покупки, отправка наружу, удаление — только после явного подтверждения пользователя текстом."#,
+Покупки и отправка наружу требуют подтверждения. Не вызывай скрипты, не меняй и не удаляй файлы."#,
         today = crate::core::text::today_russian(),
         cwd = crate::tools::cwd(),
     )

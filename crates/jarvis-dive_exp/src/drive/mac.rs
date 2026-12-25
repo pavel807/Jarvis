@@ -774,6 +774,7 @@ unsafe extern "C" {
 }
 /// Hold the original AX window, never look up the frontmost app again.
 pub struct Bound {
+    pub(super) process: String,
     native: Native,
     window: Window,
     app: Obj,
@@ -784,6 +785,7 @@ impl Bound {
         let (window, app, win, name) = select_front(true)?;
         check_process(window.pid, &name)?;
         Ok(Self {
+            process: name,
             native: Native::default(),
             window,
             app,

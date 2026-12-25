@@ -9,6 +9,7 @@ use jarvis_core::{
 };
 use jarvis_dive_exp::{
     act::executor::{CommandSink, DesktopSink},
+    drive::protect,
     redact,
     review::{Proposal, review, shortcut},
     types::Command,
@@ -33,6 +34,7 @@ pub(super) struct Panel {
     input: Entity<InputState>,
     vision: Entity<InputState>,
     edit_model: bool,
+    prefs: jarvis_core::dive::Preferences,
     pending: Option<Step>,
     cancel: Arc<AtomicBool>,
     rx: Option<mpsc::Receiver<Outcome>>,
@@ -42,9 +44,15 @@ pub(super) struct Panel {
 }
 impl Panel {
     pub(super) fn new(window: &mut Window, cx: &mut Context<JarvisView>) -> Self {
+        let prefs = jarvis_core::dive::preferences();
         Self {
             edit_model: false,
-            vision: cx.new(|cx| InputState::new(window, cx).placeholder("1234/model-id")),
+            vision: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("1234/model-id")
+                    .default_value(prefs.vision.clone())
+            }),
+            prefs,
             input: cx.new(|cx| {
                 InputState::new(window, cx).placeholder("Например, найди Сатурн в поиске")
             }),
@@ -171,8 +179,12 @@ fn is_shell(name: &str) -> bool {
 fn target() -> Result<Target, String> {
     let (app, title) = platform::active_window()
         .ok_or("Не удалось определить активное окно. Проверьте разрешения.")?;
-    if app.is_empty() || app.to_lowercase().contains("jarvis") || is_shell(&app) {
-        return Err("Переключитесь в целевое приложение. Сам Jarvis и терминал исключены.".into());
+    if app.is_empty()
+        || app.to_lowercase().contains("jarvis")
+        || is_shell(&app)
+        || protect::process_blocked(&app)
+    {
+        return Err("Переключитесь в целевое приложение. Доступ к файловым менеджерам, редакторам и терминалам ограничен.".into());
     }
     Ok((app, title))
 }
@@ -314,6 +326,34 @@ fn prepare(
     } else {
         None
     };
+    // A coordinate suggested by a model is not a trusted file operation.
+    // Unverified clicks and arbitrary typing have no reliable file boundary.
+    match proposed.command.verb.as_str() {
+        "click" | "double"
+            if !evidence
+                .as_ref()
+                .is_some_and(|hit| protect::navigation(&hit.label)) =>
+        {
+            return Err(protect::PROTECTED.into());
+        }
+        "type" => {
+            return Err(
+                "Для ввода в поиск выберите «Агент». Свободный ввод в документы отключён.".into(),
+            );
+        }
+        "press" => {
+            let keys = proposed.command.args["keys"]
+                .as_array()
+                .ok_or(protect::PROTECTED)?
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect::<Vec<_>>();
+            if !protect::safe_key(&keys) {
+                return Err(protect::PROTECTED.into());
+            }
+        }
+        _ => {}
+    }
     Ok(Update::Preview(Step {
         proposal: proposed,
         target: focus,
@@ -541,7 +581,7 @@ impl JarvisView {
         if cfg!(any(windows, target_os = "macos")) && !busy && self.dive.pending.is_none() {
             let select = div().flex().flex_wrap().gap_2().children(
                 [
-                    ("pilot-run", "В фоне", "В фоне"),
+                    ("pilot-run", "Агент", "Агент"),
                     ("pilot-guide", "Подсказки", "Подскажи куда нажать"),
                     ("pilot-watch", "Наблюдать", "Наблюдай за окном"),
                 ]
@@ -604,17 +644,27 @@ impl JarvisView {
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(p.accent)
-                                .child("DIVE   /   LIVE"),
+                                .child("DIVE   /   АГЕНТ"),
                         )
-                        .child(Button::new("pilot-settings").label("Модель").on_click(
-                            cx.listener(|v, _, window, cx| {
-                                v.dive.edit_model = !v.dive.edit_model;
-                                v.dive.vision.update(cx, |field, cx| {
-                                    field.set_value(jarvis_core::dive::vision_setting(), window, cx)
-                                });
-                                cx.notify();
-                            }),
-                        )),
+                        .child(
+                            Button::new("pilot-settings")
+                                .label(if self.dive.edit_model {
+                                    "Назад"
+                                } else {
+                                    "Настройки"
+                                })
+                                .on_click(cx.listener(|v, _, window, cx| {
+                                    v.dive.edit_model = !v.dive.edit_model;
+                                    v.dive.vision.update(cx, |field, cx| {
+                                        field.set_value(
+                                            jarvis_core::dive::vision_setting(),
+                                            window,
+                                            cx,
+                                        )
+                                    });
+                                    cx.notify();
+                                })),
+                        ),
                 )
                 .child(
                     div()
@@ -624,19 +674,56 @@ impl JarvisView {
                         .child(model),
                 );
             if self.dive.edit_model {
-                live=live.child(div().text_xs().whitespace_normal().text_color(p.text_soft)
+                let cadence = div().flex().flex_wrap().gap_1().children(
+                    [(450u64, "Часто"), (850, "Обычно"), (1500, "Экономно")].map(|(ms, title)| {
+                        let b = Button::new(format!("poll-{ms}")).compact().label(title);
+                        let b = if self.dive.prefs.interval_ms == ms {
+                            b.primary()
+                        } else {
+                            b
+                        };
+                        b.on_click(cx.listener(move |v, _, _, cx| {
+                            v.dive.prefs.interval_ms = ms;
+                            cx.notify();
+                        }))
+                    }),
+                );
+                let limit = div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .children([8usize, 16, 24].map(|steps| {
+                        let b = Button::new(format!("steps-{steps}"))
+                            .compact()
+                            .label(steps.to_string());
+                        let b = if self.dive.prefs.max_steps == steps {
+                            b.primary()
+                        } else {
+                            b
+                        };
+                        b.on_click(cx.listener(move |v, _, _, cx| {
+                            v.dive.prefs.max_steps = steps;
+                            cx.notify();
+                        }))
+                    }));
+                live=live.child(div().text_xs().text_color(p.text_soft).child("Проверка окна во время ответа модели"))
+                    .child(cadence)
+                    .child(div().text_xs().text_color(p.text_soft).child("Максимум шагов агента"))
+                    .child(limit)
+                    .child(div().text_xs().whitespace_normal().text_color(p.text_soft)
                     .child("Укажите порт и ID модели с поддержкой изображений. Кадры выбранного окна будут передаваться этой программе на вашем компьютере. Пустое поле отключает передачу."))
                     .child(Input::new(&self.dive.vision).w_full())
-                    .child(Button::new("pilot-save").label("Применить до перезапуска").on_click(cx.listener(|v,_,_,cx|{
-                        match jarvis_core::dive::set_vision(v.dive.vision.read(cx).value().as_ref()){
-                            Ok(())=>{v.dive.status="Настройки модели обновлены".into();v.dive.edit_model=false;},
+                    .child(Button::new("pilot-save").label("Сохранить настройки Dive").on_click(cx.listener(|v,_,_,cx|{
+                        v.dive.prefs.vision=v.dive.vision.read(cx).value().trim().to_owned();
+                        match jarvis_core::dive::save_preferences(&v.dive.prefs){
+                            Ok(())=>{v.dive.status="Настройки Dive сохранены".into();v.dive.edit_model=false;},
                             Err(e)=>v.dive.status=e,
                         }
                         cx.notify();
                     })));
             } else {
                 live=live.child(select).child(div().text_xs().whitespace_normal().text_color(p.text_soft)
-                  .child("При отсчёте выберите окно за 4 секунды. В фоне Джарвис действует сам. Подсказки отмечают цель, наблюдение только читает окно. Esc останавливает сеанс."));
+                  .child("При отсчёте выберите окно за 4 секунды. Агент выполняет шаги в выбранном окне. Подсказки отмечают цель, наблюдение только читает окно. Esc останавливает сеанс."));
             }
             panel = panel.child(live);
         }

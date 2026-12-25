@@ -58,7 +58,63 @@ enum Job {
     Regular(Plan),
     Live(pilot::Task),
 }
-// Override for this run only. Never accept a remote host, key, URL or model preset.
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Preferences {
+    pub vision: String,
+    pub interval_ms: u64,
+    pub max_steps: usize,
+}
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            vision: String::new(),
+            interval_ms: 850,
+            max_steps: 24,
+        }
+    }
+}
+impl Preferences {
+    fn validate(&self) -> Result<(), String> {
+        if !matches!(self.interval_ms, 450 | 850 | 1500) || !matches!(self.max_steps, 8 | 16 | 24) {
+            return Err("Недопустимый интервал или лимит шагов.".into());
+        }
+        if !self.vision.is_empty() {
+            model_parts(&self.vision)?;
+        }
+        Ok(())
+    }
+}
+fn prefs_path() -> std::path::PathBuf {
+    crate::paths::app_data_dir().join("dive-settings.json")
+}
+fn stored() -> Preferences {
+    std::fs::read(prefs_path())
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Preferences>(&b).ok())
+        .filter(|s| s.validate().is_ok())
+        .unwrap_or_default()
+}
+pub fn preferences() -> Preferences {
+    Preferences {
+        vision: vision_setting(),
+        ..stored()
+    }
+}
+pub fn save_preferences(settings: &Preferences) -> Result<(), String> {
+    let mut value = settings.clone();
+    value.vision = value.vision.trim().into();
+    value.validate()?;
+    let path = prefs_path();
+    let data = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(crate::paths::app_data_dir()).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    std::fs::write(&tmp, data)
+        .and_then(|_| std::fs::rename(&tmp, path))
+        .map_err(|e| e.to_string())?;
+    set_vision(&value.vision)
+}
+// Never accept a remote host, key, URL or model preset.
 static VISION: Mutex<Option<String>> = Mutex::new(None);
 pub fn vision_setting() -> String {
     VISION
@@ -68,7 +124,7 @@ pub fn vision_setting() -> String {
         .unwrap_or_else(|| {
             let name = std::env::var("JARVIS_DIVE_MODEL").unwrap_or_default();
             if name.trim().is_empty() {
-                return String::new();
+                return stored().vision;
             }
             format!(
                 "{}/{}",
@@ -126,6 +182,17 @@ fn local(text: &str) -> Option<Result<Job, String>> {
         return None;
     }
     if let Some(task) = pilot::request(text) {
+        // Explicit agent requests can also use deterministic navigation
+        // without loading a model or sending window content anywhere.
+        if task.mode == pilot::Mode::Background
+            && text
+                .to_lowercase()
+                .split(|c: char| !c.is_alphabetic())
+                .any(|w| w == "агент" || w == "агента")
+            && let Some(Ok(plan)) = drive::parse(&task.goal)
+        {
+            return Some(Ok(Job::Regular(plan)));
+        }
         return Some(if task.goal.is_empty() {
             Err("Назовите задачу для выбранного окна.".into())
         } else {
@@ -153,10 +220,31 @@ pub fn start(
     events: EventTx,
     model: llm::SharedLlm,
 ) -> Option<JoinHandle<()>> {
+    start_inner(text, audio, events, model, None)
+}
+pub(crate) fn start_in_sequence(
+    text: &str,
+    audio: Sender<AudioMessage>,
+    events: EventTx,
+    model: llm::SharedLlm,
+    token: Arc<AtomicBool>,
+) -> Option<JoinHandle<()>> {
+    start_inner(text, audio, events, model, Some(token))
+}
+fn start_inner(
+    text: &str,
+    audio: Sender<AudioMessage>,
+    events: EventTx,
+    model: llm::SharedLlm,
+    parent: Option<Arc<AtomicBool>>,
+) -> Option<JoinHandle<()>> {
     let parsed = local(text)?;
     // A previous local model turn must not dispatch another input while Dive is running.
-    llm::cancel_all();
-    let token = Arc::new(AtomicBool::new(false));
+    let independent = parent.is_none();
+    if independent {
+        llm::cancel_all();
+    }
+    let token = parent.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
     let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(old) = active.replace(token.clone()) {
         old.store(true, Ordering::Release)
@@ -167,67 +255,74 @@ pub fn start(
         tool: "dive".into(),
         summary: "Управление интерфейсом".into(),
     });
-    Some(std::thread::Builder::new().name("Jarvis Dive".into()).spawn(move || {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _owner = EXCLUSIVE.lock().unwrap_or_else(|e| e.into_inner());
-            if token.load(Ordering::Acquire) {
-                return Err("Остановлено.".into());
-            }
-            *HUD.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            match parsed? {
-                Job::Regular(plan) => execute(&plan, &token, &events),
-                #[cfg(any(windows, target_os = "macos"))]
-                Job::Live(task) => live::run(&task, model, token.clone(), &events),
-                #[cfg(not(any(windows, target_os = "macos")))]
-                Job::Live(_) => {
-                    let _ = model;
-                    Err("Live доступен в macOS и Windows.".into())
+    Some(
+        std::thread::Builder::new()
+            .name("Jarvis Dive".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _owner = EXCLUSIVE.lock().unwrap_or_else(|e| e.into_inner());
+                    if token.load(Ordering::Acquire) {
+                        return Err("Остановлено.".into());
+                    }
+                    *HUD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    match parsed? {
+                        Job::Regular(plan) => execute(&plan, &token, &events),
+                        #[cfg(any(windows, target_os = "macos"))]
+                        Job::Live(task) => live::run(&task, model, token.clone(), &events),
+                        #[cfg(not(any(windows, target_os = "macos")))]
+                        Job::Live(_) => {
+                            let _ = model;
+                            Err("Live доступен в macOS и Windows.".into())
+                        }
+                    }
+                }))
+                .unwrap_or_else(|_| Err("Управление прервалось. Проверьте активное окно.".into()));
+                llm::unregister_cancel(key);
+                let mut slot = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+                let current = slot.as_ref().is_some_and(|v| Arc::ptr_eq(v, &token));
+                if current {
+                    if let Some(mut hud) = hud().filter(|h| !h.finished) {
+                        hud.cue.point = None;
+                        hud.cue.line = if token.load(Ordering::Acquire) {
+                            "Остановлено"
+                        } else if result.is_ok() {
+                            "Готово"
+                        } else {
+                            "Нужна проверка"
+                        }
+                        .into();
+                        publish(&hud.cue, hud.frames, true, hud.quick)
+                    }
+                    *slot = None
                 }
-            }
-        }))
-        .unwrap_or_else(|_| Err("Управление прервалось. Проверьте активное окно.".into()));
-        llm::unregister_cancel(key);
-        let mut slot = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-        let current = slot.as_ref().is_some_and(|v| Arc::ptr_eq(v, &token));
-        if current {
-            if let Some(mut hud) = hud().filter(|h| !h.finished) {
-                hud.cue.point = None;
-                hud.cue.line = if token.load(Ordering::Acquire) {
-                    "Остановлено"
-                } else if result.is_ok() {
-                    "Готово"
-                } else {
-                    "Нужна проверка"
+                drop(slot);
+                if current && !token.load(Ordering::Acquire) {
+                    let ok = result.is_ok();
+                    let summary = result.unwrap_or_else(|err| err);
+                    let _ = events.send(JarvisEvent::UiAction {
+                        action: "dive_finished".into(),
+                        target: Some(summary.clone()),
+                    });
+                    let _ = events.send(JarvisEvent::ActionResult {
+                        ok,
+                        summary: summary.clone(),
+                    });
+                    llm::speak(&audio, &events, &summary);
+                } else if current {
+                    let _ = events.send(JarvisEvent::UiAction {
+                        action: "dive_finished".into(),
+                        target: Some("Управление остановлено".into()),
+                    });
+                    let _ = events.send(JarvisEvent::LlmDone {
+                        text: String::new(),
+                    });
                 }
-                .into();
-                publish(&hud.cue, hud.frames, true, hud.quick)
-            }
-            *slot = None
-        }
-        drop(slot);
-        if current && !token.load(Ordering::Acquire) {
-            let ok = result.is_ok();
-            let summary = result.unwrap_or_else(|err| err);
-            let _ = events.send(JarvisEvent::UiAction {
-                action: "dive_finished".into(),
-                target: Some(summary.clone()),
-            });
-            let _ = events.send(JarvisEvent::ActionResult {
-                ok,
-                summary: summary.clone(),
-            });
-            llm::speak(&audio, &events, &summary);
-        } else if current {
-            let _ = events.send(JarvisEvent::UiAction {
-                action: "dive_finished".into(),
-                target: Some("Управление остановлено".into()),
-            });
-            let _ = events.send(JarvisEvent::LlmDone {
-                text: String::new(),
-            });
-        }
-        llm::ask_done();
-    }).expect("Jarvis Dive worker"))
+                if independent {
+                    llm::ask_done();
+                }
+            })
+            .expect("Jarvis Dive worker"),
+    )
 }
 #[cfg(any(target_os = "macos", windows))]
 fn execute(plan: &Plan, token: &AtomicBool, events: &EventTx) -> Result<String, String> {
@@ -372,4 +467,36 @@ pub(crate) fn browser_tool(call: &crate::tools::ToolCall) -> Option<crate::tools
         Ok(text) => Out::ok(text),
         Err(e) => Out::fail(e),
     })
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn native_tool(call: &crate::tools::ToolCall) -> crate::tools::ToolOutcome {
+    use crate::tools::{ToolCall as T, ToolOutcome as Out};
+    let (app, window, name, text) = match call {
+        T::UiClick {
+            app, window, name, ..
+        } => (app, window, name, None),
+        T::UiType {
+            app,
+            window,
+            name,
+            text,
+            submit: false,
+        } => (app, window, name, Some(text.as_str())),
+        T::UiType { .. } => return Out::fail("В этом приложении используйте поиск без Enter."),
+        _ => return Out::fail("Неизвестный шаг."),
+    };
+    let Ok(_lock) = EXCLUSIVE.try_lock() else {
+        return Out::fail("Уже выполняется другая команда Dive.");
+    };
+    let token = Arc::new(AtomicBool::new(false));
+    let id = llm::register_cancel(token.clone());
+    let outcome = pilot::named_native(app.as_deref(), window.as_deref(), name, text, || {
+        token.load(Ordering::Acquire) || crate::agent::auto::is_cancelled()
+    });
+    llm::unregister_cancel(id);
+    match outcome {
+        Ok(s) => Out::ok(s),
+        Err(e) => Out::fail(e),
+    }
 }

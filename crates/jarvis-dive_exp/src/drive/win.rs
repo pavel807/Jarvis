@@ -318,6 +318,7 @@ impl Desktop for Native {
 use super::pilot::{Action, Op, Rect as Area};
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsIconic};
 pub struct Bound {
+    pub(super) process: String,
     native: Native,
     window: Window,
     root: IUIAutomationElement,
@@ -335,6 +336,7 @@ impl Bound {
                 .ElementFromHandle(HWND(window.id as *mut _))
                 .map_err(|e| e.to_string())?;
             Ok(Self {
+                process: name,
                 window,
                 root,
                 native: Native {

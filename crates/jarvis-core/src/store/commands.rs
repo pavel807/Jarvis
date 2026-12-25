@@ -406,7 +406,7 @@ pub fn is_silence_request(text: &str) -> bool {
     }
     SILENCE_PHRASES
         .iter()
-        .any(|phrase| cleaned == *phrase || cleaned.starts_with(&format!("{phrase} ")))
+        .any(|phrase| cleaned == *phrase || cleaned.strip_suffix(" пожалуйста") == Some(*phrase))
 }
 /// Глаголы открытия/запуска. Проверяется только первое слово фразы — так же,
 /// как [`STOP_VERBS`] решает направление в perform.
@@ -545,7 +545,18 @@ pub fn execute_command(
 ) -> bool {
     let action_type = cmd.action_type.trim();
     let action_value = cmd.action_value.trim();
-
+    use crate::tools::policy;
+    let refused = || {
+        crate::llm::speak(audio_tx, events, policy::PROTECTED);
+        false
+    };
+    if (action_type == "app" && !policy::app_name(action_value))
+        || (matches!(action_type, "url" | "search")
+            && !action_value.starts_with("https://")
+            && !action_value.starts_with("http://"))
+    {
+        return refused();
+    }
     match action_type {
         "url" => match open::that(action_value) {
             Ok(_) => true,
@@ -568,6 +579,9 @@ pub fn execute_command(
                 std::path::PathBuf::from(expanded)
             } else {
                 paths::resolve_data_path(&expanded)
+            };
+            let Some(target) = policy::document(&target) else {
+                return refused();
             };
             match open::that(&target) {
                 Ok(_) => true,
@@ -738,31 +752,8 @@ pub fn execute_command(
         "exit" => {
             std::process::exit(0);
         }
-        "stop" => {
-            if !action_value.is_empty() {
-                // Исторически тип `stop` хранит скрипты: на macOS это
-                // AppleScript, на других ОС — команда своей оболочки
-                // (spawn_script сам решает по ОС).
-                return crate::platform::shell::spawn_script(action_value);
-            }
-            true
-        }
-
-        "command" => {
-            // Раньше результат spawn игнорировался — команда «всегда
-            // успешна». Теперь ошибка запуска доходит до пользователя.
-            if crate::platform::shell::spawn(action_value) {
-                true
-            } else {
-                let msg = format!("Не удалось запустить: {action_value}");
-                eprintln!("⚠️ {msg}");
-                let _ = events.send(JarvisEvent::Error {
-                    message: msg.clone(),
-                });
-                let _ = audio_tx.send(AudioMessage::SynthesizeAndPlay(msg));
-                false
-            }
-        }
+        "stop" if action_value.is_empty() => true,
+        "command" | "stop" => refused(),
 
         _ => {
             let msg = format!("Неизвестный тип команды: {}", action_type);
@@ -955,6 +946,9 @@ pub fn run_command_from(
             enc_args.insert("query".to_string(), encoded.clone());
             let mut target = substitute_params(cmd.action_value.trim(), &enc_args);
             target = target.replace("{}", &encoded);
+            if !target.starts_with("https://") && !target.starts_with("http://") {
+                return ToolOutcome::fail(crate::tools::policy::PROTECTED);
+            }
             match open::that(&target) {
                 Ok(_) => ToolOutcome::ok(format!("Ищу «{query}» в браузере")),
                 Err(e) => ToolOutcome::fail(format!("Поиск не открылся: {e}")),
@@ -986,15 +980,7 @@ pub fn run_command_from(
                 Err(e) => ToolOutcome::fail(format!("Поиск не удался: {e}")),
             }
         }
-        "command" | "stop" if !action_value.is_empty() => {
-            // Параметры экранируются: значения приходят от модели, а модель
-            // берёт текст из веба (HI-1). Команда идёт через общий
-            // исполнитель: опасные команды блокируются теми же правилами,
-            // что и у модели (CR-1).
-            let cmd = substitute_params_quoted(cmd.action_value.trim(), args);
-            crate::io::shell::execute_user_shell(&cmd)
-        }
-        "exit" => std::process::exit(0),
+        "command" | "stop" | "exit" => ToolOutcome::fail(crate::tools::policy::PROTECTED),
         other => ToolOutcome::fail(format!(
             "Неизвестный тип действия «{other}» у команды {}",
             cmd.name
@@ -1025,7 +1011,7 @@ pub fn prompt_catalog_from(cfg: &CommandsConfig) -> String {
         // Стоп и выход из работы движок выполняет сам (детерминированно, без
         // модели), а run_command их всё равно не умеет: в каталоге они были бы
         // шумом и тратой префилла.
-        if matches!(cmd.action_type.trim(), "stop" | "exit") {
+        if matches!(cmd.action_type.trim(), "stop" | "exit" | "command") {
             continue;
         }
         let mut params = placeholders_of(&cmd.action_value);

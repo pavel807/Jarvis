@@ -2,6 +2,7 @@
 //! The native adapter owns all OS handles and rechecks the hit target at dispatch.
 mod intent;
 pub mod pilot;
+pub mod protect;
 pub use intent::parse;
 use intent::{clean, restricted, same_site};
 use std::time::{Duration, Instant};
@@ -65,9 +66,25 @@ impl Node {
     pub fn searchable(&self) -> bool {
         let title = clean(&self.name);
         self.field()
-            && !title.contains("address")
+            && !protect::file_action(&title)
+            && ![
+                "парол",
+                "password",
+                "passcode",
+                "one-time code",
+                "код подтверждения",
+                "otp",
+                "cvv",
+                "billing",
+                "address",
+                "omnibox",
+                "url bar",
+            ]
+            .iter()
+            .any(|k| title.contains(k))
             && !title.contains("адрес")
             && (self.role == Role::Search
+                || protect::search_label(&title)
                 || title.split(|c: char| !c.is_alphanumeric()).any(|q| {
                     matches!(
                         q,
@@ -157,7 +174,9 @@ fn named<'a>(screen: &'a Screen, names: &[&str], web: bool) -> Result<Option<&'a
         let candidates = screen.nodes.iter().filter(|n| {
             (!web || n.web)
                 && matches!(n.role, Role::Link | Role::Button | Role::Tab | Role::Row)
-                && clean(&n.name) == target
+                && clean(&n.name).trim_end_matches('…').trim_end()
+                    == target.trim_end_matches('…').trim_end()
+                && !target.trim_matches('…').is_empty()
         });
         if let Some(n) = one(candidates)? {
             return Ok(Some(n));
@@ -284,8 +303,18 @@ impl<D: Desktop> Runner<'_, D> {
     }
     fn act(&mut self, s: &Screen, a: Input<'_>) -> Result<()> {
         self.guard()?;
+        if let Input::Click(node) = &a {
+            if protect::file_action(&node.name)
+                || (node.role == Role::Link && protect::file_action(&node.value))
+            {
+                return Err(protect::PROTECTED.into());
+            }
+        }
+        let polls_value = matches!(a, Input::Replace(..));
         self.os.send(s, a)?;
-        self.os.wait();
+        if !polls_value {
+            self.os.wait();
+        }
         self.guard()
     }
     fn click(&mut self, s: &Screen, node: &Node) -> Result<()> {
@@ -360,7 +389,9 @@ impl<D: Desktop> Runner<'_, D> {
     }
     fn fill(&mut self, q: &str, web: bool) -> Result<Screen> {
         let (s, n) = self.find_search(web)?;
-        self.click(&s, &n)?;
+        if !n.focused {
+            self.click(&s, &n)?;
+        }
         let mut typed = false;
         for _ in 0..20 {
             let current = self.observe()?;
@@ -591,7 +622,8 @@ impl Screen {
 #[cfg(any(windows, target_os = "macos"))]
 fn check_process(pid: u32, name: &str) -> Result<()> {
     let target = name.to_ascii_lowercase();
-    if pid == std::process::id()
+    if protect::process_blocked(name)
+        || pid == std::process::id()
         || [
             "terminal",
             "iterm",

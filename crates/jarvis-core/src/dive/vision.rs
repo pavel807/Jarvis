@@ -29,10 +29,10 @@ pub fn ask(
         .proxy(None)
         .max_redirects(0)
         .timeout_connect(Some(Duration::from_secs(2)))
-        .timeout_global(Some(Duration::from_secs(32)))
+        .timeout_global(Some(Duration::from_secs(112)))
         .build()
         .new_agent();
-    let body = serde_json::json!({"model":model,"temperature":0.0,"stream":false,"max_tokens":128,
+    let body = serde_json::json!({"model":model,"temperature":0.0,"stream":false,"max_tokens":1024,
  "messages":[{"role":"system","content":system},{"role":"user","content":[{"type":"text","text":context},{"type":"image_url","image_url":{"url":format!("data:image/png;base64,{image}")}}]}]});
     let mut response=client.post(format!("http://127.0.0.1:{port}/v1/chat/completions")).header("Content-Type","application/json").send(body.to_string().as_bytes())
  .map_err(|_|format!("Нет ответа локальной модели на порту {port}. Проверьте поддержку изображений и имя модели."))?;
@@ -47,10 +47,23 @@ pub fn ask(
         .map_err(|_| "Некорректный ответ модели.")?;
     let json: serde_json::Value =
         serde_json::from_str(&raw).map_err(|_| "Сервер вернул не JSON.")?;
-    json.pointer("/choices/0/message/content")
+    decode_answer(&json)
+}
+
+fn decode_answer(json: &serde_json::Value) -> Result<String, String> {
+    use crate::llm::final_answer;
+    if json.get("error").is_some_and(|v| !v.is_null()) {
+        return Err("Ошибка модели зрения.".into());
+    }
+    // A non-streaming response can omit finish_reason. A present null
+    // reason means that the generation is still in progress.
+    let reason = json.pointer("/choices/0/finish_reason");
+    final_answer::check_end(reason.and_then(|v| v.as_str()), reason.is_none())?;
+    let raw = json
+        .pointer("/choices/0/message/content")
         .and_then(|v| v.as_str())
-        .map(str::to_owned)
-        .ok_or("Пустой ответ модели.".into())
+        .ok_or("Пустой ответ модели.")?;
+    final_answer::visible(raw).map_err(str::to_owned)
 }
 
 #[cfg(test)]
@@ -59,6 +72,15 @@ mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
 
+    #[test]
+    fn ignore_thoughts_and_reject_truncated_actions() {
+        let mut msg = serde_json::json!({"choices":[{"finish_reason":"stop","message":{"content":"<think>press 1</think>press 2"}}]});
+        assert_eq!(decode_answer(&msg).unwrap(), "press 2");
+        for value in [serde_json::json!("length"), serde_json::Value::Null] {
+            msg["choices"][0]["finish_reason"] = value;
+            assert!(decode_answer(&msg).is_err());
+        }
+    }
     #[test]
     fn wrong_dimensions_never_encode() {
         assert!(encode(&[], 1, 1).is_err());

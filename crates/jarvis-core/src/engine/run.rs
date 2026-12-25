@@ -391,7 +391,11 @@ pub fn handle_task_confirmation(
 /// а модели уходит короткая инструкция «продолжи». Так она продолжает с
 /// нужного места и не начинает тему заново. Если возвращаться не к чему,
 /// честно говорим об этом, а не выдумываем продолжение.
-pub fn resume_topic(spoken: &str, h: &EngineHandles) -> Outcome {
+pub fn resume_topic(
+    spoken: &str,
+    h: &EngineHandles,
+    turn: Arc<std::sync::atomic::AtomicBool>,
+) -> Outcome {
     let resume = topic::resume();
 
     let Some(resume) = resume else {
@@ -437,7 +441,7 @@ pub fn resume_topic(spoken: &str, h: &EngineHandles) -> Outcome {
         Arc::clone(&h.llm_history),
         h.audio_tx.clone(),
         h.events.clone(),
-        Arc::clone(&h.llm_cancel),
+        Arc::clone(&turn),
     );
 
     Outcome::Followup
@@ -457,6 +461,8 @@ pub fn voice_branch(h: &EngineHandles) -> (Arc<Mutex<Vec<ChatTurn>>>, usize) {
             let tail: Vec<ChatTurn> = shared.iter().rev().take(6).rev().cloned().collect();
             *v = tail;
         }
+        let excess = v.len().saturating_sub(llm::MAX_HISTORY_ENTRIES - 1);
+        v.drain(..excess);
         v.len()
     };
     (voice, from)
@@ -485,6 +491,8 @@ pub fn mirror_voice_turns(
 }
 
 pub fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> Outcome {
+    llm::cancel_all();
+    let turn = crate::core::batch::new_voice_token();
     h.llm_cancel.store(false, Ordering::SeqCst);
     // Номер обращения: фоновый веб-поиск проверит его перед озвучкой.
     let req_id = llm::new_request();
@@ -500,8 +508,25 @@ pub fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> O
         | crate::core::choice::ChoiceResolution::NotPending => {}
     }
 
+    if let Some(quiet) = crate::core::batch::dispatch(
+        text,
+        h.llm.clone(),
+        h.llm_history.clone(),
+        h.audio_tx.clone(),
+        h.events.clone(),
+        h.stop_audio_flag.clone(),
+    ) {
+        crate::net::messaging::clear();
+        return if quiet {
+            Outcome::Wake
+        } else {
+            Outcome::Followup
+        };
+    }
     // A fresh local navigation request cannot become the body of a pending message.
-    if let Some(_worker) = crate::dive::start(text, h.audio_tx.clone(), h.events.clone(),h.llm.clone()) {
+    if let Some(_worker) =
+        crate::dive::start(text, h.audio_tx.clone(), h.events.clone(), h.llm.clone())
+    {
         crate::net::messaging::clear();
         return Outcome::Followup;
     }
@@ -644,7 +669,7 @@ pub fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> O
     }
 
     if let Some(spoken) = text::extract_topic_resume(text) {
-        return resume_topic(&spoken, h);
+        return resume_topic(&spoken, h, turn);
     }
 
     // Имя ассистента: из настроек — «кто ты» отвечает настроенным именем.
@@ -713,7 +738,7 @@ pub fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> O
                 &h.audio_tx,
                 &h.events,
                 &h.llm,
-                Arc::clone(&h.llm_cancel),
+                Arc::clone(&turn),
                 Arc::clone(&h.llm_history),
                 &err_path,
             );
@@ -738,7 +763,7 @@ pub fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> O
         let audio_tx = h.audio_tx.clone();
         let events = h.events.clone();
         let llm = Arc::clone(&h.llm);
-        let llm_cancel = Arc::clone(&h.llm_cancel);
+        let llm_cancel = Arc::clone(&turn);
         let llm_history = Arc::clone(&h.llm_history);
         let err_path_for_thread = err_path.clone();
         let success_template = global_cfg.reply_success.clone();
@@ -817,7 +842,7 @@ pub fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> O
         // Мусор STT («юч», обрывок слова) в LLM не гоняем: ответ по шуму
         // гарантированно бесполезен. Окно слушания остаётся открытым —
         // фразу можно повторить.
-        if prompt.chars().filter(|c| c.is_alphanumeric()).count() < 3 {
+        if !prompt.chars().any(|c| c.is_alphanumeric()) {
             println!("🔇 Слишком короткий ввод, пропускаю: \"{prompt}\"");
             return Outcome::Followup;
         }
@@ -856,10 +881,14 @@ pub fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> O
             let llm = Arc::clone(&h.llm);
             let (voice, from) = voice_branch(h);
             let shared = Arc::clone(&h.llm_history);
-            let cancel = Arc::clone(&h.llm_cancel);
+            let cancel = Arc::clone(&turn);
 
             std::thread::spawn(move || {
-                match crate::net::telegram_channels::gather(&question) {
+                let found = crate::net::telegram_channels::gather(&question);
+                if !llm::is_current_request(req_id) || cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                match found {
                     Some(ctx) => {
                         println!(
                             "📰 Каналов: {}, постов: {}",
@@ -868,7 +897,7 @@ pub fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> O
                         );
                         let channel_prompt =
                             crate::net::telegram_channels::build_prompt(&question, &ctx);
-                        crate::agent::agent_loop::ask(
+                        if let Some(job) = crate::agent::agent_loop::ask(
                             llm,
                             llm::CHANNEL_SYSTEM_PROMPT,
                             channel_prompt,
@@ -876,7 +905,9 @@ pub fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> O
                             audio_tx,
                             events,
                             cancel,
-                        );
+                        ) {
+                            let _ = job.join();
+                        }
                     }
                     None => {
                         println!("📰 Каналы не нашлись — честный ответ");
@@ -890,7 +921,9 @@ pub fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> O
                 // Ответ voice-ветки показываем в общем буфере: интерфейс
                 // должен видеть диалог, даже если голосовая ветка будет
                 // очищена при следующем пробуждении.
-                mirror_voice_turns(&voice, &shared, from);
+                if llm::is_current_request(req_id) {
+                    mirror_voice_turns(&voice, &shared, from);
+                }
             });
 
             return Outcome::Followup;
@@ -966,7 +999,7 @@ pub fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> O
         {
             let audio_tx = h.audio_tx.clone();
             let events = h.events.clone();
-            let cancel = Arc::clone(&h.llm_cancel);
+            let cancel = Arc::clone(&turn);
             println!("📖 Читаю: {target}");
             std::thread::spawn(move || {
                 if !llm::is_current_request(req_id) || cancel.load(Ordering::SeqCst) {
@@ -1021,7 +1054,7 @@ pub fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> O
             );
             let audio_tx = h.audio_tx.clone();
             let events = h.events.clone();
-            let llm_cancel = Arc::clone(&h.llm_cancel);
+            let llm_cancel = Arc::clone(&turn);
             let req = req_id;
             std::thread::spawn(move || {
                 let target = city.unwrap_or(default_city);
@@ -1052,7 +1085,7 @@ pub fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> O
             let llm = Arc::clone(&h.llm);
             let (voice, from) = voice_branch(h);
             let shared = Arc::clone(&h.llm_history);
-            let cancel = Arc::clone(&h.llm_cancel);
+            let cancel = Arc::clone(&turn);
             // Исходный вопрос уходит в промпт отдельно от поискового
             // запроса: запрос — ключевые слова, вопрос — то, на что надо
             // ответить. Раньше модель видела только запрос и отвечала на
@@ -1073,7 +1106,7 @@ pub fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> O
                             &query, &question, &hits,
                         ) {
                             Some(web_prompt) => {
-                                crate::agent::agent_loop::ask(
+                                if let Some(job) = crate::agent::agent_loop::ask(
                                     llm,
                                     llm::WEB_SYSTEM_PROMPT,
                                     web_prompt,
@@ -1081,7 +1114,9 @@ pub fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> O
                                     audio_tx,
                                     events,
                                     cancel,
-                                );
+                                ) {
+                                    let _ = job.join();
+                                }
                             }
                             None => {
                                 // Пустая выдача (анти-бот заглушка, блокировка).
@@ -1097,7 +1132,7 @@ pub fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> O
                                     llm::speak(&audio_tx, &events, "Не нашёл ответа в интернете.");
                                 } else {
                                     println!("🌐 Выдача пуста — отвечаю из своих знаний");
-                                    crate::agent::agent_loop::ask(
+                                    if let Some(job) = crate::agent::agent_loop::ask(
                                         llm,
                                         llm::CHAT_SYSTEM_PROMPT,
                                         question,
@@ -1105,7 +1140,9 @@ pub fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> O
                                         audio_tx,
                                         events,
                                         cancel,
-                                    );
+                                    ) {
+                                        let _ = job.join();
+                                    }
                                 }
                             }
                         }
@@ -1121,7 +1158,7 @@ pub fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> O
                                 );
                             } else {
                                 println!("🌐 Поиск не удался — отвечаю из своих знаний");
-                                crate::agent::agent_loop::ask(
+                                if let Some(job) = crate::agent::agent_loop::ask(
                                     llm,
                                     llm::CHAT_SYSTEM_PROMPT,
                                     question,
@@ -1129,7 +1166,9 @@ pub fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> O
                                     audio_tx,
                                     events,
                                     cancel,
-                                );
+                                ) {
+                                    let _ = job.join();
+                                }
                             }
                         }
                     }
@@ -1137,7 +1176,9 @@ pub fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> O
                 // Ответ voice-ветки показываем в общем буфере: интерфейс
                 // должен видеть диалог, даже если голосовая ветка будет
                 // очищена при следующем пробуждении.
-                mirror_voice_turns(&voice, &shared, from);
+                if llm::is_current_request(req_id) {
+                    mirror_voice_turns(&voice, &shared, from);
+                }
             });
 
             return Outcome::Followup;
@@ -1166,16 +1207,24 @@ pub fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> O
         // Голос работает со своей веткой истории: её очистка при
         // пробуждении не задевает транскрипт интерфейса.
         let (voice, from) = voice_branch(h);
-        crate::agent::agent_loop::ask(
+        let job = crate::agent::agent_loop::ask(
             Arc::clone(&h.llm),
             llm::CHAT_SYSTEM_PROMPT,
             llm_prompt,
             Arc::clone(&voice),
             h.audio_tx.clone(),
             h.events.clone(),
-            Arc::clone(&h.llm_cancel),
+            Arc::clone(&turn),
         );
-        mirror_voice_turns(&voice, &h.llm_history, from);
+        let shared = h.llm_history.clone();
+        std::thread::spawn(move || {
+            if let Some(job) = job {
+                let _ = job.join();
+            }
+            if llm::is_current_request(req_id) && !turn.load(Ordering::Acquire) {
+                mirror_voice_turns(&voice, &shared, from);
+            }
+        });
     } else {
         println!("❓ Команда не найдена: \"{}\"", text);
         let _ = h.events.send(JarvisEvent::CommandNotFound {

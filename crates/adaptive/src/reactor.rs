@@ -23,6 +23,15 @@ pub fn core(d: f32, frame: Frame, main: Hsla, detail: Hsla) -> impl IntoElement 
     let power =
         (0.16 + 0.11 * frame.pulse + 0.42 * frame.level + 0.10 * frame.hover + 0.14 * frame.beat)
             * (1. - 0.78 * frame.sleep);
+    // Continuous with the drive's phase wrap. Never animate the housing or
+    // change the parent footprint. The iris contracts before the rim lights.
+    let wake = 1. - frame.ignition;
+    let ease = |v: f32| v * v * (3. - 2. * v);
+    let awake = ease(wake) * (1. - frame.sleep * 0.9);
+    let breath = (frame.phase * 1.5).sin() * awake;
+    let squeeze = (0.012 * breath + 0.016 * frame.level + 0.008 * frame.hover) * awake
+        - 0.032 * frame.ignition;
+    let glide = frame.phase + 0.13 * (frame.phase * 2.).sin() + 0.25 * frame.hover;
     let white = Hsla::white();
     let hot = main.blend(white.opacity(0.65));
     let dark: Hsla = rgb(0x02050a).into();
@@ -46,34 +55,51 @@ pub fn core(d: f32, frame: Frame, main: Hsla, detail: Hsla) -> impl IntoElement 
                 let a = TAU * (i as f32 + 0.5) / 12.;
                 let wave = 0.5 + 0.5 * (2. * a - frame.phase * 2.).cos();
                 let tint = main.blend(detail.opacity(0.56 * wave));
-                // Clockwise start-up sequence. Segment positions stay fixed.
+                // Staggered travel within the existing twelve apertures.
                 let start = (i + 3) % 12;
-                let lit = ((1. - frame.ignition) * 15. - start as f32).clamp(0., 1.);
+                let lit = ease((wake * 15. - start as f32).clamp(0., 1.));
+                let shift = 0.034 * (1. - lit)
+                    + awake * (wave - 0.5) * (0.012 + 0.016 * frame.voice)
+                    + squeeze * 0.21;
+                let twist = (3. * a - glide * 2.).sin() * (0.012 + 0.018 * frame.compute) * awake;
+                let sweep = 0.45 + 0.086 * lit;
                 arc(
-                    0.71,
-                    a - 0.268,
-                    0.536,
+                    0.71 + shift,
+                    a + twist - sweep * 0.5,
+                    sweep,
                     0.26,
                     tint.opacity((0.56 + 0.33 * wave) * lit),
                 );
                 arc(
-                    0.71,
-                    a - 0.268,
-                    0.536,
-                    0.087,
+                    0.71 + shift,
+                    a + twist - sweep * 0.5,
+                    sweep,
+                    0.082 + 0.018 * wave + 0.014 * frame.beat,
                     hot.opacity(power * 0.66 * lit),
                 );
                 if d > 96. {
-                    arc(0.705, a - 0.26, 0.52, 0.009, white.opacity(0.65 * lit));
-                    arc(0.626, a - 0.26, 0.52, 0.018, hot.opacity(0.52 * lit));
+                    arc(
+                        0.705 + shift,
+                        a + twist - 0.26,
+                        0.52,
+                        0.009,
+                        white.opacity(0.65 * lit),
+                    );
+                    arc(
+                        0.626 + shift,
+                        a + twist - 0.26,
+                        0.52,
+                        0.018,
+                        hot.opacity(0.52 * lit),
+                    );
                 }
             }
-            arc(0.355, 0., TAU, 0.142, main.opacity(0.37));
+            arc(0.355 + squeeze * 0.38, 0., TAU, 0.142, main.opacity(0.37));
             for n in 0..3 {
-                let a = n as f32 * TAU / 3. + frame.phase;
+                let a = n as f32 * TAU / 3. + glide;
                 for k in 0..5 {
                     arc(
-                        0.355,
+                        0.355 + squeeze * 0.38,
                         a - 0.19 * k as f32,
                         0.19,
                         0.143,
@@ -81,16 +107,23 @@ pub fn core(d: f32, frame: Frame, main: Hsla, detail: Hsla) -> impl IntoElement 
                     );
                 }
             }
-            arc(0.25, 0., TAU, 0.045, hot);
-            arc(0.155, 0., TAU, 0.155, main);
-            arc(0.105, 0., TAU, 0.163, hot.opacity(0.5 + power * 0.48));
+            arc(0.25 + squeeze, 0., TAU, 0.045, hot);
+            arc(0.155 + squeeze * 0.5, 0., TAU, 0.155, main);
+            arc(
+                0.105 + squeeze * 0.4,
+                0.,
+                TAU,
+                0.163,
+                hot.opacity(0.5 + power * 0.48),
+            );
         },
     )
     .absolute()
     .top_0()
     .left_0()
     .size(px(d));
-    let lens_scale = 0.165 + 0.027 * power + 0.014 * frame.beat - 0.032 * frame.sleep;
+    let lens_scale =
+        0.165 + squeeze * 0.52 + 0.027 * power + 0.014 * frame.beat - 0.032 * frame.sleep;
     let lens = div()
         .absolute()
         .size(px(d * lens_scale))
@@ -126,7 +159,7 @@ pub fn core(d: f32, frame: Frame, main: Hsla, detail: Hsla) -> impl IntoElement 
                 }
             };
             let light = (1. - frame.ignition) * (1. - frame.sleep * 0.9);
-            let phase = frame.phase;
+            let phase = glide;
             // Orbiting edge glints, two counter-rotating tracks and a proximity highlight.
             for i in 0..3 {
                 let a = phase + i as f32 * TAU / 3.;
@@ -141,7 +174,7 @@ pub fn core(d: f32, frame: Frame, main: Hsla, detail: Hsla) -> impl IntoElement 
                 line(
                     0.463,
                     0.463,
-                    -a,
+                    -a + 0.12 * breath,
                     0.15 + frame.compute * 0.84,
                     0.017,
                     detail.opacity(light * (0.33 + 0.5 * frame.compute)),
@@ -149,7 +182,7 @@ pub fn core(d: f32, frame: Frame, main: Hsla, detail: Hsla) -> impl IntoElement 
                 line(
                     0.51,
                     0.51,
-                    a * 2.,
+                    a * 2. - 0.15 * breath,
                     0.48,
                     0.012,
                     white.opacity(light * frame.compute * 0.8),
@@ -177,7 +210,14 @@ pub fn core(d: f32, frame: Frame, main: Hsla, detail: Hsla) -> impl IntoElement 
                 let f = 0.5 + 0.5 * (5. * a - 4. * phase).sin() * (3. * a + 2. * phase).cos();
                 let eq = energy * f * (0.058 + 0.03 * frame.voice);
                 let alpha = light * (0.10 + 0.75 * energy + 0.12 * frame.hover);
-                line(0.275, 0.284 + eq, a, 0., 0.011, hot.opacity(alpha));
+                line(
+                    0.275 + squeeze,
+                    0.284 + squeeze + eq,
+                    a - 0.05 * glide,
+                    0.,
+                    0.011,
+                    hot.opacity(alpha),
+                );
             }
             if frame.voice > 0.01 {
                 for i in 0..2 {

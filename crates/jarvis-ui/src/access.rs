@@ -125,6 +125,9 @@ pub(super) struct Setup {
     notice: Option<String>,
 }
 impl Setup {
+    pub(super) fn pending_start(&self) -> bool {
+        self.auto
+    }
     pub(super) fn refresh(&mut self) {
         self.begin(Job::Scan)
     }
@@ -251,7 +254,10 @@ impl Drop for Setup {
 
 impl JarvisView {
     pub(super) fn access_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.access.auto && self.intro.elapsed() > Duration::from_millis(550) {
+        if self.welcome {
+            return;
+        }
+        if self.access.auto {
             self.access.auto = false;
             self.reveal(Screen::Integrations, window, cx);
             self.access.begin(Job::All);
@@ -280,6 +286,42 @@ impl JarvisView {
            .child(div().text_sm().text_color(p.text_muted).whitespace_normal().child(
              if active{"Подтвердите запросы macOS по очереди. Любой из них можно отклонить."}
              else{"«Запросить» покажет запрос macOS, а «Включить» откроет нужный раздел настроек."}));
+        let ready = self
+            .access
+            .states
+            .iter()
+            .filter(|s| matches!(s, Status::Allowed | Status::TapOpened))
+            .count();
+        panel = panel
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_soft)
+                            .child(format!("Готово {ready} из 5")),
+                    )
+                    .child(
+                        div().h(px(4.)).rounded_full().bg(p.surface_inset).child(
+                            div()
+                                .rounded_full()
+                                .h_full()
+                                .bg(p.energy)
+                                .w(gpui::relative(ready as f32 / 5.)),
+                        ),
+                    ),
+            )
+            .when(!active, |p| {
+                p.child(
+                    Button::new("access-pick-model")
+                        .compact()
+                        .label("Выбрать провайдера и модель")
+                        .on_click(cx.listener(|v, _, w, cx| v.reveal(Screen::Settings, w, cx))),
+                )
+            });
         for k in STEPS {
             let state = self.access.states[k.index()];
             let waiting = self.access.current == Some(k);

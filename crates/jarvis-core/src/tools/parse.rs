@@ -18,6 +18,37 @@ use serde_json::Value;
 
 /// Разбирает ответ модели. Неизвестные/битые аргументы больше не приводят к
 /// молчаливому `None`: возвращается `Failed` с причиной.
+pub(crate) fn parse_final(text: &str) -> ToolParse {
+    let canon = crate::tools::tool_guard::canon_tags(text);
+    let s = strip_call_wrapper(canon.trim()).trim();
+    let invalid = || ToolParse::Failed("Нужен один законченный вызов без черновиков.".into());
+    if s.contains("<tool>") || s.contains("</tool>") {
+        let mut rest = s;
+        let mut first = None;
+        while !rest.is_empty() {
+            let Some(tail) = rest.strip_prefix("<tool>") else {
+                return invalid();
+            };
+            let Some((json, after)) = tail.split_once("</tool>") else {
+                return invalid();
+            };
+            let Ok(value) = serde_json::from_str::<Value>(json) else {
+                return invalid();
+            };
+            if !value.is_object() || first.as_ref().is_some_and(|p| p != &value) {
+                return invalid();
+            }
+            first = Some(value);
+            rest = after.trim_start();
+        }
+        return parse(s);
+    }
+    if s.starts_with('{') && serde_json::from_str::<Value>(s).is_err() {
+        return invalid();
+    }
+    parse_bare(s)
+}
+
 pub fn parse(text: &str) -> ToolParse {
     // Нативный формат Qwen `<tool_call>…</tool_call>` — тот же вызов.
     let canon = crate::tools::tool_guard::canon_tags(text);

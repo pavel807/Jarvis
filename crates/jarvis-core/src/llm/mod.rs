@@ -1,5 +1,5 @@
 //! Локальный LLM: диспетчер бэкендов + фоновая загрузка, потоковая генерация
-//! с озвучкой по предложениям и отменой.
+//! с выдачей только завершённого ответа и отменой.
 //!
 //! Два бэкенда за общим интерфейсом [`LlmEngine`]:
 //! - [`burn_backend`] — burn 0.22 (CubeCL + kernel fusion): Qwen3.5-0.8B,
@@ -22,6 +22,7 @@ pub mod burn_common;
 pub mod catalog;
 pub mod config;
 pub mod endpoints;
+pub(crate) mod final_answer;
 pub mod http;
 pub mod model_list;
 pub mod qwen35;
@@ -204,7 +205,7 @@ pub const UZU_CHAT_SYSTEM_PROMPT: &str = concat!(
     "Шутку или историю — сразу рассказывай. Ты не база данных: никаких «у меня нет в базе» ",
     "и никаких «могу придумать, если хотите» — просто рассказывай с первой фразы. ",
     "Умеешь открывать приложения и сайты, искать в интернете, ставить таймеры, ",
-    "работать с файлами, окнами и музыкой. Звонки, email, умный дом, покупки — не умеешь. ",
+    "читать и искать файлы, управлять окнами и музыкой. Изменять и удалять файлы нельзя. Звонки, email, умный дом, покупки — не умеешь. ",
     "Действие = один блок ",
     "<tool>{\"name\":\"имя_инструмента\",\"args\":{...}}</tool>; на вопросы tool не нужен."
 );
@@ -536,106 +537,109 @@ pub fn spawn_llm_loader(shared: &SharedLlm, events: &EventTx) {
     let shared = Arc::clone(shared);
     let events = events.clone();
 
-    std::thread::Builder::new().name("Jarvis LLM".into()).spawn(move || {
-        let generation = shared.generation.load(Ordering::SeqCst);
-        let _ = events.send(JarvisEvent::LlmStatus {
-            status: "loading".into(),
-        });
-
-        // Модель не скачана — штатное состояние, а не сбой: не пугаем
-        // ошибкой и не держим запросы в ожидании движка, которого не будет.
-        // Пользователь нажмёт «Скачать» в Настройках → Модели.
-        if !local_model_present() {
-            if shared.generation.load(Ordering::SeqCst) != generation {
-                return;
-            }
-            discard_engine(&shared);
-            shared.missing.store(true, Ordering::SeqCst);
-            shared.failed.store(false, Ordering::SeqCst);
-            shared.condvar.notify_all();
-            println!(
-                "ℹ️ Модель «{}» не скачана — загрузка отложена. Настройки → Модели → «Скачать»",
-                config::model_name()
-            );
+    std::thread::Builder::new()
+        .name("Jarvis LLM".into())
+        .spawn(move || {
+            let generation = shared.generation.load(Ordering::SeqCst);
             let _ = events.send(JarvisEvent::LlmStatus {
-                status: "missing".into(),
+                status: "loading".into(),
             });
-            return;
-        }
-        shared.missing.store(false, Ordering::SeqCst);
 
-        let loaded = LlmEngine::load(&crate::io::paths::models_dir(), &events);
-        if shared.generation.load(Ordering::SeqCst) != generation {
-            // Пока грузились, выбрали другой бэкенд/модель: этот движок
-            // устарел — не прогреваем и не записываем (загрузку запустил
-            // свежий поток).
-            println!("↩️ Загрузчик LLM устарел (сменился бэкенд/модель) — выхожу");
-            return;
-        }
-        match loaded {
-            Ok(mut engine) => {
-                // Прогрев Metal-шейдеров на коротком промпте.
-                let cancel = Arc::new(AtomicBool::new(false));
-                let warm_params = config::GenerationParams {
-                    temperature: 0.0,
-                    top_p: 1.0,
-                    max_tokens: 16,
-                    ..Default::default()
-                };
-                let started = std::time::Instant::now();
-                let _ = engine.generate_streaming_with_params(
-                    CHAT_SYSTEM_PROMPT,
-                    &[],
-                    "Привет",
-                    Some(warm_params),
-                    &cancel,
-                    |_| {},
-                    |_| {},
-                );
-                println!("🔥 LLM прогрета за {:.1?}", started.elapsed());
-
+            // Модель не скачана — штатное состояние, а не сбой: не пугаем
+            // ошибкой и не держим запросы в ожидании движка, которого не будет.
+            // Пользователь нажмёт «Скачать» в Настройках → Модели.
+            if !local_model_present() {
                 if shared.generation.load(Ordering::SeqCst) != generation {
-                    println!("↩️ Загрузчик LLM устарел после прогрева — выхожу");
                     return;
                 }
-                let info = BackendInfo {
-                    backend: config::backend(),
-                    preset: (config::backend() == "api")
-                        .then(config::api_preset)
-                        .unwrap_or_default(),
-                    model: if config::backend() == "api" {
-                        config::api_model()
-                    } else {
-                        config::model_name()
-                    },
-                };
-                *shared.active.lock().unwrap_or_else(|e| e.into_inner()) = Some(info);
-                let mut guard = shared.engine.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = Some(engine);
-                drop(guard);
-                // Готовность — отдельным флагом: читать его можно, не
-                // вставая в очередь за мьютекс движка (он занят всей
-                // генерацией).
-                shared.ready.store(true, Ordering::SeqCst);
-                shared.condvar.notify_all();
-                let _ = events.send(JarvisEvent::LlmStatus {
-                    status: "ready".into(),
-                });
-            }
-            Err(e) => {
-                eprintln!("❌ Ошибка загрузки LLM: {e:#}");
-                // Убираем прежний движок: после неудачной загрузки выбранного
-                // бэкенда ассистент обязан молчать с честной ошибкой, а не
-                // продолжать отвечать оставшейся в слоте старой моделью.
                 discard_engine(&shared);
-                shared.failed.store(true, Ordering::SeqCst);
+                shared.missing.store(true, Ordering::SeqCst);
+                shared.failed.store(false, Ordering::SeqCst);
                 shared.condvar.notify_all();
+                println!(
+                    "ℹ️ Модель «{}» не скачана — загрузка отложена. Настройки → Модели → «Скачать»",
+                    config::model_name()
+                );
                 let _ = events.send(JarvisEvent::LlmStatus {
-                    status: "failed".into(),
+                    status: "missing".into(),
                 });
+                return;
             }
-        }
-    }).expect("Jarvis LLM worker");
+            shared.missing.store(false, Ordering::SeqCst);
+
+            let loaded = LlmEngine::load(&crate::io::paths::models_dir(), &events);
+            if shared.generation.load(Ordering::SeqCst) != generation {
+                // Пока грузились, выбрали другой бэкенд/модель: этот движок
+                // устарел — не прогреваем и не записываем (загрузку запустил
+                // свежий поток).
+                println!("↩️ Загрузчик LLM устарел (сменился бэкенд/модель) — выхожу");
+                return;
+            }
+            match loaded {
+                Ok(mut engine) => {
+                    // Прогрев Metal-шейдеров на коротком промпте.
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let warm_params = config::GenerationParams {
+                        temperature: 0.0,
+                        top_p: 1.0,
+                        max_tokens: 16,
+                        ..Default::default()
+                    };
+                    let started = std::time::Instant::now();
+                    let _ = engine.generate_streaming_with_params(
+                        CHAT_SYSTEM_PROMPT,
+                        &[],
+                        "Привет",
+                        Some(warm_params),
+                        &cancel,
+                        |_| {},
+                        |_| {},
+                    );
+                    println!("🔥 LLM прогрета за {:.1?}", started.elapsed());
+
+                    if shared.generation.load(Ordering::SeqCst) != generation {
+                        println!("↩️ Загрузчик LLM устарел после прогрева — выхожу");
+                        return;
+                    }
+                    let info = BackendInfo {
+                        backend: config::backend(),
+                        preset: (config::backend() == "api")
+                            .then(config::api_preset)
+                            .unwrap_or_default(),
+                        model: if config::backend() == "api" {
+                            config::api_model()
+                        } else {
+                            config::model_name()
+                        },
+                    };
+                    *shared.active.lock().unwrap_or_else(|e| e.into_inner()) = Some(info);
+                    let mut guard = shared.engine.lock().unwrap_or_else(|e| e.into_inner());
+                    *guard = Some(engine);
+                    drop(guard);
+                    // Готовность — отдельным флагом: читать его можно, не
+                    // вставая в очередь за мьютекс движка (он занят всей
+                    // генерацией).
+                    shared.ready.store(true, Ordering::SeqCst);
+                    shared.condvar.notify_all();
+                    let _ = events.send(JarvisEvent::LlmStatus {
+                        status: "ready".into(),
+                    });
+                }
+                Err(e) => {
+                    eprintln!("❌ Ошибка загрузки LLM: {e:#}");
+                    // Убираем прежний движок: после неудачной загрузки выбранного
+                    // бэкенда ассистент обязан молчать с честной ошибкой, а не
+                    // продолжать отвечать оставшейся в слоте старой моделью.
+                    discard_engine(&shared);
+                    shared.failed.store(true, Ordering::SeqCst);
+                    shared.condvar.notify_all();
+                    let _ = events.send(JarvisEvent::LlmStatus {
+                        status: "failed".into(),
+                    });
+                }
+            }
+        })
+        .expect("Jarvis LLM worker");
 }
 
 /// Перезагрузка LLM на лету: смена бэкенда/модели в настройках.
@@ -687,7 +691,6 @@ pub(crate) fn speak(audio_tx: &Sender<AudioMessage>, events: &EventTx, text: &st
 /// показывает текст и озвучивает его системным синтезом речи.
 pub fn speak_events(events: &EventTx, text: &str) {
     let text = text.trim().to_string();
-    let _ = events.send(JarvisEvent::LlmChunk { text: text.clone() });
     let _ = events.send(JarvisEvent::LlmDone { text });
 }
 
@@ -707,11 +710,28 @@ pub fn generate_blocking(
 
 /// Run Dive with the local engine only. Check the actual backend under the same
 /// lock as generation so a concurrent settings change cannot send OCR to an API.
-pub fn dive_local(shared:&SharedLlm,system:&str,user:&str,cancel:&AtomicBool)->Result<String>{
-    let mut slot=shared.engine.try_lock().map_err(|_|anyhow::anyhow!("Модель занята. Повторите после ответа."))?;
-    let engine=slot.as_mut().context("Локальная модель ещё не готова")?;
-    if matches!(&engine.backend,Backend::Api(_)){
+pub fn dive_local(
+    shared: &SharedLlm,
+    system: &str,
+    user: &str,
+    cancel: &AtomicBool,
+) -> Result<String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let mut slot = loop {
+        if cancel.load(Ordering::Acquire) {
+            anyhow::bail!("Остановлено.")
+        }
+        match shared.engine.try_lock() {
+            Ok(slot) => break slot,
+            Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(55))
+            }
+            _ => anyhow::bail!("Локальная модель занята или недоступна."),
+        }
+    };
+    let engine = slot.as_mut().context("Локальная модель ещё не готова")?;
+    if matches!(&engine.backend, Backend::Api(_)) {
         anyhow::bail!("Для Dive выберите локальную модель в настройках");
     }
-    engine.generate_streaming(system,&[],user,cancel,|_|{},|_|{})
+    engine.generate_streaming(system, &[], user, cancel, |_| {}, |_| {})
 }

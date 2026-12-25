@@ -327,3 +327,23 @@ fn contact_evidence_does_not_accept_a_button() {
     assert!(answer.contains("Мама"));
     assert!(e.sent.is_empty());
 }
+
+#[test]
+fn agent_preserves_goal_and_rejects_file_buttons() {
+    let task = request("Джарвис, агент, найди Сатурн").unwrap();
+    assert_eq!(task.mode, Mode::Background);
+    assert_eq!(task.goal, "найди Сатурн");
+    for name in [
+        "Сохранить как",
+        "В корзину",
+        "Rename",
+        "Delete file",
+        "Переместить",
+        "Edit file",
+    ] {
+        let mut d = Demo::new(&["press 2", "stop"]);
+        d.page.screen.nodes[1].name = name.into();
+        let _ = d.run(Mode::Background);
+        assert!(d.sent.is_empty(), "{name}");
+    }
+}

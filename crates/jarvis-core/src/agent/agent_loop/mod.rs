@@ -351,11 +351,30 @@ pub fn ask(
     events: EventTx,
     cancel: Arc<AtomicBool>,
 ) -> Option<std::thread::JoinHandle<()>> {
+    ask_part(
+        shared, system, prompt, history, audio_tx, events, cancel, true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ask_part(
+    shared: SharedLlm,
+    system: &'static str,
+    prompt: String,
+    history: Arc<Mutex<Vec<ChatTurn>>>,
+    audio_tx: Sender<AudioMessage>,
+    events: EventTx,
+    cancel: Arc<AtomicBool>,
+    count: bool,
+) -> Option<std::thread::JoinHandle<()>> {
     // Роутинг, разбор команд и кэш сайтов работают по СРАВНИТЕЛЬНОЙ форме
     // фразы: пунктуация e2e-головы («Открыть YouTube?») там только мешает —
     // вопросительный знак превращал бы команду в вопрос, и план не сработал бы.
     // Модель же получает prompt как есть — со знаками и регистром: вопрос
     // она читает именно как вопрос.
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
     let route_text = crate::core::text::clean_prompt_text(&prompt);
 
     // Dispatch only exact desktop phrases. A user-configured command wins.
@@ -367,6 +386,9 @@ pub fn ask(
             action: action.to_string(),
             target,
         });
+        if count {
+            ask_done();
+        }
         return None;
     }
 
@@ -408,11 +430,23 @@ pub fn ask(
         let _ = events.send(JarvisEvent::LlmDone {
             text: outcome.speech,
         });
-        ask_done();
+        if count {
+            ask_done();
+        }
         return None;
     }
 
     Some(std::thread::spawn(move || {
+        struct Completed;
+        impl Drop for Completed {
+            fn drop(&mut self) {
+                ask_done();
+            }
+        }
+        let _completed = count.then_some(()).map(|_| Completed);
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
         let _ = events.send(JarvisEvent::LlmStatus {
             status: "thinking".into(),
         });
@@ -452,11 +486,23 @@ pub fn ask(
         // второй таймер рядом.
         let lower = route_lower.as_str();
         let stop_verbs = ["останови", "отмени", "сними", "убери", "выключи", "стоп"];
-        let stops_timer = stop_verbs.iter().any(|w| lower.contains(w));
+        let stops_timer = lower
+            .split_whitespace()
+            .next()
+            .is_some_and(|w| stop_verbs.contains(&w))
+            || matches!(
+                lower,
+                "таймер стоп" | "таймер выключи" | "таймер останови" | "таймер отмени"
+            );
         if system == CHAT_SYSTEM_PROMPT && lower.contains("таймер") {
             if stops_timer {
                 println!("⏱ Быстрая отмена таймера");
-                let speech = match crate::io::timers::cancel(&events, &audio_tx, None, None) {
+                let speech = match crate::io::timers::cancel(
+                    &events,
+                    &audio_tx,
+                    Some(crate::store::events::TimerKind::Timer),
+                    None,
+                ) {
                     Some(timer) => {
                         let what = if timer.kind == crate::store::events::TimerKind::Alarm {
                             "будильник"
@@ -613,20 +659,7 @@ pub fn ask(
 
         // «Останови/выключи будильник» — глушим сигнал будильника.
         if system == CHAT_SYSTEM_PROMPT {
-            let t = route_lower.as_str();
-            let mentions_alarm = t.contains("будильник") || t.contains("alarm");
-            let stopping_alarm = [
-                "останови",
-                "отмени",
-                "сними",
-                "убери",
-                "выключи",
-                "заглуши",
-                "стоп",
-            ]
-            .iter()
-            .any(|w| t.contains(w));
-            if mentions_alarm && stopping_alarm {
+            if crate::core::phrases::alarm_stop(&route_lower) {
                 let speech = match crate::io::timers::cancel(
                     &events,
                     &audio_tx,
@@ -676,6 +709,9 @@ pub fn ask(
         if let Some(calls) = crate::core::learned::lookup(&route_text) {
             let mut speech = String::new();
             for call in calls {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
                 let outcome = tools::execute(call, &audio_tx, &events);
                 speech = outcome.speech;
                 if !outcome.ok {
@@ -791,16 +827,11 @@ pub fn ask(
             &prompt,
             web_params.clone(),
             &cancel,
-            |sentence| {
-                let _ = audio_tx.send(AudioMessage::SynthesizeAndPlay(sentence.to_string()));
-            },
-            |full| {
-                let _ = events.send(JarvisEvent::LlmChunk {
-                    text: full.to_string(),
-                });
-            },
+            |_| {},
+            |_| {},
         ) {
             Ok(t) => t,
+            Err(_) if cancel.load(Ordering::Acquire) => return,
             Err(e) => {
                 drop(guard);
                 eprintln!("⚠️ Ошибка генерации LLM: {e}");
@@ -820,6 +851,9 @@ pub fn ask(
         // получилось.
         let mut empty_guard = EmptyGuard::new();
         loop {
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
             match empty_guard.on_answer(&text) {
                 EmptyDecision::Answer => break,
                 EmptyDecision::Retry => {
@@ -833,15 +867,8 @@ pub fn ask(
                         &retry_prompt,
                         web_params.clone(),
                         &cancel,
-                        |sentence| {
-                            let _ = audio_tx
-                                .send(AudioMessage::SynthesizeAndPlay(sentence.to_string()));
-                        },
-                        |full| {
-                            let _ = events.send(JarvisEvent::LlmChunk {
-                                text: full.to_string(),
-                            });
-                        },
+                        |_| {},
+                        |_| {},
                     ) {
                         Ok(retry) => text = retry,
                         Err(e) => {
@@ -853,11 +880,13 @@ pub fn ask(
                 EmptyDecision::Stop => break,
             }
         }
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
         if text.trim().is_empty() {
             let speech = empty_answer_fallback(1, "ничего не выполнено");
             println!("🛑 {speech}");
-            let _ = audio_tx.send(AudioMessage::SynthesizeAndPlay(speech.clone()));
-            let _ = events.send(JarvisEvent::LlmDone { text: speech });
+            speak_cancelable(&audio_tx, &events, &speech, &cancel);
             return;
         }
 
@@ -866,7 +895,7 @@ pub fn ask(
         // выполнить действие: сначала просим ИСПРАВИТЬ вызов (с причиной
         // разбора), и только если модель решила, что это вопрос, — текст.
         let canon_text = crate::tools::tool_guard::canon_tags(&text);
-        if let tools::ToolParse::Failed(reason) = tools::parse(&canon_text)
+        if let tools::ToolParse::Failed(reason) = tools::parse_final(&canon_text)
             && canon_text.trim_start().starts_with("<tool>")
         {
             println!("↩️ Tool-блок не разобран — прошу исправить: {reason}");
@@ -887,19 +916,16 @@ pub fn ask(
                 &fix_prompt,
                 web_params,
                 &cancel,
-                |sentence| {
-                    let _ = audio_tx.send(AudioMessage::SynthesizeAndPlay(sentence.to_string()));
-                },
-                |full| {
-                    let _ = events.send(JarvisEvent::LlmChunk {
-                        text: full.to_string(),
-                    });
-                },
+                |_| {},
+                |_| {},
             ) {
                 text = second;
             }
         }
         drop(guard);
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
 
         println!(
             "🤖 Ответ LLM за {:.1?} ({} симв.)",
@@ -908,10 +934,7 @@ pub fn ask(
         );
         // В разговорном режиме модель тоже может вызвать инструмент —
         // пользовательские команды из каталога.
-        let parsed = match tools::parse(&text) {
-            tools::ToolParse::None => tools::parse_bare(&text),
-            other => other,
-        };
+        let parsed = tools::parse_final(&text);
         if let tools::ToolParse::Call(mut call) = parsed {
             // Как в run_action: web_search без запроса — запрос есть фраза.
             if let tools::ToolCall::WebSearch { query } = &mut call
@@ -919,7 +942,13 @@ pub fn ask(
             {
                 *query = prompt.clone();
             }
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
             let outcome = tools::execute(call.clone(), &audio_tx, &events);
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
             // Читающие инструменты возвращают ДАННЫЕ: итоговый ответ
             // собирает модель по ним. Сырая речь инструмента («Нашёл 5
             // результатов») без сводки — обрыв, а не ответ.
@@ -955,22 +984,22 @@ pub fn ask(
                              «инструмент» и «результаты поиска».",
                             outcome.detail.chars().take(2500).collect::<String>()
                         );
-                        let mut summary = String::new();
-                        if let Some(engine) = guard.as_mut() {
-                            let _ = engine.generate_streaming_with_params(
-                                &system_for_summary,
-                                &history_snapshot,
-                                &ask,
-                                None,
-                                &cancel,
-                                |sentence| {
-                                    let _ = audio_tx.send(AudioMessage::SynthesizeAndPlay(
-                                        sentence.to_string(),
-                                    ));
-                                },
-                                |full| summary = full.to_string(),
-                            );
-                        }
+                        let summary = guard
+                            .as_mut()
+                            .and_then(|engine| {
+                                engine
+                                    .generate_streaming_with_params(
+                                        &system_for_summary,
+                                        &history_snapshot,
+                                        &ask,
+                                        None,
+                                        &cancel,
+                                        |_| {},
+                                        |_| {},
+                                    )
+                                    .ok()
+                            })
+                            .unwrap_or_default();
                         let summary = tools::strip_tool_blocks(&summary);
                         if summary.trim().is_empty() {
                             outcome.speech
@@ -980,7 +1009,7 @@ pub fn ask(
                     }
                     None => outcome.speech,
                 }
-            } else if outcome.ok {
+            } else if outcome.ok || outcome.speech == tools::policy::PROTECTED {
                 outcome.speech
             } else {
                 // Единая семантика с action-веткой: неудача инструмента
@@ -1013,27 +1042,30 @@ pub fn ask(
                     None => outcome.speech,
                 }
             };
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
             {
                 let mut buf = history.lock().unwrap_or_else(|e| e.into_inner());
                 buf.push((prompt.clone(), speech.clone()));
                 let excess = buf.len().saturating_sub(MAX_HISTORY_ENTRIES);
                 buf.drain(..excess);
             }
-            let _ = audio_tx.send(AudioMessage::SynthesizeAndPlay(speech.clone()));
-            let _ = events.send(JarvisEvent::LlmDone { text: speech });
+            speak_cancelable(&audio_tx, &events, &speech, &cancel);
             return;
         }
         // Модель 2B иногда прикладывает к ответу tool-блок — выдуманный
         // («ЯЗЫК_РАСТ») или битый. Сырой JSON в чат и озвучку не идёт:
         // если весь ответ был таким блоком — честно объясняем словами,
         // если блок прилип к тексту — остаётся только текст.
-        let text = if let tools::ToolParse::Failed(reason) = tools::parse(&text)
-            && text.trim_start().starts_with("<tool>")
-        {
+        let text = if let tools::ToolParse::Failed(reason) = parsed {
             tools::failure_speech(&text, &reason)
         } else {
             tools::strip_tool_blocks(&text)
         };
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
         {
             let mut buf = history.lock().unwrap_or_else(|e| e.into_inner());
             buf.push((prompt.clone(), text.clone()));
@@ -1044,8 +1076,7 @@ pub fn ask(
         // Долговременная память: фоновая экстракция фактов из обмена
         // (логика OpenJarvis) — не тормозит диалог, ошибки молча деградируют.
         extract_memory_async(Arc::clone(&shared), prompt.clone(), text.clone());
-        let _ = events.send(JarvisEvent::LlmDone { text });
-        ask_done();
+        speak_cancelable(&audio_tx, &events, &text, &cancel);
     }))
 }
 

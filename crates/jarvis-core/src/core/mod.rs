@@ -14,3 +14,6 @@ pub mod memory;
 pub mod message_request;
 pub mod router;
 pub mod text;
+
+pub mod batch;
+pub mod phrases;

@@ -64,6 +64,16 @@ fn site(name: &str) -> Option<String> {
             "ru.wikipedia.org"
         }
         "гитхаб" | "гитхабе" | "github" => "github.com",
+        "гитлаб" | "гитлабе" | "gitlab" => "gitlab.com",
+        "твич" | "твиче" | "twitch" => "twitch.tv",
+        "реддит" | "реддите" | "reddit" => "reddit.com",
+        "хабр" | "хабре" | "habr" => "habr.com",
+        "саундклауд" | "саундклауде" | "soundcloud" => "soundcloud.com",
+        "спотифай" | "spotify" => "open.spotify.com",
+        "apple music" | "эппл мьюзик" => "music.apple.com",
+        "бинг" | "бинге" | "bing" => "bing.com",
+        "duckduckgo" | "дак дак го" => "duckduckgo.com",
+        "imdb" => "imdb.com",
         "озон" | "озоне" | "ozon" => "ozon.ru",
         "вк" | "вконтакте" | "vk" => "vk.com",
         "маркет" | "яндекс маркет" | "яндекс маркете" => {
@@ -103,6 +113,9 @@ fn site_prefix(s: &str) -> Option<(String, &str)> {
     None
 }
 pub(super) fn restricted(s: &str) -> bool {
+    if super::protect::file_action(s) {
+        return true;
+    }
     let key = clean(s);
     let parts = key.split(|c: char| !c.is_alphanumeric());
     parts.filter(|x| !x.is_empty()).any(|x| {
@@ -368,6 +381,24 @@ pub fn parse(input: &str) -> Option<Result<Plan, String>> {
     s = after(s, &["джарвис", "жарвис", "jarvis"]).unwrap_or(s);
     s = after(s, &["пожалуйста"]).unwrap_or(s);
     let mut parts = split_actions(s);
+    // STT often drops both the comma and the conjunction.
+    if parts.len() == 1
+        && let Some(open) = after(
+            s,
+            &[
+                "открой сайт",
+                "открой",
+                "открыть",
+                "запусти",
+                "зайди на",
+                "перейди на",
+            ],
+        )
+        && let Some((_, tail)) = site_prefix(open)
+        && after(tail, &["найди", "поищи", "нажми", "введи", "прокрути"]).is_some()
+    {
+        parts = vec![trim(&s[..s.len() - tail.len()]), tail];
+    }
     if parts.len() == 1
         && let Some(open) = after(s, &["открой приложение", "открой", "запусти"])
         && let Some(tail) = after(open, &["телефон", "контакты", "phone link"])

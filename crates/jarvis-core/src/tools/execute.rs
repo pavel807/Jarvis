@@ -1,13 +1,8 @@
 //! Исполнение инструмента: проверки, события, верификация.
 use super::aliases::shell_commands_in_script;
-use super::fs::append_to_file;
-use super::fs::apply_edit;
-use super::fs::autostart_write_forbidden;
-use super::fs::config_write_forbidden;
 use super::fs::glob_in_path;
 use super::fs::humanize_seconds;
 use super::fs::list_dir;
-use super::fs::plugin_write_forbidden;
 use super::fs::read_lines;
 use super::fs::search_in_path;
 use super::helpers::UTILS_DEFAULT_TAB;
@@ -131,6 +126,15 @@ pub fn is_side_effect_call(call: &ToolCall) -> bool {
     matches!(
         call,
         ToolCall::BrowserJs { .. }
+            | ToolCall::SetTimer { .. }
+            | ToolCall::SetAlarm { .. }
+            | ToolCall::AddNote { .. }
+            | ToolCall::TaskAdd { .. }
+            | ToolCall::CreateEvent { .. }
+            | ToolCall::ScheduleAdd { .. }
+            | ToolCall::RunCommand { .. }
+            | ToolCall::UiMenu { .. }
+            | ToolCall::Screenshot
             | ToolCall::MusicControl { .. }
             | ToolCall::DesktopInput { .. }
             | ToolCall::UiClick { .. }
@@ -497,9 +501,22 @@ pub(super) fn execute_inner(
     events: &EventTx,
     log: &dyn Fn(String),
 ) -> ToolOutcome {
+    if !super::policy::allowed(&call) {
+        return ToolOutcome::fail(super::policy::PROTECTED);
+    }
     #[cfg(any(windows, target_os = "macos"))]
     if let Some(outcome) = crate::dive::browser_tool(&call) {
         return outcome;
+    }
+    if matches!(&call, ToolCall::UiClick { .. } | ToolCall::UiType { .. }) {
+        #[cfg(any(windows, target_os = "macos"))]
+        return crate::dive::native_tool(&call);
+        #[cfg(not(any(windows, target_os = "macos")))]
+        if let ToolCall::UiClick { name, .. } = &call
+            && !jarvis_dive_exp::drive::protect::navigation(name)
+        {
+            return ToolOutcome::fail(super::policy::PROTECTED);
+        }
     }
     let outcome = match call {
         ToolCall::Shell { cmd } => {
@@ -1323,83 +1340,8 @@ pub(super) fn execute_inner(
             }
         }
 
-        ToolCall::FileWrite { path, content } => {
-            let p = resolve_path(&path);
-            if let Some(reason) = config_write_forbidden(&p) {
-                return ToolOutcome::fail(reason);
-            }
-            if let Some(reason) = autostart_write_forbidden(&p) {
-                return ToolOutcome::fail(reason);
-            }
-            if let Some(reason) = plugin_write_forbidden(&p) {
-                return ToolOutcome::fail(reason);
-            }
-            println!("🔧 file_write: {p}");
-            log(format!("🔧 file_write: {p}"));
-            if let Some(parent) = Path::new(&p).parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let existed = Path::new(&p).exists();
-            match std::fs::write(&p, content) {
-                Ok(_) => ToolOutcome::ok(if existed {
-                    format!("Перезаписал {p}")
-                } else {
-                    format!("Записал {p}")
-                }),
-                Err(e) => ToolOutcome::fail(format!("Ошибка записи {p}: {e}")),
-            }
-        }
-
-        ToolCall::FileAppend { path, content } => {
-            let p = resolve_path(&path);
-            if let Some(reason) = config_write_forbidden(&p) {
-                return ToolOutcome::fail(reason);
-            }
-            if let Some(reason) = autostart_write_forbidden(&p) {
-                return ToolOutcome::fail(reason);
-            }
-            if let Some(reason) = plugin_write_forbidden(&p) {
-                return ToolOutcome::fail(reason);
-            }
-            println!("🔧 file_append: {p}");
-            log(format!("🔧 file_append: {p}"));
-            if let Some(parent) = Path::new(&p).parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            match append_to_file(&p, &content) {
-                Ok(()) => ToolOutcome::ok(format!("Дописал в {p}")),
-                Err(e) => ToolOutcome::fail(format!("Ошибка записи {p}: {e}")),
-            }
-        }
-
-        ToolCall::FileEdit {
-            path,
-            old,
-            new,
-            all,
-        } => {
-            let p = resolve_path(&path);
-            if let Some(reason) = config_write_forbidden(&p) {
-                return ToolOutcome::fail(reason);
-            }
-            if let Some(reason) = autostart_write_forbidden(&p) {
-                return ToolOutcome::fail(reason);
-            }
-            if let Some(reason) = plugin_write_forbidden(&p) {
-                return ToolOutcome::fail(reason);
-            }
-            println!("🔧 file_edit: {p}");
-            log(format!("🔧 file_edit: {p}"));
-            match std::fs::read_to_string(&p) {
-                Ok(content) => match apply_edit(&content, &old, &new, all) {
-                    Ok((updated, count)) => match std::fs::write(&p, updated) {
-                        Ok(_) => ToolOutcome::ok(format!("Изменил {p}: замен {count}")),
-                        Err(e) => ToolOutcome::fail(format!("Ошибка записи {p}: {e}")),
-                    },
-                    Err(reason) => ToolOutcome::fail(reason),
-                },
-                Err(e) => ToolOutcome::fail(format!("Не могу прочитать {p}: {e}")),
-            }
+        ToolCall::FileWrite { .. } | ToolCall::FileAppend { .. } | ToolCall::FileEdit { .. } => {
+            ToolOutcome::fail(super::policy::PROTECTED)
         }
 
         ToolCall::FileList { path } => {

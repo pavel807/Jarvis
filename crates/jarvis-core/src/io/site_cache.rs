@@ -156,18 +156,40 @@ pub fn normalize_alias_key(input: &str) -> String {
 /// Неизвестный или битый файл — пустой словарь, а не падение: словарь
 /// наполняется руками, и его отсутствие не должно ломать работу.
 pub fn alias_map() -> BTreeMap<String, String> {
-    let Ok(content) = fs::read_to_string(aliases_path()) else {
+    type Entries = BTreeMap<String, String>;
+    type Stamp = (PathBuf, std::time::SystemTime, u64);
+    static CACHE: Mutex<Option<(Stamp, Entries)>> = Mutex::new(None);
+    let path = aliases_path();
+    let stamp = || {
+        let m = fs::metadata(&path).ok()?;
+        Some((path.clone(), m.modified().ok()?, m.len()))
+    };
+    let before = stamp();
+    if let Some(key) = &before
+        && let Some((saved, map)) = &*CACHE.lock().unwrap_or_else(|e| e.into_inner())
+        && saved == key
+    {
+        return map.clone();
+    }
+    let Ok(content) = fs::read_to_string(&path) else {
         return BTreeMap::new();
     };
     let Ok(raw) = serde_json::from_str::<BTreeMap<String, String>>(&content) else {
         eprintln!("⚠️ Словарь сайтов не разобран: {:?}", aliases_path());
         return BTreeMap::new();
     };
-    raw.into_iter()
+    let entries: Entries = raw
+        .into_iter()
         .filter(|(_, url)| plausible_url(url))
         .map(|(key, url)| (normalize_alias_key(&key), url))
         .filter(|(key, _)| !key.is_empty())
-        .collect()
+        .collect();
+    if let Some(key) = before
+        && stamp().as_ref() == Some(&key)
+    {
+        *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, entries.clone()));
+    }
+    entries
 }
 
 /// Адрес сайта по алиасу: «мэш» → адрес из словаря.

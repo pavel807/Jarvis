@@ -94,6 +94,7 @@ pub struct JarvisView {
     frame: Frame,
     drive: Drive,
     intro: Instant,
+    welcome: bool,
     last_mic: Instant,
     last_tts: Instant,
     stopwatch: Option<Instant>,
@@ -151,6 +152,7 @@ pub struct JarvisView {
     wake_input: Entity<InputState>,
     local_model_input: Entity<InputState>,
     cloud_model_input: Entity<InputState>,
+    provider: String,
     cloud_preset_input: Entity<InputState>,
     cloud_url_input: Entity<InputState>,
     cloud_key_input: Entity<InputState>,
@@ -296,6 +298,12 @@ impl JarvisView {
             frame: Frame::default(),
             drive: Drive::default(),
             intro: Instant::now(),
+            welcome: std::env::args_os()
+                .skip(1)
+                .all(|a| a != "--dive" && a != "--setup-permissions")
+                && !jarvis_core::paths::app_data_dir()
+                    .join("welcome-v1")
+                    .is_file(),
             last_mic: Instant::now(),
             last_tts: Instant::now(),
             stopwatch: None,
@@ -315,6 +323,13 @@ impl JarvisView {
             orb_hover: false,
             orb_long_press_triggered: false,
             status,
+            provider: match settings.llm_preset.as_str() {
+                "yandex" | "gigachat" | "evolution" => settings.llm_preset.clone(),
+                _ if settings.llm_base_url.trim_end_matches('/') == "https://api.openai.com/v1" => {
+                    "openai".to_owned()
+                }
+                _ => "custom".to_owned(),
+            },
             settings,
             models: Vec::new(),
             downloads: Downloads::default(),
@@ -655,7 +670,121 @@ impl JarvisView {
             _ => {}
         }
     }
+    fn finish_welcome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.welcome = false;
+        let dir = jarvis_core::paths::app_data_dir();
+        if let Err(e) =
+            std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join("welcome-v1"), b"1"))
+        {
+            eprintln!("Не удалось сохранить статус знакомства с Jarvis — {e}");
+        }
+        #[cfg(target_os = "macos")]
+        if self.access.pending_start() {
+            self.access_tick(window, cx);
+            return;
+        }
+        self.reveal(Screen::Settings, window, cx);
+    }
+    fn render_welcome(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = crate::theme::palette();
+        let reduce = cx.reduce_motion();
+        if !reduce {
+            window.request_animation_frame();
+        }
+        let t = if reduce {
+            3.
+        } else {
+            self.intro.elapsed().as_secs_f32()
+        };
+        let ramp = |start: f32, duration: f32| {
+            let f = ((t - start) / duration).clamp(0., 1.);
+            f * f * (3. - 2. * f)
+        };
+        let available = f32::from(window.viewport_size().height);
+        let max = (available * 0.35).clamp(98., 208.);
+        let diameter = max * (0.77 + 0.23 * ramp(0., 1.05));
+        let marks = div()
+            .flex()
+            .gap_2()
+            .items_center()
+            .children((0..3).map(|i| {
+                let progress = ramp(i as f32 * 0.65, 0.65);
+                div()
+                    .relative()
+                    .w(px(52.))
+                    .h(px(3.))
+                    .rounded_full()
+                    .bg(p.surface_raised)
+                    .child(
+                        div()
+                            .h_full()
+                            .rounded_full()
+                            .bg(p.energy)
+                            .w(px(52. * progress)),
+                    )
+            }));
+        let label = if t < 0.7 {
+            "Знакомство с Jarvis"
+        } else if t < 1.38 {
+            "Голос  ·  Модели  ·  Dive"
+        } else if cfg!(target_os = "macos") {
+            "Начнём с настроек доступа"
+        } else {
+            "Выберите голос и модель"
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .bg(p.bg_bottom)
+            .text_color(p.text)
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(max))
+                    .child(div().relative().size(px(diameter)).child(reactor::core(
+                        diameter,
+                        self.frame,
+                        p.energy,
+                        p.energy_hot,
+                    ))),
+            )
+            .child(
+                div()
+                    .opacity(ramp(0.12, 0.58))
+                    .text_xl()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("J A R V I S"),
+            )
+            .child(
+                div()
+                    .opacity(ramp(0.23, 0.52))
+                    .text_sm()
+                    .text_color(p.text_soft)
+                    .child(label),
+            )
+            .child(marks)
+            .child(
+                Button::new("welcome-next")
+                    .compact()
+                    .label("К настройке")
+                    .on_click(cx.listener(|v, _, window, cx| v.finish_welcome(window, cx))),
+            )
+            .into_any_element()
+    }
     fn step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.welcome
+            && self.intro.elapsed()
+                >= Duration::from_millis(if cx.reduce_motion() { 650 } else { 2350 })
+        {
+            self.finish_welcome(window, cx);
+        }
         #[cfg(target_os = "macos")]
         self.access_tick(window, cx);
         #[cfg(feature = "dive")]
@@ -843,18 +972,14 @@ impl JarvisView {
                     });
                 }
             }
-            JarvisEvent::LlmChunk { text } => {
-                self.streaming_text.push_str(&text);
-                self.last_assistant_caption = Some((self.streaming_text.clone(), Instant::now()));
+            // A stream event is a replaceable draft, never a chat message.
+            JarvisEvent::LlmChunk { .. } => {
+                self.voice_processing = true;
             }
             JarvisEvent::LlmDone { text } => {
                 self.partial_transcript.clear();
                 self.voice_processing = false;
-                let answer = if text.trim().is_empty() {
-                    std::mem::take(&mut self.streaming_text)
-                } else {
-                    text
-                };
+                let answer = text;
                 self.streaming_text.clear();
                 if !answer.trim().is_empty() {
                     self.last_assistant_caption = Some((answer.clone(), Instant::now()));
@@ -898,6 +1023,9 @@ impl JarvisView {
             }
             JarvisEvent::ChoiceResolved { .. } => self.pending_choice = None,
             JarvisEvent::LlmStatus { status } => {
+                if status == "thinking" {
+                    self.voice_processing = true;
+                }
                 self.status.llm_status = status;
             }
             JarvisEvent::MicPermission { granted } => {
@@ -1226,6 +1354,72 @@ impl JarvisView {
     fn persist_settings(&mut self, next: SettingsDto, cx: &mut Context<Self>) {
         self.settings = next.clone();
         backend::save_settings_async(&self.backend, next);
+        cx.notify();
+    }
+
+    fn choose_provider(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        use jarvis_core::llm::endpoints::*;
+        if id == self.provider {
+            return;
+        }
+        let (preset, url, model, scope) = match id {
+            "yandex" => (id, YANDEX_BASE_URL, YANDEX_DEFAULT_MODEL, ""),
+            "evolution" => (id, EVOLUTION_BASE_URL, EVOLUTION_DEFAULT_MODEL, ""),
+            "gigachat" => (
+                id,
+                GIGACHAT_BASE_URL,
+                GIGACHAT_DEFAULT_MODEL,
+                GIGACHAT_DEFAULT_SCOPE,
+            ),
+            "openai" => (id, "https://api.openai.com/v1", "", ""),
+            "custom" => ("openai", "", "", ""),
+            _ => return,
+        };
+        // Changes to the destination never carry over another provider's credentials.
+        let saved = &self.settings;
+        let same = preset == saved.llm_preset
+            && !url.is_empty()
+            && saved.llm_base_url.trim_end_matches('/') == url;
+        for (field, value) in [
+            (&self.cloud_preset_input, preset),
+            (&self.cloud_url_input, url),
+            (
+                &self.cloud_model_input,
+                if same {
+                    saved.llm_cloud_model.as_str()
+                } else {
+                    model
+                },
+            ),
+            (
+                &self.cloud_key_input,
+                if same { saved.llm_api_key.as_str() } else { "" },
+            ),
+            (
+                &self.cloud_scope_input,
+                if same {
+                    saved.llm_scope.as_str()
+                } else {
+                    scope
+                },
+            ),
+            (
+                &self.cloud_folder_input,
+                if same {
+                    saved.llm_folder_id.as_str()
+                } else {
+                    ""
+                },
+            ),
+        ] {
+            field.update(cx, |state, cx| {
+                state.set_value(value.to_owned(), window, cx)
+            });
+        }
+        self.provider = id.into();
+        self.cloud_models_seq = self.cloud_models_seq.wrapping_add(1);
+        self.cloud_models_loading = false;
+        self.cloud_models.clear();
         cx.notify();
     }
 
@@ -3558,6 +3752,20 @@ impl JarvisView {
 
     fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = crate::theme::palette();
+        let picker = div().flex().flex_wrap().gap_2().children(
+            [
+                ("yandex", "YandexGPT"),
+                ("gigachat", "GigaChat"),
+                ("evolution", "Cloud.ru"),
+                ("openai", "OpenAI"),
+                ("custom", "Другой API"),
+            ]
+            .map(|(id, label)| {
+                let b = Button::new(format!("provider-{id}")).compact().label(label);
+                let b = if self.provider == id { b.primary() } else { b };
+                b.on_click(cx.listener(move |v, _, window, cx| v.choose_provider(id, window, cx)))
+            }),
+        );
         let field_label = |text: &'static str| div().text_xs().text_color(p.text_muted).child(text);
         let section = |title: &'static str| {
             div()
@@ -3628,7 +3836,6 @@ impl JarvisView {
                             let mut next = v.settings.clone();
                             match id {
                                 "toggle-tts" => next.tts_speak_answers = !next.tts_speak_answers,
-                                "toggle-shell" => next.allow_shell = !next.allow_shell,
                                 "toggle-telegram" => next.telegram_execute = !next.telegram_execute,
                                 "toggle-llm-source" => {
                                     next.llm_source = if next.llm_source == "cloud" {
@@ -3773,18 +3980,17 @@ impl JarvisView {
                 .child(div().text_xs().text_color(p.text_muted).child(format!("Текущая модель: {}", self.status.llm_model.clone().unwrap_or_else(|| "не выбрана".into())))))
             .child(card(p)
                 .child(section("Провайдеры и модели"))
-                .child(div().text_xs().text_color(p.text_muted).child("Настройки локальной и облачной модели хранятся отдельно: переключение источника не стирает второй профиль."))
+                .child(div().text_xs().text_color(p.text_muted).child("Выберите провайдера, укажите ключ и сохраните модель. Для ответов через API включите «Облачная модель». Локальный профиль сохранится."))
                 .child(field_label("Локальная LLM"))
                 .child(Input::new(&self.local_model_input).w_full())
-                .child(field_label("Пресет облачного провайдера"))
-                .child(Input::new(&self.cloud_preset_input).w_full())
-                .child(field_label("Base URL"))
-                .child(Input::new(&self.cloud_url_input).w_full())
+                .child(field_label("Облачный провайдер"))
+                .child(picker)
+                .when(self.provider=="custom",|card|card.child(field_label("Адрес совместимого API")).child(Input::new(&self.cloud_url_input).w_full()))
+                .when(self.provider!="custom",|card|card.child(div().text_xs().text_color(p.text_muted).whitespace_normal().child(self.cloud_url_input.read(cx).value().to_string())))
                 .child(field_label("API-ключ · скрыт"))
                 .child(Input::new(&self.cloud_key_input).w_full())
-                .child(div().flex().flex_col().gap_2()
-                    .child(div().flex().flex_col().gap_1().w_full().min_w_0().child(field_label("GigaChat scope")).child(Input::new(&self.cloud_scope_input).w_full()))
-                    .child(div().flex().flex_col().gap_1().w_full().min_w_0().child(field_label("Yandex folder ID")).child(Input::new(&self.cloud_folder_input).w_full())))
+                .when(self.provider=="gigachat",|card|card.child(field_label("GigaChat scope")).child(Input::new(&self.cloud_scope_input).w_full()))
+                .when(self.provider=="yandex",|card|card.child(field_label("ID каталога Яндекса")).child(Input::new(&self.cloud_folder_input).w_full()))
                 .child(field_label("Облачная модель"))
                 .child(Input::new(&self.cloud_model_input).w_full())
                 .child(div().flex().flex_col().gap_2().w_full()
@@ -3802,7 +4008,8 @@ impl JarvisView {
                 }))))
             .child(card(p)
                 .child(section("Разрешения"))
-                .child(toggle_row("toggle-shell","Команды Shell","Разрешить помощнику выполнять команды в терминале",self.settings.allow_shell))
+                .child(div().text_sm().text_color(p.accent).child("Агент · Файлы только для чтения"))
+                .child(div().text_xs().text_color(p.text_muted).whitespace_normal().child("Доступны поиск, чтение и открытие документов. Запись, удаление и произвольные скрипты отключены."))
                 .child(toggle_row("toggle-telegram","Команды из Telegram","Выполнять запросы из разрешённых чатов",self.settings.telegram_execute))
                 .child(div().text_xs().whitespace_normal().text_color(p.text_muted).child("Включайте удалённое управление только для доверенных чатов.")))
             .child(Button::new("open-data-folder").label("Открыть папку данных Jarvis")
@@ -3849,6 +4056,9 @@ impl Render for JarvisView {
         }
         crate::theme::tint(self.link.colors.get());
         let p = crate::theme::palette();
+        if self.welcome && !self.pill_mode && window.viewport_size().height >= px(328.) {
+            return self.render_welcome(window, cx);
+        }
         if self.pill_mode || window.viewport_size().height < px(328.) {
             return self.render_pill(cx);
         }

@@ -123,33 +123,42 @@ pub fn start(
     let audio_tx = audio_tx.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(seconds));
-        let Some(timer) = map().lock().unwrap_or_else(|e| e.into_inner()).remove(&id) else {
-            return; // отменён до срабатывания
+        let stop = Arc::new(AtomicBool::new(false));
+        // Guard the transition with the same lock as cancel(). A consumer
+        // of TimerFired can cancel immediately, even before the first sound.
+        let timer = {
+            let _transition = TRANSITION.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(timer) = map().lock().unwrap_or_else(|e| e.into_inner()).remove(&id) else {
+                return;
+            };
+            ringing().lock().unwrap_or_else(|e| e.into_inner()).insert(
+                id,
+                Ringing {
+                    stop: stop.clone(),
+                    kind: timer.kind,
+                    label: timer.label.clone(),
+                },
+            );
+            let _ = events.send(JarvisEvent::TimerFired {
+                id,
+                label: timer.label.clone(),
+                seconds: timer.total,
+                kind: timer.kind,
+            });
+            timer
         };
-        let _ = events.send(JarvisEvent::TimerFired {
-            id,
-            label: timer.label.clone(),
-            seconds: timer.total,
-            kind: timer.kind,
-        });
-        ring_until_stopped(&audio_tx, id, &timer.label, timer.kind);
+        ring_until_stopped(&audio_tx, id, &timer.label, timer.kind, stop);
     });
     id
 }
-
-/// Циклит рингтон, пока не поднимут stop-флаг через [`cancel`]. Один раз
-/// озвучивает срабатывание. Регистрируется в [`RINGING`] на всё время звонка.
-fn ring_until_stopped(audio_tx: &Sender<AudioMessage>, id: u64, label: &str, kind: TimerKind) {
-    let stop = Arc::new(AtomicBool::new(false));
-    ringing().lock().unwrap_or_else(|e| e.into_inner()).insert(
-        id,
-        Ringing {
-            stop: Arc::clone(&stop),
-            kind,
-            label: label.to_string(),
-        },
-    );
-
+static TRANSITION: Mutex<()> = Mutex::new(());
+fn ring_until_stopped(
+    audio_tx: &Sender<AudioMessage>,
+    id: u64,
+    label: &str,
+    kind: TimerKind,
+    stop: Arc<AtomicBool>,
+) {
     let ring = ringtone_for(kind);
     let speech = if kind == TimerKind::Alarm {
         if label.is_empty() {
@@ -165,16 +174,28 @@ fn ring_until_stopped(audio_tx: &Sender<AudioMessage>, id: u64, label: &str, kin
 
     // Сначала звонок, потом голос: синтез речи блокирует очередь плеера,
     // но первый удар рингтона должен прозвучать сразу.
-    let _ = audio_tx.send(AudioMessage::PlayWav(ring.clone()));
-    let _ = audio_tx.send(AudioMessage::SynthesizeAndPlay(speech));
+    let enqueue = |first: Option<String>| {
+        let _transition = TRANSITION.lock().unwrap_or_else(|e| e.into_inner());
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = audio_tx.send(AudioMessage::PlayWav(ring.clone()));
+        if let Some(text) = first {
+            let _ = audio_tx.send(AudioMessage::SynthesizeAndPlay(text));
+        }
+    };
+    enqueue(Some(speech));
 
     let period = tts::wav_duration_secs(std::path::Path::new(&ring))
         .map(Duration::from_secs_f64)
         .filter(|d| !d.is_zero())
         .unwrap_or(Duration::from_secs(2));
 
-    while !wait_stop(&stop, period) {
-        let _ = audio_tx.send(AudioMessage::PlayWav(ring.clone()));
+    while !wait_stop(
+        &stop,
+        period + Duration::from_millis(if kind == TimerKind::Alarm { 1300 } else { 250 }),
+    ) {
+        enqueue(None);
     }
 
     ringing()
@@ -206,13 +227,26 @@ pub fn cancel(
     target: Option<TimerKind>,
     id: Option<u64>,
 ) -> Option<ActiveTimer> {
-    // Тикающий таймер важнее звонящего: команда «останови таймер» должна
-    // останавливать тот, что ещё идёт. Раньше порядок был обратным —
-    // будильник глушился, а тикающий продолжал считать и потом срабатывал.
-    if let Some(stopped) = cancel_pending(events, target, id) {
-        return Some(stopped);
+    let _transition = TRANSITION.lock().unwrap_or_else(|e| e.into_inner());
+    // Prefer a sounding alarm to a scheduled one. A quiet command never
+    // removes a future timer. An explicit ID still selects exactly one entry.
+    stop_ringing(events, audio_tx, target, id).or_else(|| cancel_pending(events, target, id))
+}
+
+pub fn alarm_ringing() -> bool {
+    ringing()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .any(|item| item.kind == TimerKind::Alarm)
+}
+pub fn silence_alarm(events: &EventTx, audio: &Sender<AudioMessage>) -> bool {
+    let _transition = TRANSITION.lock().unwrap_or_else(|e| e.into_inner());
+    let mut any = false;
+    while stop_ringing(events, audio, Some(TimerKind::Alarm), None).is_some() {
+        any = true;
     }
-    stop_ringing(events, audio_tx, target, id)
+    any
 }
 
 fn stop_ringing(
@@ -223,7 +257,10 @@ fn stop_ringing(
 ) -> Option<ActiveTimer> {
     let mut m = ringing().lock().unwrap_or_else(|e| e.into_inner());
     let pick = match id {
-        Some(i) => m.get(&i).map(|_| i),
+        Some(i) => m
+            .get(&i)
+            .filter(|v| target.is_none_or(|k| v.kind == k))
+            .map(|_| i),
         None => m
             .iter()
             .filter(|(_, r)| target.is_none_or(|k| r.kind == k))
@@ -256,7 +293,10 @@ fn cancel_pending(
 ) -> Option<ActiveTimer> {
     let mut m = map().lock().unwrap_or_else(|e| e.into_inner());
     let pick = match id {
-        Some(i) => m.get(&i).map(|_| i),
+        Some(i) => m
+            .get(&i)
+            .filter(|v| target.is_none_or(|k| v.kind == k))
+            .map(|_| i),
         None => m
             .iter()
             .filter(|(_, t)| target.is_none_or(|k| t.kind == k))
@@ -320,5 +360,7 @@ pub fn active() -> Vec<ActiveTimer> {
 #[doc(hidden)]
 pub fn _clear_for_tests() {
     map().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    ringing().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    for (_, r) in ringing().lock().unwrap_or_else(|e| e.into_inner()).drain() {
+        r.stop.store(true, Ordering::Release);
+    }
 }

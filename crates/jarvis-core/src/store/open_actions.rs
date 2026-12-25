@@ -6,7 +6,7 @@
 //! зависят от `tools`, и зависимость между модулями остаётся
 //! односторонней: `tools` → `commands` → `open_actions`.
 
-use crate::tools::tool_call::ToolOutcome;
+use crate::tools::{policy, tool_call::ToolOutcome};
 use std::path::Path;
 
 /// Открыть адрес в браузере.
@@ -32,6 +32,9 @@ pub fn open_url(url: &str, browser: Option<&str>, log: Option<&dyn Fn(String)>) 
     };
     // В браузер пускаем только http(s) с настоящим доменом: модель
     // иногда выдаёт мусор без схемы или localhost.
+    if browser.is_some_and(|b| !policy::browser(b)) {
+        return ToolOutcome::fail(policy::PROTECTED);
+    }
     let sanitized = sanitize_open_url(&url);
     if sanitized.is_empty() {
         ToolOutcome::fail("Это не URL. Возьми адрес из словаря сайтов или найди через WebSearch")
@@ -66,9 +69,12 @@ pub fn open_path(path: &str, log: Option<&dyn Fn(String)>) -> ToolOutcome {
     if !Path::new(&p).exists() {
         ToolOutcome::fail(format!("Путь не найден: {p}"))
     } else {
+        let Some(p) = policy::document(Path::new(&p)) else {
+            return ToolOutcome::fail(policy::PROTECTED);
+        };
         match open::that(&p) {
             Ok(_) => ToolOutcome::ok("Открываю папку"),
-            Err(e) => ToolOutcome::fail(format!("Не удалось открыть {p}: {e}")),
+            Err(e) => ToolOutcome::fail(format!("Не удалось открыть {}: {e}", p.display())),
         }
     }
 }
@@ -78,6 +84,9 @@ pub fn open_app(name: &str, log: Option<&dyn Fn(String)>) -> ToolOutcome {
     println!("🔧 open_app: {name}");
     if let Some(log) = log {
         log(format!("🔧 open_app: {name}"));
+    }
+    if !policy::app_name(name) {
+        return ToolOutcome::fail(policy::PROTECTED);
     }
     match crate::platform::app_open(name) {
         Ok(speech) => ToolOutcome::ok(speech),

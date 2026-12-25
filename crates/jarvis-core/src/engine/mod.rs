@@ -624,6 +624,7 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                             "🎯 Wake word повторно: {} ({:.3}) — отменяю текущую работу",
                             name, score
                         );
+                        llm::cancel_all();
                         h.llm_cancel.store(true, Ordering::SeqCst);
                         h.stop_audio_flag.store(true, Ordering::SeqCst);
                         let _ = h.audio_tx.send(AudioMessage::Stop);
@@ -916,7 +917,8 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
         // Пока Джарвис говорит, микрофон как команда не слушаем: иначе хвост
         // его же речи будет распознан как ответ пользователя. Но за уровнем
         // следим: пользователь может перебить (barge_in).
-        let speaking_now = h.is_speaking.load(Ordering::SeqCst);
+        let speaking_now =
+            h.is_speaking.load(Ordering::SeqCst) && !crate::io::timers::alarm_ringing();
         if speaking_now {
             was_speaking = true;
             audio_history.clear();
@@ -1336,8 +1338,10 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                     );
                     // A shorter pause must never disqualify an otherwise valid short word.
                     let enough_audio = command_buffer.len() >= min_command_samples;
-                    let usual = (wake::SAMPLE_RATE as f32 * settings_snap.silence_timeout_secs) as usize;
-                    let endpoint = reached_max || silence_samples >= usual
+                    let usual =
+                        (wake::SAMPLE_RATE as f32 * settings_snap.silence_timeout_secs) as usize;
+                    let endpoint = reached_max
+                        || silence_samples >= usual
                         || (enough_audio && silence_samples >= silence_trigger_samples);
 
                     if endpoint {
@@ -1423,7 +1427,7 @@ pub fn run_engine(stt: Stt, h: EngineHandles) -> Result<()> {
                 wake_worker.push_audio(chunk_16k.clone());
                 let reply = wake_worker.take_reply();
                 if let Some(d) = reply.and_then(|r| r.hit)
-                    && !h.is_speaking.load(Ordering::SeqCst)
+                    && (!h.is_speaking.load(Ordering::SeqCst) || crate::io::timers::alarm_ringing())
                 {
                     eprintln!(
                         "🎯 «Джарвис» услышан во время работы ({:.3}) — отменим текущий ответ",

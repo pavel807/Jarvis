@@ -154,8 +154,9 @@ impl Environment for Session {
         // recognizing the selected window while inference is in progress.
         let start = Instant::now();
         let mut poll = start;
+        let interval = Duration::from_millis(preferences().interval_ms);
         loop {
-            if self.stopped() || start.elapsed() > Duration::from_secs(38) {
+            if self.stopped() || start.elapsed() > Duration::from_secs(120) {
                 self.token.store(true, Ordering::Release);
                 return Err("Модель не ответила или запрос отменён.".into());
             }
@@ -166,7 +167,7 @@ impl Environment for Session {
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
-            if poll.elapsed() >= Duration::from_millis(850) {
+            if poll.elapsed() >= interval {
                 self.observe()?;
                 poll = Instant::now()
             }
@@ -252,19 +253,22 @@ pub(super) fn run(
     };
     let (done, wait) = mpsc::channel::<()>();
     // The watcher reads Escape only. It never captures typed characters.
-    std::thread::Builder::new().name("Jarvis Escape".into()).spawn(move || {
-        let watcher = Native::default();
-        while matches!(
-            wait.recv_timeout(Duration::from_millis(20)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ) {
-            if watcher.escape() {
-                token.store(true, Ordering::Release);
-                break;
+    std::thread::Builder::new()
+        .name("Jarvis Escape".into())
+        .spawn(move || {
+            let watcher = Native::default();
+            while matches!(
+                wait.recv_timeout(Duration::from_millis(20)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ) {
+                if watcher.escape() {
+                    token.store(true, Ordering::Release);
+                    break;
+                }
             }
-        }
-    }).expect("Jarvis Escape worker");
-    let r = pilot::run(&mut env, task);
+        })
+        .expect("Jarvis Escape worker");
+    let r = pilot::run_limited(&mut env, task, preferences().max_steps);
     drop(done);
     r
 }

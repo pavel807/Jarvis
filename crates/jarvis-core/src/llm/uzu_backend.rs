@@ -12,7 +12,7 @@
 //!   в наш формат `<tool>{...}</tool>`.
 
 use super::config::{self, GenerationParams};
-use super::streaming::SpeechBuffer;
+use super::final_answer::Latest;
 use super::template::ChatTurn;
 use anyhow::{Context, Result, anyhow, bail};
 use std::sync::Arc;
@@ -453,8 +453,8 @@ impl UzuEngine {
         // prefill в uzu недоступен (см. комментарий ниже); принимаем для
         // паритета с интерфейсом candle-бэкенда.
         _prefill: Option<&str>,
-        mut on_sentence: impl FnMut(&str),
-        mut on_progress: impl FnMut(&str),
+        on_sentence: impl FnMut(&str),
+        on_progress: impl FnMut(&str),
     ) -> Result<String> {
         let params = params_override.clone().unwrap_or_else(|| {
             config::generation_params()
@@ -540,13 +540,11 @@ impl UzuEngine {
         let result: Result<String> = self.rt.block_on(async {
             let stream = session.reply_with_stream(messages, reply_config).await;
             let cancel_token = stream.cancel_token();
-            let mut text = String::new();
-            let mut buf = SpeechBuffer::new();
-            let mut forced_tool_text: Option<String> = None;
-
+            let mut latest = Latest::default();
             loop {
                 if cancel.load(Ordering::SeqCst) {
                     cancel_token.cancel();
+                    bail!("Генерация отменена.");
                 }
                 let Some(chunk) = stream.next().await else {
                     break;
@@ -561,7 +559,7 @@ impl UzuEngine {
                         };
 
                         // Нативные tool-call'ы Qwen мостим в наш формат,
-                        // чтобы pipeline (tools::parse_lenient) работал без
+                        // чтобы pipeline (tools::parse_final) работал без
                         // изменений.
                         let calls = reply.message.tool_calls();
                         if !calls.is_empty() {
@@ -572,20 +570,11 @@ impl UzuEngine {
                                     call.name, call.arguments.json
                                 ));
                             }
-                            forced_tool_text = Some(t);
-                            break;
-                        }
-
-                        let full = reply.message.text().unwrap_or_default();
-                        if full.len() > text.len() && full.starts_with(&text) {
-                            let delta = full[text.len()..].to_string();
-                            text = full;
-                            buf.push(&delta, &mut on_sentence);
-                            on_progress(&text);
-                        } else if full != text {
-                            text = full;
-                            buf.clear();
-                            on_progress(&text);
+                            latest.replace(t);
+                        } else {
+                            // This is a new revision, even if it is shorter or
+                            // replaces a proposed action with an ordinary reply.
+                            latest.replace(reply.message.text().unwrap_or_default().to_owned());
                         }
                     }
                     ChatSessionStreamChunk::Error { error } => {
@@ -595,10 +584,8 @@ impl UzuEngine {
                 }
             }
 
-            if forced_tool_text.is_none() && !cancel.load(Ordering::SeqCst) {
-                buf.finish(&mut on_sentence);
-            }
-            Ok(forced_tool_text.unwrap_or(text))
+            super::final_answer::finish(&latest.take(), cancel, on_sentence, on_progress)
+                .map_err(anyhow::Error::msg)
         });
 
         let elapsed = t_start.elapsed();

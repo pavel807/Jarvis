@@ -1,8 +1,7 @@
 //! LLM-бэкенд на burn 0.22 (CubeCL + kernel fusion): Qwen3.5-0.8B.
 //!
 //! Реализация архитектуры — в [`super::qwen35`], здесь только обвязка:
-//! загрузка модели, префиксный кэш, потоковая генерация с озвучкой по
-//! предложениям и отменой.
+//! загрузка модели, префиксный кэш, генерация до EOS с отменой.
 //!
 //! Отличие от прежней реализации на candle: логиты приходят сразу
 //! в нужном виде (только последняя позиция, сразу `Vec<f32>`) — сэмплер
@@ -11,7 +10,6 @@
 use super::burn_common::{self, DType};
 use super::config;
 use super::qwen35::{Qwen35Cache, Qwen35Model};
-use super::streaming::{SpeechBuffer, strip_think};
 use super::template;
 use anyhow::{Context, Result, bail};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -189,8 +187,8 @@ impl BurnEngine {
         params_override: Option<config::GenerationParams>,
         cancel: &AtomicBool,
         prefill: Option<&str>,
-        mut on_sentence: impl FnMut(&str),
-        mut on_progress: impl FnMut(&str),
+        on_sentence: impl FnMut(&str),
+        on_progress: impl FnMut(&str),
     ) -> Result<String> {
         let mut prompt = template::build_chat_prompt(system, history, user, self.assistant_prefix);
         if let Some(prefix) = prefill {
@@ -212,8 +210,7 @@ impl BurnEngine {
                 .clone()
         });
         // Бюджет генерации: 0 — без искусственного лимита (весь остаток
-        // контекста). Останов держат EOS, фильтр зацикливания, закрытый
-        // tool-JSON и отмена — но не обрыв длинного ответа по счётчику.
+        // контекста). До EOS останавливаемся только при отмене, зацикливании или исчерпании бюджета.
         let token_budget =
             generation_budget(self.model.rope_len(), context.len(), params.max_tokens);
         if token_budget == 0 {
@@ -242,7 +239,7 @@ impl BurnEngine {
         };
         let mut rng = rand::thread_rng();
         let prompt_len = context.len();
-        let mut suppress_think = false;
+        let mut finished = false;
         let mut loop_hits = 0u32;
         const LOOP_WINDOW: usize = 10;
         const LOOP_MAX_HITS: u32 = 3;
@@ -254,19 +251,6 @@ impl BurnEngine {
         let mut next_pos = context.len();
         let t_prefill = t_prefill.elapsed();
         let t_decode = Instant::now();
-        let mut text = String::new();
-        let mut buf = SpeechBuffer::new();
-
-        // Флаг tool-call: если ответ начинается с <tool>, весь текст идёт
-        // только в буфер, минуя TTS.
-        let mut is_tool_call: Option<bool> = None;
-        let mut tool_probe = String::new();
-        if let Some(prefix) = prefill {
-            text.push_str(prefix);
-            tool_probe.push_str(prefix);
-            is_tool_call = Some(prefix.trim_start().starts_with("<tool>"));
-        }
-
         loop {
             if cancel.load(Ordering::SeqCst) {
                 break;
@@ -286,6 +270,7 @@ impl BurnEngine {
             let tok =
                 super::sampler::sample_top_p(&row, params.temperature, params.top_p, &mut rng);
             if self.eos_ids.contains(&tok) {
+                finished = true;
                 break;
             }
 
@@ -303,64 +288,12 @@ impl BurnEngine {
                 }
             }
 
-            let piece = self
-                .tokenizer
-                .decode(&[tok], true)
-                .map_err(|e| anyhow::anyhow!("Ошибка декодирования токена: {e}"))?;
-
-            let piece = strip_think(&piece, &mut suppress_think);
-            if piece.is_empty() {
-                if context.len() - prompt_len >= token_budget {
-                    break;
-                }
-                logits = self.model.forward(&[tok], next_pos, &mut self.cache)?;
-                next_pos += 1;
-                continue;
-            }
-
-            text.push_str(&piece);
-
-            if is_tool_call.is_none() {
-                tool_probe.push_str(&piece);
-                if tool_probe.trim_start().len() >= 6 {
-                    let trimmed = tool_probe.trim_start();
-                    is_tool_call = Some(trimmed.starts_with("<tool>"));
-                }
-            }
-
-            // JSON инструмента уже валиден — продолжать незачем.
-            if is_tool_call == Some(true) && crate::tools::tool_guard::tool_json_complete(&text) {
-                println!("   ⏹ tool-JSON закрыт — генерация остановлена");
-                break;
-            }
-
-            if is_tool_call == Some(true) {
-                if context.len() - prompt_len >= token_budget {
-                    break;
-                }
-                logits = self.model.forward(&[tok], next_pos, &mut self.cache)?;
-                next_pos += 1;
-                continue;
-            }
-
-            buf.push(&piece, |sentence| {
-                on_sentence(sentence);
-                on_progress(&text);
-            });
-
+            // A well-formed tool JSON can still be a draft. Only EOS ends a turn.
             if context.len() - prompt_len >= token_budget {
                 break;
             }
-            if cancel.load(Ordering::SeqCst) {
-                break;
-            }
-
             logits = self.model.forward(&[tok], next_pos, &mut self.cache)?;
             next_pos += 1;
-        }
-
-        if is_tool_call != Some(true) && !cancel.load(Ordering::SeqCst) {
-            buf.finish(&mut on_sentence);
         }
 
         let decoded = context.len() - prompt_len;
@@ -380,7 +313,20 @@ impl BurnEngine {
 
         self.prefix_cache = context[..next_pos.min(context.len())].to_vec();
 
-        Ok(text)
+        if !finished || cancel.load(Ordering::Acquire) {
+            bail!("Генерация остановлена до конца ответа. Черновик отброшен.");
+        }
+        // Decode the entire sequence once: this also preserves UTF-8 bytes and
+        // thinking markers that span multiple tokenizer pieces.
+        let mut text = prefill.unwrap_or_default().to_owned();
+        text.push_str(
+            &self
+                .tokenizer
+                .decode(&context[prompt_len..], false)
+                .map_err(|e| anyhow::anyhow!("Ошибка декодирования ответа: {e}"))?,
+        );
+        super::final_answer::finish(&text, cancel, on_sentence, on_progress)
+            .map_err(anyhow::Error::msg)
     }
 }
 

@@ -433,3 +433,71 @@ fn active_tab_is_scoped_to_web_origins() {
     );
     assert_eq!(intent::origin("chrome://settings/"), None);
 }
+
+#[test]
+fn web_spoken_without_conjunction() {
+    for (name, host) in [
+        ("Хабр", "habr.com"),
+        ("гитхаб", "github.com"),
+        ("Яндекс Маркет", "market.yandex.ru"),
+        ("Apple Music", "music.apple.com"),
+    ] {
+        let plan = parse(&format!("Открой сайт {name} найди Rust GPUI"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.target, Target::Browser(Some(host.into())));
+        assert_eq!(plan.steps, vec![Step::Search("Rust GPUI".into())]);
+    }
+}
+#[test]
+fn sensitive_field_is_never_search() {
+    for name in [
+        "Search password",
+        "Найти адрес",
+        "Search OTP",
+        "Поиск пароля",
+        "Search CVV",
+    ] {
+        let field = Node {
+            role: Role::Search,
+            name: name.into(),
+            value: String::new(),
+            focused: true,
+            web: true,
+            x: 1,
+            y: 2,
+        };
+        assert!(!field.searchable());
+    }
+}
+
+#[test]
+fn web_uses_existing_focus_and_existing_text() {
+    for filled in [true, false] {
+        let mut os = Fake::new(App::Browser);
+        os.screen.nodes[0].focused = true;
+        if filled {
+            os.screen.nodes[0].value = "книги".into();
+        }
+        os.run(WEB).unwrap();
+        assert!(!os.events.iter().any(|s| s == "click Поиск"));
+        assert_eq!(
+            os.events.iter().filter(|s| *s == "type книги").count(),
+            usize::from(!filled)
+        );
+        assert_eq!(os.events.iter().filter(|s| *s == "enter").count(), 1);
+    }
+}
+#[test]
+fn accessible_labels_require_unique_exact_target() {
+    let mut os = Fake::new(App::Browser);
+    os.screen
+        .nodes
+        .push(node(Role::Button, "Каталог…", true, 200));
+    assert!(named(&os.screen, &["Каталог"], true).unwrap().is_some());
+    os.screen
+        .nodes
+        .push(node(Role::Button, "Каталог", true, 240));
+    assert!(named(&os.screen, &["Каталог"], true).is_err());
+    assert!(named(&os.screen, &["Кат"], true).unwrap().is_none());
+}
