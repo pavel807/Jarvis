@@ -22,7 +22,9 @@ env:
 
 jobs:
   mac:
-    runs-on: macos-15
+    # uzu-engine compiles Metal 4.0 kernels (macOS 26.4+ SDK): macos-15 ships
+    # Xcode 16.4, whose Metal compiler only supports up to metal3.2.
+    runs-on: macos-26
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
@@ -32,12 +34,11 @@ jobs:
       - name: Check native dependencies
         run: |
           test "$(uname -m)" = arm64
-          xcrun --find metal || xcodebuild -downloadComponent MetalToolchain
-          xcrun --find metal
+          bash tools/packaging/check-metal.sh
           cargo metadata --format-version 1 --no-deps --locked >/dev/null
       - name: Test Dive and the command router
         run: |
-          cargo test --locked -p jarvis-dive_exp --features freefall --lib
+          cargo test --locked -p jarvis-dive --features freefall --lib
           bash tools/packaging/check-dialog.sh
       - name: Build and verify Jarvis
         run: |

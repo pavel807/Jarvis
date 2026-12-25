@@ -1,7 +1,7 @@
 [Setup]
 AppId={{CD164073-0C55-4CA5-A262-A4256FBC67A9}
 AppName=Jarvis
-AppVersion=7.0.5
+AppVersion=7.0.6
 DefaultDirName={localappdata}\Programs\Jarvis
 DefaultGroupName=Jarvis
 DisableProgramGroupPage=yes

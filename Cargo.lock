@@ -6326,7 +6326,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jarvis-cli"
-version = "7.0.5"
+version = "7.0.6"
 dependencies = [
  "anyhow",
  "jarvis-core",
@@ -6334,7 +6334,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-core"
-version = "7.0.5"
+version = "7.0.6"
 dependencies = [
  "anyhow",
  "atspi 0.30.0",
@@ -6345,7 +6345,7 @@ dependencies = [
  "cpal",
  "flate2",
  "hound",
- "jarvis-dive_exp",
+ "jarvis-dive",
  "jarvis-endpoint",
  "memmap2",
  "minimp3",
@@ -6377,8 +6377,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "jarvis-dive_exp"
-version = "7.0.5"
+name = "jarvis-dive"
+version = "7.0.6"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6414,12 +6414,12 @@ dependencies = [
 
 [[package]]
 name = "jarvis-ui"
-version = "7.0.5"
+version = "7.0.6"
 dependencies = [
  "anyhow",
  "gpui-kit",
  "jarvis-core",
- "jarvis-dive_exp",
+ "jarvis-dive",
  "jarvis-island",
  "serde",
  "serde_json",
@@ -10977,7 +10977,7 @@ checksum = "8c63890bd112432d974bab5e562a256e2ea23c6b690c02f0e2210d774e6ead2b"
 
 [[package]]
 name = "spark"
-version = "7.0.5"
+version = "7.0.6"
 dependencies = [
  "logos 0.16.2",
  "tempfile",

@@ -2,8 +2,8 @@
 //! apply this policy at dispatch, including replayed and configured commands.
 use super::tool_call::ToolCall as T;
 use crate::platform::desktop::DesktopAction as D;
-use jarvis_dive_exp::drive::protect;
-pub(crate) use jarvis_dive_exp::drive::protect::PROTECTED;
+use jarvis_dive::drive::protect;
+pub(crate) use jarvis_dive::drive::protect::PROTECTED;
 use std::path::Path;
 
 pub fn app_name(name: &str) -> bool {

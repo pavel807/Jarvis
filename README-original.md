@@ -77,7 +77,7 @@ bash tools/packaging/make_payload.sh
 "cd app"
 "bun install"
 "bun run tauri build"  # до 7.0.4 и ранее(включая 7.0.4)
-Еще идет оптимизация и доработка gpui app(с 7.0.5)
+Еще идет оптимизация и доработка gpui app(с 7.0.6)
 ```
 
 Готовый бандл лежит в `app/src-tauri/target/release/bundle/` (`.app`,

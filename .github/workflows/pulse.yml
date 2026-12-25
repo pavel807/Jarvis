@@ -29,12 +29,13 @@ jobs:
           path: dist/Jarvis/
           if-no-files-found: error
   mac:
-    runs-on: macos-latest
+    # uzu-engine needs Metal 4.0 (Xcode 26.4+), so pin the macOS 26 arm64 image.
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Check Metal
-        run: xcrun --find metal || xcodebuild -downloadComponent MetalToolchain
+        run: bash tools/packaging/check-metal.sh
       - name: Test and build
         run: |
           bash crates/jarvis-ui/verify-voice-ui.sh

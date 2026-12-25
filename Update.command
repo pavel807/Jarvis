@@ -1,11 +1,11 @@
 #!/bin/bash
-# Apply only to matching Jarvis Adaptive 7.0.5 sources. Compatible with macOS Bash 3.
+# Apply only to matching Jarvis Adaptive 7.0.6 sources. Compatible with macOS Bash 3.
 set -euo pipefail
 fail() { echo "$*" >&2; exit 1; }
 [[ $# = 1 ]] || fail 'Укажите корень старого проекта. Пример — bash Update.command ~/Projects/Rust/Jarvis_GPUI'
 src=$(cd "$(dirname "$0")" && pwd -P)
 dst=$(cd "$1" && pwd -P)
-[[ -f "$dst/Cargo.toml" && -f "$dst/crates/adaptive/Cargo.toml" && -f "$dst/crates/jarvis-ui/Cargo.toml" ]] || fail 'Нужен корень проекта Jarvis Adaptive 7.0.5.'
+[[ -f "$dst/Cargo.toml" && -f "$dst/crates/adaptive/Cargo.toml" && -f "$dst/crates/jarvis-ui/Cargo.toml" ]] || fail 'Нужен корень проекта Jarvis Adaptive 7.0.6.'
 digest() {
     local line
     line=$(shasum -a 256 < "$1") || return 1

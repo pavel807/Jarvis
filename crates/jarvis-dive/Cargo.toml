@@ -1,5 +1,5 @@
 [package]
-name = "jarvis-dive_exp"
+name = "jarvis-dive"
 version.workspace = true
 edition.workspace = true
 description = "Jarvis Dive. Native foreground navigation and optional local computer-use planner."
@@ -22,11 +22,11 @@ unicode-normalization = { version = "0.1", optional = true }
 tempfile = "3"
 
 [lib]
-name = "jarvis_dive_exp"
+name = "jarvis_dive"
 path = "src/lib.rs"
 
 [[bin]]
-name = "jarvis_dive_exp"
+name = "jarvis_dive"
 path = "src/main.rs"
 required-features = ["freefall"]
 

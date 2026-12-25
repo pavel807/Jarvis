@@ -53,9 +53,9 @@ bash ~/Downloads/Update-Agent.command ~/Projects/Rust/Jarvis_GPUI
 ## Проверка сборки
 
 ```sh
-cargo test --locked -p jarvis-dive_exp --features freefall --lib
-cargo check --locked -p jarvis-dive_exp --lib --target aarch64-apple-darwin
-cargo check --locked -p jarvis-dive_exp --lib --target x86_64-pc-windows-msvc
+cargo test --locked -p jarvis-dive --features freefall --lib
+cargo check --locked -p jarvis-dive --lib --target aarch64-apple-darwin
+cargo check --locked -p jarvis-dive --lib --target x86_64-pc-windows-msvc
 ```
 
 В Linux выполнены 109 тестов Dive и отдельно 3 теста модуля обмена изображениями, включая локальный тестовый сервер с заданным ответом. Проверены типы платформенных модулей захвата и панели. Проверки не заменяют запуск на Mac и Windows с реальными разрешениями, приложениями и выбранной моделью. Для первой проверки выберите нетребовательное окно без личных данных, проверьте метку в подсказках и остановку через Esc. Затем попробуйте фоновый поиск.

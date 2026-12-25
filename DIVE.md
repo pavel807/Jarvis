@@ -42,20 +42,20 @@ bash ~/Downloads/Update-Jarvis.command ~/Projects/Rust/Jarvis_GPUI
 
 В [Freefall](https://github.com/walidboulanouar/freefall) я изучил [основной цикл агента](https://github.com/walidboulanouar/freefall/blob/main/src/freefall/brain/loop.py). Взял подход к работе с элементами интерфейса и перепроверке действий. В этой версии локальные команды разбираются на ограниченную последовательность шагов. Перед каждым вводом Rust получает актуальное состояние окна. Для свободных формулировок остаются обычный цикл Jarvis с инструментами ui_read, ui_click, ui_type и пошаговый режим с подтверждением. Полного соответствия всем возможностям Freefall нет.
 
-- В crates/jarvis-dive_exp/src/drive находятся распознавание команд, поиск элементов, контроль смены окна, чтение состояния и тесты. mac.rs использует Accessibility и Core Graphics. win.rs использует UI Automation и Win32 SendInput. Для нового пути не требуются JavaScript, Node, Python, расширение браузера и cliclick.
+- В crates/jarvis-dive/src/drive находятся распознавание команд, поиск элементов, контроль смены окна, чтение состояния и тесты. mac.rs использует Accessibility и Core Graphics. win.rs использует UI Automation и Win32 SendInput. Для нового пути не требуются JavaScript, Node, Python, расширение браузера и cliclick.
 - В crates/jarvis-core/src/dive.rs находятся локальная диспетчеризация, блокировка одновременного ввода, отмена и сообщения о ходе работы. Встроенный browser_js отключён, включая старые сохранённые действия. Другие подсистемы старого Jarvis, включая озвучку audio.cpp и отдельные платформенные утилиты, не переписывались целиком.
 - Сайты с невидимыми для Accessibility элементами, нестандартными полями, всплывающими окнами, неоднозначными подписями или слишком большими деревьями могут потребовать ручного шага. Подтверждение изменения страницы не гарантирует качество найденных результатов. Формы авторизации, оплата, отправка и звонки не входят в автоматический сценарий. Фильтры надписей и адресов не гарантируют безопасность произвольного сайта. Используйте доверенные страницы. Для сложной задачи проверьте действие в пошаговом режиме.
 
 ## Диагностика
 
-Из корня проекта можно отдельно собрать CLI. В Windows используйте target\debug\jarvis_dive_exp.exe или `dist\Jarvis\Jarvis Dive.exe` после упаковки.
+Из корня проекта можно отдельно собрать CLI. В Windows используйте target\debug\jarvis_dive.exe или `dist\Jarvis\Jarvis Dive.exe` после упаковки.
 
 ```sh
-cargo build --locked -p jarvis-dive_exp --features freefall --bin jarvis_dive_exp
-./target/debug/jarvis_dive_exp --plan "Джарвис открой телефон и найди контакт Мама"
-./target/debug/jarvis_dive_exp --inspect
-./target/debug/jarvis_dive_exp --run "открой телефон и найди контакт Мама"
-cargo test --locked -p jarvis-dive_exp --features freefall --lib
+cargo build --locked -p jarvis-dive --features freefall --bin jarvis_dive
+./target/debug/jarvis_dive --plan "Джарвис открой телефон и найди контакт Мама"
+./target/debug/jarvis_dive --inspect
+./target/debug/jarvis_dive --run "открой телефон и найди контакт Мама"
+cargo test --locked -p jarvis-dive --features freefall --lib
 ```
 
 - `--plan` печатает план без нажатий.

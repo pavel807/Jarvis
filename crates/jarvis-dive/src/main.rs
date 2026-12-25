@@ -3,14 +3,14 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use jarvis_dive_exp::act::executor::NopSink;
-use jarvis_dive_exp::brain::Brain;
-use jarvis_dive_exp::brain::drive::Drive;
-use jarvis_dive_exp::capture::screen::FrameSource;
-use jarvis_dive_exp::config::BrainConfig;
-use jarvis_dive_exp::providers::{FakeProvider, ModelProvider};
-use jarvis_dive_exp::types::Frame;
-use jarvis_dive_exp::ui::elements::parse_table;
+use jarvis_dive::act::executor::NopSink;
+use jarvis_dive::brain::Brain;
+use jarvis_dive::brain::drive::Drive;
+use jarvis_dive::capture::screen::FrameSource;
+use jarvis_dive::config::BrainConfig;
+use jarvis_dive::providers::{FakeProvider, ModelProvider};
+use jarvis_dive::types::Frame;
+use jarvis_dive::ui::elements::parse_table;
 
 struct StaticSource {
     frames: Vec<Frame>,
@@ -57,7 +57,7 @@ fn run_demo(task: &str, scripts: Option<Vec<String>>) {
         Some(s) => FakeProvider::new("scripted", Some(s)),
         None => FakeProvider::demo(),
     };
-    println!("Dive {} — offline dry run", jarvis_dive_exp::VERSION);
+    println!("Dive {} — offline dry run", jarvis_dive::VERSION);
     println!("Provider: {}", provider.name());
 
     let cfg = BrainConfig {
@@ -98,7 +98,7 @@ fn run_demo(task: &str, scripts: Option<Vec<String>>) {
 }
 
 fn inspect_icons() {
-    let icons = jarvis_dive_exp::ui::svg::all_icons();
+    let icons = jarvis_dive::ui::svg::all_icons();
     println!("Icons: {}", icons.len());
     for (name, svg) in &icons {
         println!("  {name}: {} bytes", svg.len());
@@ -106,7 +106,7 @@ fn inspect_icons() {
 }
 
 fn parse_line_demo(line: &str) {
-    let mut parser = jarvis_dive_exp::commands::LineParser::new();
+    let mut parser = jarvis_dive::commands::LineParser::new();
     match parser.parse_line(line, 0) {
         Some(cmd) => {
             println!("verb = {} args={} raw={}", cmd.verb, cmd.args, cmd.raw);
@@ -119,7 +119,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(|s| s.as_str()) {
         Some("--version") | Some("-V") => {
-            println!("freefall {}", jarvis_dive_exp::VERSION);
+            println!("freefall {}", jarvis_dive::VERSION);
         }
         Some("--icons") => inspect_icons(),
         Some("--plan" | "--run" | "--inspect") => {
@@ -158,7 +158,7 @@ fn main() {
             let path = match args.get(1) {
                 Some(p) => p,
                 None => {
-                    eprintln!("usage: jarvis-dive_exp --script <file> [task]");
+                    eprintln!("usage: jarvis-dive --script <file> [task]");
                     std::process::exit(2);
                 }
             };
@@ -182,11 +182,11 @@ fn main() {
         }
         Some("--help") | Some("-h") | None => {
             println!(
-                "jarvis-dive_exp {} — local computer-use agent",
-                jarvis_dive_exp::VERSION
+                "jarvis-dive {} — local computer-use agent",
+                jarvis_dive::VERSION
             );
             println!(
-                "Usage: jarvis_dive_exp [--plan <text> | --run <text> | --inspect | --icons | --parse <line> | --task <text> | --demo <text> | --script <file> [task]]"
+                "Usage: jarvis_dive [--plan <text> | --run <text> | --inspect | --icons | --parse <line> | --task <text> | --demo <text> | --script <file> [task]]"
             );
             println!(
                 "--plan prints the local plan. --run sends real input. --inspect checks the foreground app after 3s. --task opens the Jarvis desktop review panel. --script and --demo do not send input."
@@ -203,7 +203,7 @@ fn main() {
 }
 
 fn navigation(args: &[String]) -> Result<(), String> {
-    use jarvis_dive_exp::drive;
+    use jarvis_dive::drive;
     if args[0] == "--inspect" {
         #[cfg(any(windows, target_os = "macos"))]
         {

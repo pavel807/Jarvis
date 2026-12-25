@@ -6,7 +6,7 @@ use super::apps::is_permission_error;
 use super::apps::osascript;
 use super::apps::permission_hint;
 use crate::platform::BrowserJsOutcome;
-use jarvis_dive_exp::drive::{self, Desktop};
+use jarvis_dive::drive::{self, Desktop};
 
 /// Какое приложение реально играет музыку: нативная «Музыка» или браузер.
 ///

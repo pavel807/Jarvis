@@ -7,7 +7,7 @@ use jarvis_core::{
         desktop::{DesktopAction as A, MouseButton as B, ScrollDirection as D},
     },
 };
-use jarvis_dive_exp::{
+use jarvis_dive::{
     act::executor::{CommandSink, DesktopSink},
     drive::protect,
     redact,
@@ -100,7 +100,7 @@ impl Panel {
                 self.status = "Шаг выполнен. Можно проверить результат следующим шагом.".into();
                 self.history.push(text);
                 if let Ok(Some((_, total))) =
-                    jarvis_dive_exp::review::next_step(&self.goal, self.history.len() - 1)
+                    jarvis_dive::review::next_step(&self.goal, self.history.len() - 1)
                 {
                     self.status = if self.history.len() == total {
                         format!("Готово · выполнено {total} из {total}")
@@ -471,7 +471,7 @@ impl JarvisView {
             v.dive.history.clear();
             v.dive.goal = goal.clone();
         }
-        let sequence = match jarvis_dive_exp::review::next_step(&goal, v.dive.history.len()) {
+        let sequence = match jarvis_dive::review::next_step(&goal, v.dive.history.len()) {
             Ok(s) => s,
             Err(e) => {
                 v.dive.status = e;
@@ -591,7 +591,7 @@ impl JarvisView {
                     b.on_click(cx.listener(move |v, _, _, cx| {
                         let goal = v.dive.input.read(cx).value().trim().to_owned();
                         let goal =
-                            jarvis_dive_exp::drive::pilot::request(&goal).map_or(goal, |t| t.goal);
+                            jarvis_dive::drive::pilot::request(&goal).map_or(goal, |t| t.goal);
                         if goal.trim().is_empty() {
                             v.dive.status = "Сначала напишите задачу".into();
                         } else {

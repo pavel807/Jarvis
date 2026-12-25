@@ -5,7 +5,7 @@ use crate::{
     llm,
     store::events::{EventTx, JarvisEvent},
 };
-use jarvis_dive_exp::drive::{self, Plan};
+use jarvis_dive::drive::{self, Plan};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},

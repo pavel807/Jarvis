@@ -7,7 +7,7 @@ plutil -lint macos/Info.plist
 plutil -lint crates/adaptive/Info.plist
 cargo metadata --locked --format-version 1 --no-deps >/dev/null
 cargo check --locked -p jarvis-ui
-cargo test --locked -p jarvis-dive_exp --features freefall --lib
+cargo test --locked -p jarvis-dive --features freefall --lib
 cargo test --locked -p jarvis-island -p island-macos --lib
 cargo test --locked -p jarvis-ui --bin jarvis-ui layout::tests
 cargo test --locked -p jarvis-ui --bin jarvis-ui downloads::tests

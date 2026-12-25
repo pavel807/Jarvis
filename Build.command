@@ -32,7 +32,7 @@ case "$mode" in
   plist=macos/Info.plist
   echo "Собираю помощника и остров. При первом запуске Cargo загрузит зависимости."
   cargo rustc --release --locked --target-dir "$out" -p jarvis-ui --bin jarvis-ui -- -C link-arg=-Wl,-rpath,@executable_path
-  cargo build --release --locked --target-dir "$out" -p jarvis-dive_exp -p jarvis-island --features jarvis-dive_exp/freefall --bin jarvis_dive_exp --bin island
+  cargo build --release --locked --target-dir "$out" -p jarvis-dive -p jarvis-island --features jarvis-dive/freefall --bin jarvis_dive --bin island
   ;;
  island)
   process="Jarvis Island"
@@ -59,7 +59,7 @@ if [[ "$mode" == voice ]]; then
   helpers="$app/Contents/Helpers"
   mkdir -p "$helpers"
   install -m 755 "$out/release/island" "$helpers/Jarvis Island"
-  install -m 755 "$out/release/jarvis_dive_exp" "$helpers/Jarvis Dive"
+  install -m 755 "$out/release/jarvis_dive" "$helpers/Jarvis Dive"
   for f in "$helpers"/*; do codesign --force --sign - "$f"; done
   shopt -s nullglob
   dylibs=("$out/release"/libaudiocpp*.dylib "$out/release"/libggml*.dylib)

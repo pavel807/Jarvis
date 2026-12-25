@@ -9,8 +9,8 @@
   <key>CFBundleDisplayName</key><string>Jarvis</string>
   <key>CFBundleIconFile</key><string>Reactor.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>7.0.5</string>
-  <key>CFBundleVersion</key><string>70504</string>
+  <key>CFBundleShortVersionString</key><string>7.0.6</string>
+  <key>CFBundleVersion</key><string>70600</string>
   <key>LSMinimumSystemVersion</key><string>14.2</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>Джарвис использует микрофон для фразы активации и голосовых команд.</string>

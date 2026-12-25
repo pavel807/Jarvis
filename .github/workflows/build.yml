@@ -15,4 +15,5 @@ jobs:
           cargo metadata --format-version 1 --no-deps --locked >/dev/null
           bash -n Build.command
           bash -n tools/packaging/make-mac.sh
+          bash -n tools/packaging/check-metal.sh
           bash tools/packaging/check-dialog.sh

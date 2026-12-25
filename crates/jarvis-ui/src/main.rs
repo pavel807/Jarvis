@@ -46,7 +46,7 @@ fn main() {
             }
             #[cfg(all(feature = "dive", any(windows, target_os = "macos")))]
             jarvis_island::guide::open(cx, || {
-                use jarvis_dive_exp::drive::pilot::Mode;
+                use jarvis_dive::drive::pilot::Mode;
                 let state = jarvis_core::dive::hud()?;
                 Some(jarvis_island::guide::Badge {
                     step: state.cue.step,

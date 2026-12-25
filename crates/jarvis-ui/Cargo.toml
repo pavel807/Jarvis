@@ -11,7 +11,7 @@ path = "src/main.rs"
 [dependencies]
 jarvis-island = { path = "../adaptive" }
 jarvis-core = { path = "../jarvis-core" }
-jarvis-dive_exp = { path = "../jarvis-dive_exp", optional = true, features = ["freefall"] }
+jarvis-dive = { path = "../jarvis-dive", optional = true, features = ["freefall"] }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -19,4 +19,4 @@ gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-fas
 
 [features]
 default = ["dive"]
-dive = ["dep:jarvis-dive_exp"]
+dive = ["dep:jarvis-dive"]

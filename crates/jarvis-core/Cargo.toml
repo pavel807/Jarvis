@@ -40,8 +40,8 @@ rubato.workspace = true
 # tokio нужен uzu_backend на всех платформах: свой multi-thread runtime
 # (Engine uzu требует tokio-контекст) и таймауты на сетевые операции.
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time"] }
-# --- Dive (jarvis-dive_exp, экспериментальный computer-use агент) ---
-jarvis-dive_exp = { path = "../jarvis-dive_exp" }
+# --- Dive (jarvis-dive, computer-use агент) ---
+jarvis-dive = { path = "../jarvis-dive" }
 
 # spark (плагины с десктопной автоматизацией) и wake-слово (RustPotter) —
 # только не-iOS: на телефоне нет окон/клавиатуры/мыши, а слушание включается
@@ -131,7 +131,7 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 [features]
 default = []
 # Экспериментальная фича: Freefall-агент (computer-use). Нестабильно.
-freefall_agent = ["jarvis-dive_exp/freefall"]
+freefall_agent = ["jarvis-dive/freefall"]
 
 [dev-dependencies]
 # Примерам нужен burn: создание устройства и чтение логитов для сверки.

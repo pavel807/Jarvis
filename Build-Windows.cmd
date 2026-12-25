@@ -27,9 +27,9 @@ set "CXXFLAGS=%CXXFLAGS% /MT"
 set "RUSTFLAGS=%RUSTFLAGS% -C target-feature=+crt-static"
 echo [1/3] Checking the project and Dive...
 cargo metadata --locked --format-version 1 --no-deps >nul || goto :failed
-cargo test --locked --target %TRIPLE% -p jarvis-dive_exp --features freefall --lib || goto :failed
+cargo test --locked --target %TRIPLE% -p jarvis-dive --features freefall --lib || goto :failed
 echo [2/3] Building Jarvis and Dive for Windows x64...
-cargo build --locked --release --target %TRIPLE% -p jarvis-ui -p jarvis-dive_exp -p jarvis-island --bin island --features jarvis-dive_exp/freefall --bin jarvis-ui --bin jarvis_dive_exp || goto :failed
+cargo build --locked --release --target %TRIPLE% -p jarvis-ui -p jarvis-dive -p jarvis-island --bin island --features jarvis-dive/freefall --bin jarvis-ui --bin jarvis_dive || goto :failed
 if not exist "%OUT%\audiocpp.dll" goto :noaudio
 echo [3/3] Preparing the application...
 set "DIST=%CD%\dist\Jarvis"
@@ -44,7 +44,7 @@ if exist "%DIST%\." (
 )
 copy /y "%OUT%\jarvis-ui.exe" "%STAGE%\Jarvis.exe" >nul || goto :stagefail
 copy /y "%OUT%\island.exe" "%STAGE%\Jarvis Island.exe" >nul || goto :stagefail
-copy /y "%OUT%\jarvis_dive_exp.exe" "%STAGE%\Jarvis Dive.exe" >nul || goto :stagefail
+copy /y "%OUT%\jarvis_dive.exe" "%STAGE%\Jarvis Dive.exe" >nul || goto :stagefail
 copy /y "%OUT%\*.dll" "%STAGE%\" >nul || goto :stagefail
 if not exist "%STAGE%\commands.toml" copy /y "commands.toml" "%STAGE%\" >nul || goto :stagefail
 for %%F in (LIVE.md DIVE.md PULSE.md JARVIS.md) do copy /y "%%F" "%STAGE%\" >nul || goto :stagefail

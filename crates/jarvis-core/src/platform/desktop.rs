@@ -229,7 +229,7 @@ fn output_text(bin: &str, output: Output) -> Result<String, String> {
 
 #[cfg(target_os = "macos")]
 fn execute_macos(action: &DesktopAction) -> Result<String, String> {
-    use jarvis_dive_exp::drive::manual;
+    use jarvis_dive::drive::manual;
     let key_name =
         |key: &str| normalize_key(key).ok_or_else(|| format!("Неизвестная клавиша «{key}»"));
     match action {

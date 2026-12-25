@@ -513,7 +513,7 @@ pub(super) fn execute_inner(
         return crate::dive::native_tool(&call);
         #[cfg(not(any(windows, target_os = "macos")))]
         if let ToolCall::UiClick { name, .. } = &call
-            && !jarvis_dive_exp::drive::protect::navigation(name)
+            && !jarvis_dive::drive::protect::navigation(name)
         {
             return ToolOutcome::fail(super::policy::PROTECTED);
         }
