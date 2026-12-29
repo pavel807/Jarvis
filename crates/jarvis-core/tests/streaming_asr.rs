@@ -56,8 +56,13 @@ fn живой_поток_даёт_текст_и_совпадает_с_офлай
             return;
         }
     };
+
     let offline = stt.transcribe(&audio).expect("оффлайн-распознавание");
 
+    assert!(
+        !offline.trim().is_empty(),
+        "на образце речи получен пустой текст"
+    );
     // Живой проход: ровно как в движке.
     let mut stream = stt.open_stream(640).expect("живая сессия");
     stream.start().expect("старт потока");

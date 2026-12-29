@@ -73,7 +73,11 @@ pub fn open_path(path: &str, log: Option<&dyn Fn(String)>) -> ToolOutcome {
             return ToolOutcome::fail(policy::PROTECTED);
         };
         match open::that(&p) {
-            Ok(_) => ToolOutcome::ok("Открываю папку"),
+            Ok(_) => {
+                let what = if p.is_dir() { "папку" } else { "файл" };
+                let name = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy();
+                ToolOutcome::ok(format!("Открываю {what} «{name}»."))
+            }
             Err(e) => ToolOutcome::fail(format!("Не удалось открыть {}: {e}", p.display())),
         }
     }
@@ -172,9 +176,7 @@ fn encode_url(url: &str) -> String {
 fn encode_url_part(part: &str, keep: &str) -> String {
     let mut out = String::with_capacity(part.len());
     for ch in part.chars() {
-        if ch.is_ascii_alphanumeric() || keep.contains(ch) {
-            out.push(ch);
-        } else if ch == '%' {
+        if ch.is_ascii_alphanumeric() || keep.contains(ch) || ch == '%' {
             out.push(ch);
         } else {
             let mut buf = [0u8; 4];

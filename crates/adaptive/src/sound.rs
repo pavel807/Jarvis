@@ -66,48 +66,55 @@ impl Worker {
         let (tx, rx) = mpsc::channel();
         let snapshot = Arc::new(Mutex::new(State::default()));
         let state = snapshot.clone();
-        std::thread::Builder::new().name("Jarvis Sound".into()).spawn(move || {
-            let mut failed_until = Instant::now();
-            let mut pending = None;
-            loop {
-                let (level, muted) = island_macos::system_sound();
-                *state.lock().unwrap_or_else(|e| e.into_inner()) = State {
-                    level,
-                    muted,
-                    failed: Instant::now() < failed_until,
-                };
-                let mut cmd = match pending
-                    .take()
-                    .map(Ok)
-                    .unwrap_or_else(|| rx.recv_timeout(Duration::from_millis(450)))
-                {
-                    Ok(c) => c,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                };
-                if matches!(cmd, Change::Set(_)) {
-                    std::thread::sleep(Duration::from_millis(16));
-                    while let Ok(next) = rx.try_recv() {
-                        if matches!(next, Change::Set(_)) {
-                            cmd = next;
-                        } else {
-                            pending = Some(next);
-                            break;
+        std::thread::Builder::new()
+            .name("Jarvis Sound".into())
+            .spawn(move || {
+                let mut failed_until = Instant::now();
+                let mut pending = None;
+                loop {
+                    let (level, muted) = island_macos::system_sound();
+                    *state.lock().unwrap_or_else(|e| e.into_inner()) = State {
+                        level,
+                        muted,
+                        failed: Instant::now() < failed_until,
+                    };
+                    let mut cmd = match pending
+                        .take()
+                        .map(Ok)
+                        .unwrap_or_else(|| rx.recv_timeout(Duration::from_millis(450)))
+                    {
+                        Ok(c) => c,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    };
+                    if matches!(cmd, Change::Set(_)) {
+                        std::thread::sleep(Duration::from_millis(16));
+                        while let Ok(next) = rx.try_recv() {
+                            if matches!(next, Change::Set(_)) {
+                                cmd = next;
+                            } else {
+                                pending = Some(next);
+                                break;
+                            }
                         }
                     }
+                    let ok = match cmd {
+                        Change::Set(n) => island_macos::change_volume(Some(n), 0),
+                        Change::Step(delta) => island_macos::change_volume(None, delta),
+                        Change::Mute(mute) => island_macos::system_mute(mute),
+                    };
+                    failed_until = if ok {
+                        Instant::now()
+                    } else {
+                        Instant::now() + Duration::from_secs(2)
+                    };
                 }
-                let ok = match cmd {
-                    Change::Set(n) => island_macos::change_volume(Some(n), 0),
-                    Change::Step(delta) => island_macos::change_volume(None, delta),
-                    Change::Mute(mute) => island_macos::system_mute(mute),
-                };
-                failed_until = if ok {
-                    Instant::now()
-                } else {
-                    Instant::now() + Duration::from_secs(2)
-                };
-            }
-        }).expect("Jarvis Sound worker");
+            })
+            .expect("Jarvis Sound worker");
         Self { snapshot, tx }
     }
 }
+
+// Background commands use the same OS endpoint as the volume slider.
+#[cfg(any(windows, target_os = "macos"))]
+pub use island_macos::{change_volume, system_mute, system_sound};

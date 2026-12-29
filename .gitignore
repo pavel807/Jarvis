@@ -3,15 +3,19 @@
 /build
 /dist
 /payload
+/release-files/
+/.jarvis-backup.*/
 # Артефакты CI (docker buildx outputs, скачанные из Actions)
 /out
 
 # Модели и кеши (скачиваются/создаются при запуске)
 /models
+/Jarvis-models/*/
 /train
 /resources/tts_cache/
 
 # Пользовательские данные и секреты
+/jarvis.redb
 settings.toml
 sites.json
 cookies.json

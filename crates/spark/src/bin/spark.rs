@@ -48,8 +48,7 @@ impl ImportResolver {
 
         let tokens: Vec<lexer::Token> = lexer::Token::lexer(&source)
             .map(|res| res.map_err(|e| format!("Ошибка лексера: {:?}", e)))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e)?;
+            .collect::<Result<Vec<_>, _>>()?;
 
         let mut module_parser = parser::Parser::new(tokens);
         let module_ast = module_parser.parse();
@@ -157,10 +156,10 @@ fn main() {
         }
         if args[i].starts_with("--release") || args[i] == "-r" {
             opt_level = 3;
-            if let Some(level) = args[i].split('=').nth(1) {
-                if let Ok(l) = level.parse::<i32>() {
-                    opt_level = l.clamp(1, 3);
-                }
+            if let Some(level) = args[i].split('=').nth(1)
+                && let Ok(l) = level.parse::<i32>()
+            {
+                opt_level = l.clamp(1, 3);
             }
         }
     }

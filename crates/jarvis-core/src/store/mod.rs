@@ -4,7 +4,10 @@
 pub mod calc;
 pub mod commands;
 pub mod db;
-pub mod events;
+pub use crate::foundation::events;
 pub mod jokes;
 pub mod open_actions;
 pub mod topic;
+
+pub mod choice;
+pub mod memory;

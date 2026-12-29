@@ -10,7 +10,7 @@ use std::{
     process::Command,
     sync::{
         Arc,
-        atomic::AtomicBool,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver},
     },
 };
@@ -103,18 +103,6 @@ fn sequence(job: Job, send: mpsc::Sender<Event>, stop: Arc<AtomicBool>) {
 fn bundle() -> Option<PathBuf> {
     flow::bundled(&std::env::current_exe().ok()?)
 }
-fn marker() -> PathBuf {
-    jarvis_core::paths::app_data_dir().join("permissions-setup-v1")
-}
-fn remember() {
-    if bundle().is_some() {
-        let path = marker();
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(path, b"shown\n");
-    }
-}
 pub(super) struct Setup {
     auto: bool,
     states: [Status; 5],
@@ -125,20 +113,12 @@ pub(super) struct Setup {
     notice: Option<String>,
 }
 impl Setup {
-    pub(super) fn pending_start(&self) -> bool {
-        self.auto
-    }
     pub(super) fn refresh(&mut self) {
         self.begin(Job::Scan)
     }
     pub(super) fn new() -> Self {
         let first = std::env::args_os().nth(1);
-        let auto = flow::auto_setup(
-            bundle().is_some(),
-            marker().exists(),
-            first.as_deref() == Some(std::ffi::OsStr::new("--setup-permissions")),
-            first.as_deref() == Some(std::ffi::OsStr::new("--dive")),
-        );
+        let auto = flow::auto_setup(bundle().is_some(), first.as_deref());
         Self {
             auto,
             states: [Status::Unknown; 5],
@@ -202,9 +182,6 @@ impl Setup {
                     }
                 }
                 Ok(Event::Done) => {
-                    if *job == Job::All {
-                        remember()
-                    }
                     changed |= *job != Job::Scan;
                     self.cancel();
                 }
@@ -254,7 +231,7 @@ impl Drop for Setup {
 
 impl JarvisView {
     pub(super) fn access_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.welcome {
+        if self.launch != super::Launch::Done {
             return;
         }
         if self.access.auto {
@@ -264,7 +241,6 @@ impl JarvisView {
         }
         if self.screen != Screen::Integrations {
             if self.access.interactive() {
-                remember();
                 self.access.cancel();
             }
             return;
@@ -418,7 +394,6 @@ impl JarvisView {
             actions = actions.child(Button::new("defer-access").label("Позже").on_click(
                 cx.listener(|v, _, _, cx| {
                     v.access.cancel();
-                    remember();
                     v.screen = Screen::Overview;
                     cx.notify()
                 }),

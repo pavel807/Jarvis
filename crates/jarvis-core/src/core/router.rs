@@ -104,6 +104,13 @@ const UNAMBIGUOUS: &[&str] = &[
     "заведи напоминание",
 ];
 
+/// Imperatives from the action router must not be consumed as window descriptions.
+pub(crate) fn command_word(word: &str) -> bool {
+    !word.ends_with("ть")
+        && !matches!(word, "терминал" | "shell" | "скрипт" | "скриншот")
+        && UNAMBIGUOUS.contains(&word)
+}
+
 /// Может быть и действием, и вопросом. Решает окружение.
 const AMBIGUOUS_VERBS: &[&str] = &[
     "покажи",
@@ -532,9 +539,12 @@ pub fn explicit_web_request(text: &str) -> bool {
         "расскажи про",
         "расскажи о",
     ];
-    if WHO_PREFIXES.iter().any(|p| t.starts_with(p)) {
-        return true;
-    }
+    WHO_PREFIXES.iter().any(|p| t.starts_with(p)) || web_source_requested(&t)
+}
+
+/// Unlike a factual prefix, an explicit source overrides the window context.
+/// Input must already be lowercased.
+pub(crate) fn web_source_requested(t: &str) -> bool {
     [
         "интернет",
         "погугли",
@@ -675,10 +685,12 @@ const CORE_TOOLS: &str = "\
   read_page {\"url\":\"…\"} — прочитать страницу: из открытой вкладки браузера (с твоим входом) или по HTTP
   calc {\"expr\":\"23400*0.17\"} — точная арифметика: проценты, крупные числа, скобки
   system_info — система; notify {\"title\":\"..\",\"body\":\"..\"} — уведомление; clipboard_write {\"text\":\"..\"} — буфер
+  set_volume {\"percent\":40} — системная громкость от 0 до 100. Подставляй запрошенное значение.
+  run_command {\"name\":\"mute\"} — отключить системный звук, unmute — включить, get_volume — проверить, volume_up и volume_down — изменить на 5 пунктов. Эти команды встроены.
   desktop_input — только прокрутка, перемещение курсора и навигация. Для клика укажи имя через ui_click.
-  ui_read — прочитать экран: приложение, окна, кнопки, поля, меню
-  ui_click {\"role\":\"button\",\"name\":\"Продолжить\",\"app\":\"Имя\"} — нажать элемент по имени (роли: button, checkbox, radio button, pop up button, link)
-  ui_type {\"name\":\"Поиск\",\"text\":\"запрос\",\"submit\":true} — поиск или фильтр по имени поля
+  ui_read — узнать доступные кнопки, поля и вкладки активного окна. Для обычных приложений браузер не нужен.
+  ui_click {\"role\":\"button\",\"name\":\"Настройки\",\"app\":\"Имя\"} — нажать доступную кнопку навигации по точному имени.
+  ui_type {\"name\":\"Поиск\",\"text\":\"запрос\",\"submit\":false} — поиск в приложении. submit=true доступен только для поиска на сайте.
   wait {\"seconds\":2} — пауза между шагами: вернёт свежее состояние, отдельный вызов для проверки не нужен";
 
 /// Срезы инструментов: в промпт попадают только те, что нужны по интенту.
@@ -756,7 +768,7 @@ const TOOL_SLICES: &[(&str, &[&str], &str)] = &[
             "кликни",
             "нажми",
         ],
-        "  window {\"action\":\"minimize\",\"app\":\"имя\"} — окна: minimize/maximize/fullscreen/close/focus/list; без app — Джарвис, «активное» — передний план\n  window: {\"action\":\"desktop\",\"desktop\":\"3\"} — стол 3; movetodesktop {app,desktop} — окно на стол; minimizeall — свернуть все окна; half_left/half_right {app} — окно на половину экрана («рядом» = два вызова); вкладки браузера: tab_new (новая), tab_close, tab_close_all, tab_restore (вернуть закрытую), tab_next/tab_prev {app: браузер или активное}; соседний стол: desktop_next/desktop_prev; переключить окно: window_next\n  window: столы, раскладка, вкладки — только window; desktop_input — мышь и клавиатура\n  open_utils {\"tab\":\"timer\"} — открыть окно утилит; tab: timer | stopwatch | calendar (без tab — таймер)\n  close_utils — закрыть окно утилит\n  play_reactor_intro — показать сборку реактора ещё раз (анимация интерфейса)\n  set_volume {\"percent\":50} / set_brightness {\"percent\":70}\n  desktop_input {\"action\":\"type_text\",\"text\":\"текст\"} — ввод текста\n  screen_read — считать текст с экрана через OCR (строки с координатами: клик по надписи через desktop_input click)\n  desktop_input {\"action\":\"press_key\",\"key\":\"ENTER\"} — клавиша\n  desktop_input {\"action\":\"hotkey\",\"keys\":[\"CTRL\",\"S\"]} — сочетание\n  desktop_input {\"action\":\"scroll\",\"direction\":\"down\",\"amount\":3} — прокрутка\n  screenshot / lock_screen / sleep",
+        "  window {\"action\":\"minimize\",\"app\":\"имя\"} — окна: minimize/maximize/fullscreen/close/focus/list; без app — Джарвис, «активное» — передний план\n  window: {\"action\":\"desktop\",\"desktop\":\"3\"} — стол 3; movetodesktop {app,desktop} — окно на стол; minimizeall — свернуть все окна; half_left/half_right {app} — окно на половину экрана («рядом» = два вызова); вкладки браузера: tab_new (новая), tab_close, tab_close_all, tab_restore (вернуть закрытую), tab_next/tab_prev {app: браузер или активное}; соседний стол: desktop_next/desktop_prev; переключить окно: window_next\n  window: столы, раскладка, вкладки — только window; desktop_input — мышь и клавиатура\n  open_utils {\"tab\":\"timer\"} — открыть окно утилит; tab: timer | stopwatch | calendar (без tab — таймер)\n  close_utils — закрыть окно утилит\n  play_reactor_intro — показать сборку реактора ещё раз (анимация интерфейса)\n  set_brightness {\"percent\":70}\n  desktop_input {\"action\":\"type_text\",\"text\":\"текст\"} — ввод текста\n  screen_read — считать текст с экрана через OCR (строки с координатами: клик по надписи через desktop_input click)\n  desktop_input {\"action\":\"press_key\",\"key\":\"ENTER\"} — клавиша\n  desktop_input {\"action\":\"hotkey\",\"keys\":[\"CTRL\",\"S\"]} — сочетание\n  desktop_input {\"action\":\"scroll\",\"direction\":\"down\",\"amount\":3} — прокрутка\n  screenshot / lock_screen / sleep",
     ),
     (
         "таймеры",
@@ -902,8 +914,24 @@ fn tool_block_for(prompt: &str) -> String {
     let compact = normalize(prompt);
     let mut out = String::new();
     out.push_str(CORE_TOOLS);
-    for (_name, keywords, body) in TOOL_SLICES {
-        if keywords.iter().any(|k| compact.contains(&normalize(k))) {
+    let semantic = crate::embeddings::shared().and_then(|index| {
+        index
+            .scores(
+                "Выбери группу инструментов для выполнения запроса",
+                prompt,
+                TOOL_SLICES
+                    .iter()
+                    .map(|(name, keys, _)| format!("{name}: {}", keys.join(", "))),
+            )
+            .ok()?
+            .into_iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .filter(|(_, score)| *score >= 0.55)
+            .map(|(i, _)| i)
+    });
+    for (i, (_name, keywords, body)) in TOOL_SLICES.iter().enumerate() {
+        if semantic == Some(i) || keywords.iter().any(|k| compact.contains(&normalize(k))) {
             out.push('\n');
             out.push_str(body);
         }
@@ -1088,7 +1116,7 @@ const PLAN_LEADING_NOISE: &[&str] = &[
 
 /// Слова, которые не являются частью имени приложения/файла, — общий
 /// словарь обвязки живёт в [`crate::io::request::FILLERS`].
-
+///
 /// Токены с сохранением символов пути/URL: обычный `clean_text` вырезает
 /// точки и слэши, после чего «example.com» и «~/Downloads» уже не отличить.
 fn plan_tokens(prompt: &str) -> Vec<String> {

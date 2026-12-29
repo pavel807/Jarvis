@@ -29,7 +29,7 @@ pub fn capture_frame() -> Frame {
         y: 0.0,
         width_pt: f64::from(w),
         height_pt: f64::from(h),
-        scale: if cfg!(target_os="macos"){2.0}else{1.0},
+        scale: if cfg!(target_os = "macos") { 2.0 } else { 1.0 },
         is_main: true,
     };
     Frame {
@@ -141,7 +141,7 @@ fn temp_capture_path() -> Option<PathBuf> {
 }
 
 /// Read a finished capture and remove the temp file.
-#[cfg(any(windows, test, target_os="macos"))]
+#[cfg(any(windows, test, target_os = "macos"))]
 fn read_capture(tmp: &std::path::Path) -> Vec<u8> {
     let bytes = std::fs::read(tmp).unwrap_or_default();
     let _ = std::fs::remove_file(tmp);

@@ -146,16 +146,15 @@ pub fn parse(text: &str) -> ToolParse {
                 | "right_click"
                 | "move_mouse"
                 | "scroll_mouse"
-        ) {
-            if let Some(map) = args.as_object_mut() {
-                let action = match invoked.as_str() {
-                    "mouse_click" => "click",
-                    "move_mouse" => "move",
-                    "scroll_mouse" => "scroll",
-                    other => other,
-                };
-                map.insert("action".into(), Value::String(action.into()));
-            }
+        ) && let Some(map) = args.as_object_mut()
+        {
+            let action = match invoked.as_str() {
+                "mouse_click" => "click",
+                "move_mouse" => "move",
+                "scroll_mouse" => "scroll",
+                other => other,
+            };
+            map.insert("action".into(), Value::String(action.into()));
         }
     }
 
@@ -194,12 +193,12 @@ pub fn raw_call(text: &str) -> Option<(String, std::collections::HashMap<String,
     };
     let args = args
         .into_iter()
-        .filter_map(|(k, val)| {
+        .map(|(k, val)| {
             let text = match val {
                 Value::String(s) => s,
                 other => other.to_string(),
             };
-            Some((k, text))
+            (k, text)
         })
         .collect();
     Some((raw_name, args))
@@ -453,9 +452,7 @@ pub(super) fn build_call(name: &str, args: &Value) -> Option<Result<ToolCall, St
     // состав известен только загрузчику плагинов.
     #[cfg(not(target_os = "ios"))]
     if crate::net::plugins::is_plugin_tool(name) {
-        if crate::net::plugins::find(name).is_none() {
-            return None;
-        }
+        crate::net::plugins::find(name)?;
         return Some(Ok(ToolCall::PluginRun {
             tool: name.to_string(),
             args: args.clone(),

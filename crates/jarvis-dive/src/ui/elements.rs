@@ -728,6 +728,43 @@ pub fn element_role_of(el: &Value) -> String {
     element_role(el)
 }
 
+pub fn element_name(el: &Value) -> String {
+    for k in NAME_KEYS {
+        if let Some(v) = el_str(el, k) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return t.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+pub fn element_role(el: &Value) -> String {
+    let r = el_str(el, "role").unwrap_or("");
+    let short = r.strip_prefix("AX").unwrap_or(r).to_lowercase();
+    if short.is_empty() {
+        "element".into()
+    } else {
+        short
+    }
+}
+
+pub fn quote(text: &str) -> String {
+    let escaped = text
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\t', "\\t");
+    format!("\"{escaped}\"")
+}
+
+pub const NAME_KEYS: &[&str] = &["title", "label", "placeholder", "help", "id"];
+
+pub(crate) fn el_str<'a>(el: &'a Value, key: &str) -> Option<&'a str> {
+    el.get(key).and_then(|v| v.as_str())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -811,41 +848,4 @@ mod tests {
             "textfield \"Name\" = \"Jev\"; button \"Go\""
         );
     }
-}
-
-pub fn element_name(el: &Value) -> String {
-    for k in NAME_KEYS {
-        if let Some(v) = el_str(el, k) {
-            let t = v.trim();
-            if !t.is_empty() {
-                return t.to_string();
-            }
-        }
-    }
-    String::new()
-}
-
-pub fn element_role(el: &Value) -> String {
-    let r = el_str(el, "role").unwrap_or("");
-    let short = r.strip_prefix("AX").unwrap_or(r).to_lowercase();
-    if short.is_empty() {
-        "element".into()
-    } else {
-        short
-    }
-}
-
-pub fn quote(text: &str) -> String {
-    let escaped = text
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\t', "\\t");
-    format!("\"{escaped}\"")
-}
-
-pub const NAME_KEYS: &[&str] = &["title", "label", "placeholder", "help", "id"];
-
-pub(crate) fn el_str<'a>(el: &'a Value, key: &str) -> Option<&'a str> {
-    el.get(key).and_then(|v| v.as_str())
 }

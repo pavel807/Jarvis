@@ -268,7 +268,7 @@ pub fn remember_channel_post_in(
         at: now,
     });
     // Свежие сверху, старые — в хвост и за порог.
-    posts.sort_by(|a, b| b.at.cmp(&a.at));
+    posts.sort_by_key(|p| std::cmp::Reverse(p.at));
     // На один канал — не больше лимита: иначе один болтливый канал вытеснит
     // остальные, и про них Jarvis ничего не скажет.
     let mut per_channel: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();

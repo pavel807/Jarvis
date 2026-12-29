@@ -261,3 +261,6 @@ pub fn set_dock_icon(bytes: &[u8]) {
 
 #[cfg(target_os = "windows")]
 use super::win::overlay as platform;
+
+#[cfg(windows)]
+pub use platform::IslandMask;

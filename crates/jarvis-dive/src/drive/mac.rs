@@ -18,6 +18,8 @@ unsafe extern "C" {
     fn CFEqual(a: Ref, b: Ref) -> u8;
     fn CFGetTypeID(v: Ref) -> usize;
     fn CFStringGetTypeID() -> usize;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFNumberGetValue(number: Ref, kind: isize, out: *mut c_void) -> u8;
     fn CFArrayGetTypeID() -> usize;
     fn CFStringCreateWithBytes(
         a: Ref,
@@ -39,6 +41,7 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> u8;
     fn AXUIElementCreateSystemWide() -> Ref;
+    fn AXUIElementCreateApplication(pid: i32) -> Ref;
     fn AXUIElementGetPid(el: Ref, pid: *mut i32) -> i32;
     fn AXUIElementGetTypeID() -> usize;
     fn AXUIElementCopyAttributeValue(el: Ref, key: Ref, v: *mut Ref) -> i32;
@@ -51,7 +54,10 @@ unsafe extern "C" {
     fn CGEventCreateKeyboardEvent(src: Ref, key: u16, down: u8) -> Ref;
     fn CGEventSetFlags(event: Ref, flags: u64);
     fn CGEventKeyboardSetUnicodeString(event: Ref, len: usize, units: *const u16);
+    fn CGEventSetIntegerValueField(ev: Ref, field: u32, value: i64);
     fn CGEventPost(tap: u32, event: Ref);
+    fn CGEventPostToPid(pid: i32, event: Ref);
+    fn CGEventSourceSecondsSinceLastEventType(state: i32, event: u32) -> f64;
     fn CGEventSourceKeyState(state: i32, key: u16) -> u8;
 }
 #[link(name = "CoreServices", kind = "framework")]
@@ -80,13 +86,17 @@ impl Obj {
         })
     }
     fn attr(&self, key: &str) -> Option<Self> {
-        let k = Self::string(key)?;
+        self.read_attr(key).ok()
+    }
+    fn read_attr(&self, key: &str) -> Result<Self, i32> {
+        let k = Self::string(key).ok_or(-25201)?;
         let mut value = null();
         // SAFETY: self is an AX element. k and the out pointer are valid through the copy.
-        if unsafe { AXUIElementCopyAttributeValue(self.0, k.0, &mut value) } != 0 {
-            return None;
+        let status = unsafe { AXUIElementCopyAttributeValue(self.0, k.0, &mut value) };
+        if status != 0 {
+            return Err(status);
         }
-        Self::owned(value)
+        Self::owned(value).ok_or(-25212)
     }
     fn text(&self, key: &str) -> String {
         let Some(v) = self.attr(key) else {
@@ -107,6 +117,21 @@ impl Obj {
                 return CStr::from_bytes_until_nul(&bytes)
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default();
+            }
+        }
+        String::new()
+    }
+    fn tab_state(&self) -> String {
+        let Some(value) = self.attr("AXValue") else {
+            return String::new();
+        };
+        let mut number = 0i32;
+        // SAFETY: only read CFNumber as kCFNumberSInt32Type (3) into an i32.
+        unsafe {
+            if CFGetTypeID(value.0) == CFNumberGetTypeID()
+                && CFNumberGetValue(value.0, 3, (&mut number as *mut i32).cast()) != 0
+            {
+                return number.to_string();
             }
         }
         String::new()
@@ -144,12 +169,19 @@ impl Obj {
             return true;
         }
         let mut next = self.attr("AXParent");
-        for _ in 0..10 {
+        // Firefox and SwiftUI can insert many nameless AX groups.
+        for _ in 0..32 {
             let Some(at) = next else { break };
             if at.same(parent) {
                 return true;
             }
+            if at.text("AXRole") == "AXWindow" {
+                break;
+            }
             next = at.attr("AXParent");
+            if next.as_ref().is_some_and(|up| up.same(&at)) {
+                break;
+            }
         }
         false
     }
@@ -181,19 +213,44 @@ fn system() -> Result<Obj> {
         Obj::owned(AXUIElementCreateSystemWide()).ok_or("Нет доступа к интерфейсу.".into())
     }
 }
-fn select_front(general: bool) -> Result<(Window, Obj, Obj, String)> {
+fn focused_application() -> Result<Obj> {
     let sys = system()?;
-    let app = sys.attr("AXFocusedApplication").ok_or(CHANGED)?;
+    match sys.read_attr("AXFocusedApplication") {
+        Ok(app) => Ok(app),
+        // The system-wide AX proxy can time out while per-process AX still works.
+        Err(-25204) => {
+            let pid = objc2_app_kit::NSWorkspace::sharedWorkspace()
+                .frontmostApplication()
+                .map(|app| app.processIdentifier())
+                .filter(|pid| *pid > 0)
+                .ok_or(CHANGED)?;
+            // SAFETY: positive PID from AppKit; Obj owns the Create-rule reference.
+            let app = Obj::owned(unsafe { AXUIElementCreateApplication(pid) }).ok_or(CHANGED)?;
+            if !app.bool_is("AXFrontmost", true) {
+                return Err(CHANGED.into());
+            }
+            Ok(app)
+        }
+        Err(code) => Err(format!(
+            "macOS не сообщила активное приложение (AX {code}). Выберите окно и повторите."
+        )),
+    }
+}
+fn select_front(general: bool) -> Result<(Window, Obj, Obj, String)> {
+    let app = focused_application()?;
     let mut pid = 0;
     let mut buf = [0u8; 4096];
     // SAFETY: app owns the focused AX application and the process path buffer is writable.
     unsafe {
         AXUIElementSetMessagingTimeout(app.0, 0.5);
-        if AXUIElementGetPid(app.0, &mut pid) != 0
-            || pid <= 0
-            || proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) <= 0
-        {
-            return Err(CHANGED.into());
+        if AXUIElementGetPid(app.0, &mut pid) != 0 || pid <= 0 {
+            return Err("Не удалось определить процесс активного окна.".into());
+        }
+        if proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) <= 0 {
+            return Err(format!(
+                "Не удалось проверить приложение окна: {}",
+                std::io::Error::last_os_error()
+            ));
         }
     }
     let path = CStr::from_bytes_until_nul(&buf)
@@ -225,7 +282,7 @@ fn select_front(general: bool) -> Result<(Window, Obj, Obj, String)> {
     let win = app
         .attr("AXFocusedWindow")
         .or_else(|| app.attr("AXMainWindow"))
-        .ok_or(CHANGED)?;
+        .ok_or("У приложения нет доступного активного окна. Выберите окно и повторите.")?;
     // SAFETY: hash the live window object, never its title (which changes on navigation).
     let id = unsafe { CFHash(win.0) };
     Ok((
@@ -255,6 +312,7 @@ struct Tree {
     until: Instant,
     area: bool,
     secure: bool,
+    calculator: bool,
 }
 impl Tree {
     fn visit(&mut self, el: &Obj, inside: bool, depth: usize) {
@@ -284,7 +342,15 @@ impl Tree {
                 self.screen.url = url
             }
         }
+        let phone = self.screen.window.app == App::Phone && !web;
+        let container = phone
+            && matches!(
+                raw.as_str(),
+                "AXGroup" | "AXList" | "AXOutline" | "AXTable" | "AXSection"
+            );
         let role = match raw.as_str() {
+            "AXHeading" if phone => Some(Role::Row),
+            _ if container => Some(Role::Row),
             "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" => {
                 let sub = el.text("AXSubrole");
                 if sub == "AXSecureTextField" {
@@ -326,24 +392,48 @@ impl Tree {
             if name.is_empty() && !field {
                 name = el.text("AXValue")
             }
+            let metadata = if phone && raw == "AXButton" {
+                let labels = [
+                    el.text("AXDescription"),
+                    el.text("AXHelp"),
+                    el.text("AXIdentifier"),
+                ];
+                if name.is_empty() {
+                    name = labels
+                        .iter()
+                        .find(|t| !t.is_empty())
+                        .cloned()
+                        .unwrap_or_default()
+                }
+                labels.join("\n")
+            } else {
+                String::new()
+            };
             if name.is_empty() && (field || role == Role::Button) {
                 name = el.text("AXIdentifier")
             }
-            if field || !name.is_empty() {
+            let section_container = container && super::phone::section(&name);
+            if field || (!name.is_empty() && (!container || section_container)) {
                 let n = Node {
                     role,
                     name,
-                    value: if field {
+                    value: if field || (self.calculator && role == Role::Text) {
                         el.text("AXValue")
+                    } else if role == Role::Tab && !web {
+                        el.tab_state()
                     } else if role == Role::Link {
                         el.text("AXURL")
                     } else {
-                        String::new()
+                        metadata
                     },
                     focused: field && el.bool_is("AXFocused", true),
                     web,
                     x: (p.x + size.x / 2.).round() as i32,
-                    y: (p.y + size.y / 2.).round() as i32,
+                    y: if section_container {
+                        p.y.round() as i32
+                    } else {
+                        (p.y + size.y / 2.).round() as i32
+                    },
                 };
                 // SAFETY: keep this AX reference alive exactly as long as the snapshot.
                 if let Some(r) = Obj::owned(unsafe { CFRetain(el.0) }) {
@@ -365,21 +455,29 @@ impl Tree {
             el.attr("AXChildren")
         };
         let Some(children) = children else { return };
+        children.for_each_element(|child| {
+            self.visit(child, web, depth + 1);
+            self.seen < 1300 && Instant::now() <= self.until
+        });
+    }
+}
+impl Obj {
+    fn for_each_element(&self, mut visit: impl FnMut(&Obj) -> bool) {
+        let children = self;
         // SAFETY: the array owns each checked child for the traversal. Retain before borrowing recursively.
         unsafe {
             if CFGetTypeID(children.0) != CFArrayGetTypeID() {
                 return;
             }
-            for i in 0..CFArrayGetCount(children.0) {
-                if self.seen >= 1300 || Instant::now() > self.until {
-                    break;
-                }
+            for i in 0..CFArrayGetCount(children.0).min(2048) {
                 let c = CFArrayGetValueAtIndex(children.0, i);
                 if c.is_null() || CFGetTypeID(c) != AXUIElementGetTypeID() {
                     continue;
                 }
-                if let Some(child) = Obj::owned(CFRetain(c)) {
-                    self.visit(&child, web, depth + 1)
+                if let Some(child) = Obj::owned(CFRetain(c))
+                    && !visit(&child)
+                {
+                    break;
                 }
             }
         }
@@ -406,13 +504,17 @@ pub struct Native {
     expected: Option<App>,
 }
 impl Native {
+    fn element(&self, id: usize) -> Option<&Obj> {
+        self.refs.get(id)
+    }
+
     fn check(&self, s: &Screen, node: &Node, typing: bool) -> Result<()> {
         let (w, app, win) = front()?;
         if w != s.window || self.escape() {
             return Err(CHANGED.into());
         }
         let i = s.nodes.iter().position(|v| v == node).ok_or(CHANGED)?;
-        let target = self.refs.get(i).ok_or(CHANGED)?;
+        let target = self.element(i).ok_or(CHANGED)?;
         if !target.child_of(&win) && !target.attr("AXWindow").is_some_and(|a| a.same(&win)) {
             return Err(CHANGED.into());
         }
@@ -466,13 +568,29 @@ impl Desktop for Native {
         if self.expected.is_some_and(|kind| kind != window.app) {
             return Err("Целевое окно не появилось на переднем плане.".into());
         }
-        self.read(window, &app, &win, false)
+        self.read(window, &app, &win, None)
     }
     fn escape(&self) -> bool {
         // SAFETY: read only the current Escape state.
         unsafe { CGEventSourceKeyState(0, 53) != 0 }
     }
     fn send(&mut self, s: &Screen, action: Input<'_>) -> Result<()> {
+        self.send_checked(s, action, &|| false)
+    }
+    fn send_checked(
+        &mut self,
+        s: &Screen,
+        action: Input<'_>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        let guard = || {
+            if cancelled() || self.escape() {
+                Err(STOP.to_owned())
+            } else {
+                Ok(())
+            }
+        };
+        guard()?;
         const CMD: u64 = 1 << 20;
         match action {
             Input::Click(n) => {
@@ -481,6 +599,7 @@ impl Desktop for Native {
                     x: n.x as f64,
                     y: n.y as f64,
                 };
+                guard()?;
                 for k in [5, 1, 2] {
                     // SAFETY: CGEventPost borrows each owned mouse event.
                     unsafe {
@@ -493,32 +612,30 @@ impl Desktop for Native {
             Input::Replace(n, text) => {
                 self.check(s, n, true)?;
                 if !n.value.is_empty() {
+                    guard()?;
                     keyboard(0, CMD, &[])?;
                     std::thread::sleep(Duration::from_millis(40));
                     self.check(s, n, true)?
                 }
-                let mut chunk = Vec::new();
-                for ch in text.chars() {
-                    if chunk.len() >= 16 {
-                        self.check(s, n, true)?;
-                        keyboard(0, 0, &chunk)?;
-                        chunk.clear()
-                    }
-                    chunk.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
-                }
-                if !chunk.is_empty() {
+                let mut units = Vec::with_capacity(16);
+                type_chunks(text, cancelled, |part| {
+                    units.clear();
+                    units.extend(part.encode_utf16());
                     self.check(s, n, true)?;
-                    keyboard(0, 0, &chunk)?
-                }
+                    guard()?;
+                    keyboard(0, 0, &units)
+                })?;
             }
             Input::Submit(n) => {
                 self.check(s, n, true)?;
+                guard()?;
                 keyboard(36, 0, &[])?
             }
             Input::Scroll(_) | Input::Back => {
                 if front()?.0 != s.window {
                     return Err(CHANGED.into());
                 }
+                guard()?;
                 match action {
                     Input::Back => keyboard(33, CMD, &[])?,
                     Input::Scroll(d) => keyboard(if d > 0 { 121 } else { 116 }, 0, &[])?,
@@ -534,7 +651,6 @@ impl Desktop for Native {
 pub mod manual {
     use super::*;
     unsafe extern "C" {
-        fn CGEventSetIntegerValueField(ev: Ref, field: u32, value: i64);
         fn CGEventCreateScrollWheelEvent(
             source: Ref,
             units: u32,
@@ -544,7 +660,7 @@ pub mod manual {
         ) -> Ref;
     }
     fn foreground() -> Result<(i32, Obj)> {
-        let app = system()?.attr("AXFocusedApplication").ok_or(CHANGED)?;
+        let app = focused_application()?;
         let mut pid = 0;
         // SAFETY: the focused application lives through the synchronous pid lookup.
         if unsafe { AXUIElementGetPid(app.0, &mut pid) } != 0 || pid <= 0 {
@@ -733,7 +849,13 @@ pub mod manual {
 }
 
 impl Native {
-    fn read(&mut self, window: Window, app: &Obj, win: &Obj, private: bool) -> Result<Screen> {
+    fn read(
+        &mut self,
+        window: Window,
+        app: &Obj,
+        win: &Obj,
+        bound_process: Option<&str>,
+    ) -> Result<Screen> {
         if window.app == App::Browser && self.enabled != Some(window.pid) {
             let key = Obj::string("AXManualAccessibility").ok_or(CHANGED)?;
             // SAFETY: request Chromium's public accessibility tree, no page scripts.
@@ -754,9 +876,10 @@ impl Native {
             until: Instant::now() + Duration::from_secs(2),
             area: false,
             secure: false,
+            calculator: bound_process == Some("Calculator"),
         };
         t.visit(win, false, 0);
-        if private && t.secure {
+        if bound_process.is_some() && t.secure {
             return Err("Окно содержит защищённое поле. Анализ остановлен.".into());
         }
         if t.seen >= 1300 || Instant::now() > t.until {
@@ -767,7 +890,7 @@ impl Native {
     }
 }
 
-use super::pilot::{Action, Op, Rect as Area};
+use super::protocol::{Action, Op, Rect as Area};
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXUIElementPerformAction(item: Ref, action: Ref) -> i32;
@@ -781,6 +904,10 @@ pub struct Bound {
     win: Obj,
 }
 impl Bound {
+    /// Identity only. Permission checks still run in select() and observe().
+    pub fn foreground_window() -> Result<Window> {
+        select_front(true).map(|w| w.0)
+    }
     pub fn select() -> Result<Self> {
         let (window, app, win, name) = select_front(true)?;
         check_process(window.pid, &name)?;
@@ -812,17 +939,36 @@ impl Bound {
         if rect.width < 48 || rect.height < 48 {
             return Err(CHANGED.into());
         }
-        let s = self
-            .native
-            .read(self.window.clone(), &self.app, &self.win, true)?;
+        let s = self.native.read(
+            self.window.clone(),
+            &self.app,
+            &self.win,
+            Some(&self.process),
+        )?;
         Ok((s, rect))
     }
     pub fn apply(&self, s: &Screen, a: &Action) -> Result<()> {
-        if s.window != self.window || self.native.escape() {
+        self.apply_checked(s, a, || false)
+    }
+    /// Recheck after any slow accessibility queries and before each write.
+    pub fn apply_checked(
+        &self,
+        s: &Screen,
+        a: &Action,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<()> {
+        let check = || -> Result<()> {
+            if cancelled() || self.native.escape() {
+                return Err("Остановлено.".into());
+            }
+            Ok(())
+        };
+        check()?;
+        if s.window != self.window {
             return Err(CHANGED.into());
         }
         let n = s.nodes.get(a.id).ok_or(CHANGED)?;
-        let el = self.native.refs.get(a.id).ok_or(CHANGED)?;
+        let el = self.native.element(a.id).ok_or(CHANGED)?;
         if !el.child_of(&self.win) && !el.attr("AXWindow").is_some_and(|w| w.same(&self.win)) {
             return Err(CHANGED.into());
         }
@@ -841,6 +987,7 @@ impl Bound {
         }
         let action = |e: &Obj, name: &str| -> Result<()> {
             let k = Obj::string(name).ok_or(CHANGED)?;
+            check()?;
             // SAFETY: both AX element and its action string are retained for this call.
             let code = unsafe { AXUIElementPerformAction(e.0, k.0) };
             if code == 0 {
@@ -858,6 +1005,7 @@ impl Bound {
                 }
                 let k = Obj::string("AXValue").ok_or(CHANGED)?;
                 let val = Obj::string(t).ok_or(CHANGED)?;
+                check()?;
                 // SAFETY: AXValue receives an owned CFString in a previously checked field.
                 if unsafe { AXUIElementSetAttributeValue(el.0, k.0, val.0) } == 0 {
                     Ok(())
@@ -888,5 +1036,393 @@ impl Bound {
                 Err("Не вижу область прокрутки.".into())
             }
         }
+    }
+}
+
+/// No global input monitor. Only consult HID idle time and never the actual keys.
+pub fn recent_input(ms: u64) -> bool {
+    // SAFETY: this reads the system's monotonic input counters, no pointers or hooks.
+    [1, 3, 5, 6, 7, 10, 12, 22, 25].iter().any(|&event| unsafe {
+        CGEventSourceSecondsSinceLastEventType(1, event) < ms as f64 / 1000.0
+    })
+}
+
+// Retry only an unavailable read, never an input or a policy decision.
+// All retries of an already bound selection use the original AXWindow.
+fn phone_read<T>(why: &str, mut read: impl FnMut() -> Result<T>) -> Result<T> {
+    for pause in [0, 28, 66] {
+        if pause != 0 {
+            std::thread::sleep(Duration::from_millis(pause));
+        }
+        if Native::default().escape() {
+            return Err(STOP.into());
+        }
+        match read() {
+            Err(reason) if reason == CHANGED => continue,
+            result => return result,
+        }
+    }
+    Err(why.to_owned())
+}
+
+impl Bound {
+    fn phone_front() -> Result<Self> {
+        let (window, app, win, process) = phone_read(
+            "Не удалось прочитать активное окно macOS. Откройте поиск в «Телефоне» и проверьте Универсальный доступ.",
+            || select_front(true),
+        )?;
+        if window.app != App::Phone {
+            return Err(
+                "Оставьте «Телефон» на переднем плане и покажите результаты поиска.".into(),
+            );
+        }
+        check_process(window.pid, &process)?;
+        let target = Self {
+            window,
+            app,
+            win,
+            process,
+            native: Native::default(),
+        };
+        if target.win.bool_is("AXModal", true) || target.win.text("AXSubrole") == "AXDialog" {
+            return Err("Перед звонком откройте в «Телефоне» поиск по имени контакта.".into());
+        }
+        Ok(target)
+    }
+    fn verify_phone_window(&self) -> Result<()> {
+        let (win, _, focused, _) = phone_read(
+            "macOS не вернула активное окно «Телефона». Оставьте его на переднем плане.",
+            || select_front(true),
+        )?;
+        if win != self.window || win.app != App::Phone || !focused.same(&self.win) {
+            return Err("Активно другое окно. Вернитесь к результатам поиска в «Телефоне».".into());
+        }
+        if focused.bool_is("AXMinimized", true)
+            || focused.bool_is("AXModal", true)
+            || focused.text("AXSubrole") == "AXDialog"
+        {
+            return Err("Откройте окно поиска «Телефона» и закройте диалог поверх него.".into());
+        }
+        Ok(())
+    }
+    fn resolve_call(
+        &mut self,
+        grab: fn(&Window, Area) -> Result<phone::Pixels>,
+    ) -> Result<(Screen, phone::Choice, Option<usize>)> {
+        let selection = phone::acquire(
+            || {
+                self.verify_phone_window()?;
+                phone_read(
+                    "Не удалось прочитать границы окна «Телефона». Разверните его и проверьте Универсальный доступ.",
+                    || self.observe(),
+                )
+            },
+            grab,
+        )?;
+        self.verify_phone_window()?;
+        Ok(selection)
+    }
+    fn visual_target(&self, (x, y): (i32, i32)) -> Result<Option<Obj>> {
+        self.verify_phone_window()?;
+        let sys = system()?;
+        let mut el = phone_read(
+            "macOS не смогла определить элемент под трубкой. Убедитесь, что окно «Телефона» видно целиком.",
+            || {
+                self.verify_phone_window()?;
+                let mut hit = null();
+                // SAFETY: system object is retained. This is only a hit test,
+                // never a click. A successful copy transfers one AX reference.
+                if unsafe { AXUIElementCopyElementAtPosition(sys.0, x as f32, y as f32, &mut hit) }
+                    != 0
+                {
+                    return Err(CHANGED.into());
+                }
+                Obj::owned(hit).ok_or_else(|| CHANGED.into())
+            },
+        )?;
+        if !el
+            .attr("AXWindow")
+            .map_or_else(|| el.child_of(&self.win), |w| w.same(&self.win))
+        {
+            return Err("Трубка перекрыта другим окном или macOS не подтвердила её принадлежность «Телефону».".into());
+        }
+        for _ in 0..32 {
+            let role = el.text("AXRole");
+            if el.bool_is("AXHidden", true)
+                || el.bool_is("AXEnabled", false)
+                || matches!(
+                    role.as_str(),
+                    "AXWebArea"
+                        | "AXTextField"
+                        | "AXSecureTextField"
+                        | "AXMenu"
+                        | "AXSheet"
+                        | "AXDialog"
+                        | "AXLink"
+                )
+            {
+                return Err(
+                    "В точке вызова находится недоступный элемент или диалог. Звонок отменён."
+                        .into(),
+                );
+            }
+            if role == "AXButton" {
+                let meta = ["AXTitle", "AXDescription", "AXIdentifier", "AXHelp"]
+                    .map(|k| el.text(k))
+                    .join(" ")
+                    .to_lowercase();
+                if meta.contains("facetime") {
+                    return Err("macOS обозначила кнопку как FaceTime. Звонок на телефонный номер не подтверждён. Ничего не нажимал.".into());
+                }
+                if [
+                    "video",
+                    "видео",
+                    "voicemail",
+                    "delete",
+                    "удал",
+                    "cancel",
+                    "отмен",
+                    "redial",
+                    "endcall",
+                    "end call",
+                ]
+                .iter()
+                .any(|w| meta.contains(w))
+                {
+                    return Err(
+                        "Вместо аудиозвонка обнаружена другая кнопка. Проверьте строку контакта."
+                            .into(),
+                    );
+                }
+                let pos = el
+                    .xy("AXPosition", 1)
+                    .ok_or("macOS не вернула положение кнопки вызова.")?;
+                let dim = el
+                    .xy("AXSize", 2)
+                    .ok_or("macOS не вернула размер кнопки вызова.")?;
+                if !(9.0..=66.).contains(&dim.x)
+                    || !(9.0..=66.).contains(&dim.y)
+                    || (pos.x + dim.x * 0.5 - x as f64).abs() > 7.0
+                    || (pos.y + dim.y * 0.5 - y as f64).abs() > 7.0
+                {
+                    return Err(
+                        "Границы кнопки не совпадают с трубкой рядом с именем. Звонок отменён."
+                            .into(),
+                    );
+                }
+                return Ok(Some(el));
+            }
+            if el.same(&self.win) {
+                return Ok(None);
+            }
+            el = el
+                .attr("AXParent")
+                .ok_or("Не удалось проверить, в какой строке находится трубка.")?;
+        }
+        Err("Не удалось проверить кнопку в интерфейсе «Телефона».".into())
+    }
+    fn number_target(
+        &mut self,
+        name: &str,
+        number: &str,
+    ) -> Result<(Screen, phone::Choice, usize)> {
+        self.verify_phone_window()?;
+        let (screen, area) = self.observe()?;
+        let (choice, id) = phone::numbered(&screen, &area, name, number)?;
+        let element = self.native.element(id).ok_or(CHANGED)?;
+        let node = screen.nodes.get(id).ok_or(CHANGED)?;
+        if element.text("AXRole") != "AXButton" || element.text("AXDescription") != node.name {
+            return Err(CHANGED.into());
+        }
+        self.native.check(&screen, node, false)?;
+        self.verify_phone_window()?;
+        Ok((screen, choice, id))
+    }
+    pub fn preview_number(name: &str, number: &str) -> Result<phone::Choice> {
+        let mut target = Self::phone_front()?;
+        let (_, first, _) = target.number_target(name, number)?;
+        let (_, latest, _) = target.number_target(name, number)?;
+        phone::Pending::new(first).check(&latest)?;
+        Ok(latest)
+    }
+    pub fn preview_call(grab: fn(&Window, Area) -> Result<phone::Pixels>) -> Result<phone::Choice> {
+        let mut target = Self::phone_front()?;
+        let (_, choice, id) = target.resolve_call(grab)?;
+        if id.is_none() {
+            // A handset icon may represent FaceTime. Check its AX owner before asking for consent.
+            drop(target.visual_target(choice.point())?);
+        }
+        Ok(choice)
+    }
+    pub fn confirm_call(
+        pending: phone::Pending,
+        stop: impl Fn() -> bool,
+        grab: fn(&Window, Area) -> Result<phone::Pixels>,
+    ) -> Result<String> {
+        if stop() {
+            return Err(STOP.into());
+        }
+        let mut target = Self::phone_front()?;
+        let (screen, choice, id) = if let Some(number) = pending.number() {
+            let (screen, choice, index) = target.number_target(pending.name(), number)?;
+            (screen, choice, Some(index))
+        } else {
+            target.resolve_call(grab)?
+        };
+        pending.check(&choice)?;
+        if let Some(id) = id {
+            let el = target
+                .native
+                .element(id)
+                .ok_or("Приложение перестало показывать кнопку вызова.")?;
+            if el.text("AXRole") != "AXButton" || el.bool_is("AXHidden", true) {
+                return Err("Кнопка вызова больше не видна в строке контакта.".into());
+            }
+            phone_read(
+                "Не удалось подтвердить доступность трубки в строке контакта. Проверьте, что она не перекрыта.",
+                || {
+                    target.verify_phone_window()?;
+                    target
+                        .native
+                        .check(&screen, screen.nodes.get(id).ok_or(CHANGED)?, false)
+                },
+            )?;
+            if stop() {
+                return Err(STOP.into());
+            }
+            target.verify_phone_window()?;
+            pending.check(&choice)?;
+            target
+                .apply_checked(&screen, &Action { id, op: Op::Press }, &stop)
+                .map_err(|_| {
+                    "Не удалось подтвердить нажатие. Проверьте «Телефон». Повторять не буду."
+                        .to_string()
+                })?;
+        } else {
+            let hit = target.visual_target(choice.point())?;
+            target.verify_phone_window()?;
+            pending.check(&choice)?;
+            if stop() || recent_input(300) {
+                return Err("Обнаружен ручной ввод. Звонок отменён.".into());
+            }
+            if let Some(button) = hit {
+                let key = Obj::string("AXPress").ok_or("Не удалось подготовить нажатие трубки.")?;
+                // SAFETY: both owned objects stay alive until the synchronous action returns.
+                if unsafe { AXUIElementPerformAction(button.0, key.0) } != 0 {
+                    return Err("«Телефон» не подтвердил нажатие. Не повторяю.".into());
+                }
+            } else {
+                // SwiftUI can expose just one AX group for the entire row. This fallback
+                // is restricted to the verified Phone PID after two separate voice turns.
+                let (x, y) = choice.point();
+                let p = Point {
+                    x: x as f64,
+                    y: y as f64,
+                };
+                let pid = screen.window.pid as i32;
+                // SAFETY: both events exist before either is delivered; the only receiver
+                // is the rechecked Phone process. No warp or system-wide event post.
+                unsafe {
+                    let down = Obj::owned(CGEventCreateMouseEvent(null(), 1, p, 0))
+                        .ok_or("Не удалось подготовить нажатие.")?;
+                    let up = Obj::owned(CGEventCreateMouseEvent(null(), 2, p, 0))
+                        .ok_or("Не удалось подготовить отпускание кнопки.")?;
+                    target.verify_phone_window()?;
+                    pending.check(&choice)?;
+                    if stop() || recent_input(300) {
+                        return Err("Вызов остановлен до нажатия.".into());
+                    }
+                    CGEventSetIntegerValueField(down.0, 1, 1);
+                    CGEventSetIntegerValueField(up.0, 1, 1);
+                    CGEventPostToPid(pid, down.0);
+                    CGEventPostToPid(pid, up.0);
+                }
+            }
+        }
+        Ok(format!(
+            "Отправил нажатие для «{}». Проверьте вызов в «Телефоне».",
+            pending.name()
+        ))
+    }
+}
+
+// Read the tab strip on demand, without reading the web document, taking
+// a screenshot, switching tabs, or sending titles to the planner.
+impl Bound {
+    pub fn tab_titles(&self) -> Result<Vec<String>> {
+        if self.window.app != App::Browser {
+            return Err("Выберите окно браузера.".into());
+        }
+        check_process(self.window.pid, &self.process)?;
+        if self.win.bool_is("AXMinimized", true) {
+            return Err("Разверните окно браузера.".into());
+        }
+        let mut titles = Vec::new();
+        let mut budget = 900usize;
+        let until = Instant::now() + Duration::from_millis(1250);
+        // SAFETY: the app is retained, and the key is a valid CFString.
+        if let Some(key) = Obj::string("AXManualAccessibility") {
+            unsafe {
+                AXUIElementSetAttributeValue(self.app.0, key.0, kCFBooleanTrue);
+            }
+        }
+        fn walk(
+            el: &Obj,
+            group: bool,
+            depth: u8,
+            budget: &mut usize,
+            until: Instant,
+            titles: &mut Vec<String>,
+        ) {
+            if *budget == 0 || depth > 28 || Instant::now() >= until {
+                return;
+            }
+            *budget -= 1;
+            let role = el.text("AXRole");
+            if matches!(
+                role.as_str(),
+                "AXWebArea"
+                    | "AXMenuBar"
+                    | "AXMenu"
+                    | "AXSheet"
+                    | "AXTextField"
+                    | "AXTextArea"
+                    | "AXSecureTextField"
+                    | "AXStaticText"
+                    | "AXLink"
+                    | "AXDialog"
+            ) || el.bool_is("AXHidden", true)
+            {
+                return;
+            }
+            let sub = el.text("AXSubrole");
+            let group = group || role == "AXTabGroup" || sub == "AXTabGroup";
+            if matches!(role.as_str(), "AXTab" | "AXTabButton")
+                || sub == "AXTabButton"
+                || (role == "AXRadioButton"
+                    && (group
+                        || matches!(
+                            el.text("AXRoleDescription").to_lowercase().as_str(),
+                            "tab" | "вкладка"
+                        )))
+            {
+                let label = ["AXTitle", "AXDescription", "AXHelp"]
+                    .into_iter()
+                    .map(|key| el.text(key))
+                    .find(|n| !n.trim().is_empty());
+                if let Some(name) = label {
+                    titles.push(name);
+                }
+                return;
+            }
+            if let Some(children) = el.attr("AXChildren") {
+                children.for_each_element(|child| {
+                    walk(child, group, depth + 1, budget, until, titles);
+                    *budget > 0 && Instant::now() < until && titles.len() < 100
+                });
+            }
+        }
+        walk(&self.win, false, 0, &mut budget, until, &mut titles);
+        Ok(titles)
     }
 }

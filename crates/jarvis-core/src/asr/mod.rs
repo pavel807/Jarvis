@@ -20,5 +20,7 @@ pub mod audiocpp;
 pub mod audiocpp_ffi;
 pub mod audiocpp_log;
 pub mod gguf_convert;
+pub mod model_fetch;
 pub mod stream_worker;
 pub mod stt;
+pub mod voice;

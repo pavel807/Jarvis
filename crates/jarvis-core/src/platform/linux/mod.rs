@@ -37,4 +37,5 @@ pub use system::{
     sleep_now, system_info,
 };
 
+#[cfg(target_os = "linux")]
 pub(crate) use system::capture_screen;

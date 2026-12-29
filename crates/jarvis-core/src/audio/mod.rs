@@ -9,7 +9,7 @@
 //! - [`tts_engine`] — контракт движка синтеза;
 //! - [`tts_normalizer`] — подготовка текста к озвучке;
 //! - [`tts_state`] — состояние синтеза;
-//! - [`tts_omnivoice`] — движок OmniVoice через audio.cpp.
+//! - [`tts_gigaedge`] — движок GigaEdge через audio.cpp.
 
 pub mod resample;
 #[cfg(not(target_os = "ios"))]
@@ -17,8 +17,8 @@ pub mod speaker;
 pub mod speech;
 pub mod tts;
 pub mod tts_engine;
+pub mod tts_gigaedge;
 pub mod tts_normalizer;
-pub mod tts_omnivoice;
 pub mod tts_state;
 
 use anyhow::{Context, Result, bail};
@@ -138,7 +138,7 @@ const RATE_SPREAD_MAX: f64 = 1.3;
 /// встроенных микрофонов Apple Silicon: заявлено 48k, физически 24k) только
 /// если под-окна сходятся между собой и в окне не было ошибок потока —
 /// голодный колбэк недосчитывает кадры и рисует фиктивно низкую частоту.
-fn rate_verdict(sub_rates: &mut Vec<f64>, declared: usize, had_errors: bool) -> RateVerdict {
+fn rate_verdict(sub_rates: &mut [f64], declared: usize, had_errors: bool) -> RateVerdict {
     if sub_rates.len() < 3 {
         return RateVerdict::Inconclusive;
     }
@@ -291,7 +291,7 @@ pub fn spawn_stream(tx: SyncSender<Vec<f32>>) -> Result<(cpal::Stream, usize)> {
         // 2026-11-21) — wake/STT на таком звуке глухи. Каденция чанков для
         // wake-воркера не критична: самопочинка теперь по длительности.
         for buffer in [cpal::BufferSize::Default, cpal::BufferSize::Fixed(4096)] {
-            cfg.buffer_size = buffer.clone();
+            cfg.buffer_size = buffer;
             // Счётчик кадров и ошибок для измерения фактической частоты
             // потока: раунд замера с underrun'ами недостоверен.
             let frame_counter = Arc::new(AtomicU64::new(0));
@@ -300,7 +300,7 @@ pub fn spawn_stream(tx: SyncSender<Vec<f32>>) -> Result<(cpal::Stream, usize)> {
             let ch_cb = ch;
             let built = match sup.sample_format() {
                 cpal::SampleFormat::F32 => dev.build_input_stream(
-                    cfg.clone(),
+                    cfg,
                     {
                         let tx = tx.clone();
                         let counter = Arc::clone(&counter_cb);
@@ -313,7 +313,7 @@ pub fn spawn_stream(tx: SyncSender<Vec<f32>>) -> Result<(cpal::Stream, usize)> {
                     None,
                 ),
                 cpal::SampleFormat::I16 => dev.build_input_stream(
-                    cfg.clone(),
+                    cfg,
                     {
                         let tx = tx.clone();
                         let counter = Arc::clone(&counter_cb);
@@ -326,7 +326,7 @@ pub fn spawn_stream(tx: SyncSender<Vec<f32>>) -> Result<(cpal::Stream, usize)> {
                     None,
                 ),
                 cpal::SampleFormat::U16 => dev.build_input_stream(
-                    cfg.clone(),
+                    cfg,
                     {
                         let tx = tx.clone();
                         let counter = Arc::clone(&counter_cb);
@@ -416,7 +416,7 @@ pub fn spawn_stream(tx: SyncSender<Vec<f32>>) -> Result<(cpal::Stream, usize)> {
 /// Поддерживает потоковую подачу: [`OutputPlayer::enqueue`] дописывает сэмплы
 /// в очередь по мере готовности, [`OutputPlayer::wait_drain`] дожидается конца.
 pub struct OutputPlayer {
-    queue: Arc<Mutex<Vec<f32>>>,
+    queue: Arc<Mutex<std::collections::VecDeque<f32>>>,
     consumed: Arc<std::sync::atomic::AtomicUsize>,
     /// Сколько interleaved-сэмплов выдвинуто в очередь всего (монотонно).
     pushed: std::sync::atomic::AtomicUsize,
@@ -428,6 +428,9 @@ pub struct OutputPlayer {
 
 impl OutputPlayer {
     pub fn new() -> Result<Self> {
+        Self::with_stop(Arc::new(AtomicBool::new(false)))
+    }
+    pub(super) fn with_stop(stop: Arc<AtomicBool>) -> Result<Self> {
         // iOS: без активной сессии выходной стрим не играет (маршрут не выдан).
         #[cfg(target_os = "ios")]
         crate::voice::mic_access::activate_session()
@@ -442,7 +445,9 @@ impl OutputPlayer {
         let sample_rate = default_config.sample_rate() as usize;
         let channels = default_config.channels() as usize;
 
-        let queue: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
+        let queue: Arc<Mutex<std::collections::VecDeque<f32>>> = Arc::new(Mutex::new(
+            std::collections::VecDeque::with_capacity(sample_rate),
+        ));
         let consumed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         let cb_queue = Arc::clone(&queue);
@@ -460,13 +465,20 @@ impl OutputPlayer {
                 // Zero-copy: пишем прямо в буфер устройства, без
                 // промежуточного Vec на каждый вызов колбэка.
                 let mut q = cb_queue.lock().unwrap_or_else(|e| e.into_inner());
+                if stop.load(Ordering::Acquire) {
+                    cb_consumed.fetch_add(q.len(), Ordering::Relaxed);
+                    q.clear();
+                    data.fill(0.0);
+                    return;
+                }
                 let take = data.len().min(q.len());
-                data[..take].copy_from_slice(&q[..take]);
-                q.drain(..take);
-                drop(q);
+                for (dst, src) in data.iter_mut().zip(q.drain(..take)) {
+                    *dst = src;
+                }
                 cb_consumed.fetch_add(take, Ordering::Relaxed);
-                for c in data[take..].iter_mut() {
-                    *c = 0.0;
+                drop(q);
+                for dst in data.iter_mut().skip(take) {
+                    *dst = 0.0;
                 }
             },
             move |err| eprintln!("Output stream error: {err}"),
@@ -503,7 +515,7 @@ impl OutputPlayer {
             // одним extend, без промежуточного interleaved-вектора.
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             if out_channels == 1 {
-                q.extend_from_slice(mono);
+                q.extend(mono.iter().copied());
             } else {
                 q.reserve(n);
                 for &s in mono {

@@ -75,8 +75,8 @@ pub fn bundled(exe: &std::path::Path) -> Option<std::path::PathBuf> {
     let app = exe.ancestors().nth(3)?;
     (app.extension() == Some(std::ffi::OsStr::new("app"))).then(|| app.to_owned())
 }
-pub fn auto_setup(bundled: bool, done: bool, force: bool, dive: bool) -> bool {
-    bundled && !dive && (force || !done)
+pub fn auto_setup(bundled: bool, first: Option<&std::ffi::OsStr>) -> bool {
+    bundled && first == Some(std::ffi::OsStr::new("--setup-permissions"))
 }
 #[cfg(test)]
 mod tests {
@@ -114,12 +114,12 @@ mod tests {
         assert_eq!(picked, vec![Screen]);
     }
     #[test]
-    fn only_first_launch_or_explicit_setup() {
-        assert!(auto_setup(true, false, false, false));
-        assert!(auto_setup(true, true, true, false));
-        assert!(!auto_setup(true, true, false, false));
-        assert!(!auto_setup(false, false, true, false));
-        assert!(!auto_setup(true, false, false, true));
+    fn permission_prompts_require_explicit_setup() {
+        let setup = Some(std::ffi::OsStr::new("--setup-permissions"));
+        assert!(!auto_setup(true, None));
+        assert!(!auto_setup(true, Some(std::ffi::OsStr::new("--dive"))));
+        assert!(auto_setup(true, setup));
+        assert!(!auto_setup(false, setup));
     }
     #[test]
     fn resolves_the_exact_bundle_with_spaces() {

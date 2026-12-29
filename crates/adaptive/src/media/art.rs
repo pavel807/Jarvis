@@ -24,14 +24,17 @@ impl Processor {
         // Keep only the most recent request and reply, even during fast skips.
         let (jobs, input) = bounded::<(u64, DynamicImage)>(1);
         let (output, ready) = bounded(1);
-        std::thread::Builder::new().name("Jarvis Artwork".into()).spawn(move || {
-            while let Ok((revision, img)) = input.recv_blocking() {
-                let art = prepare(&img);
-                if output.force_send(Prepared { revision, art }).is_err() {
-                    break;
+        std::thread::Builder::new()
+            .name("Jarvis Artwork".into())
+            .spawn(move || {
+                while let Ok((revision, img)) = input.recv_blocking() {
+                    let art = prepare(&img);
+                    if output.force_send(Prepared { revision, art }).is_err() {
+                        break;
+                    }
                 }
-            }
-        }).expect("Jarvis Artwork worker");
+            })
+            .expect("Jarvis Artwork worker");
         (Self { revision: 0, jobs }, ready)
     }
 

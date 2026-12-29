@@ -108,18 +108,12 @@ pub struct Settings {
     pub weather_city: String,
 
     // --- TTS ---
-    /// Голос синтеза: эмбеддинг из voices/ (jarvis — голос Джарвиса,
-    /// клонирование по опорной записи).
+    /// Встроенный мужской голос GigaEdge.
     pub tts_voice: String,
     /// Скорость речи: 1.0 — естественно, меньше — медленнее.
     pub tts_speed: f32,
-    /// Шаги диффузии синтеза (OmniVoice): 0 — умолчание модели (32).
-    /// 20 шагов — чёткое произношение при сохранении скорости: первый
-    /// звук всё ещё быстрее полного качества. Ниже 8 голос начинает
-    /// заикаться.
-    pub tts_inference_steps: u32,
     /// Мобильная озвучка: на телефоне ответы читает интерфейс системным
-    /// голосом. На десктопе озвучку всегда ведёт OmniVoice, поэтому поле
+    /// голосом. На десктопе озвучку всегда ведёт GigaEdge, поэтому поле
     /// здесь ничего не переключает и в листе настроек его нет.
     pub tts_speak_answers: bool,
 
@@ -136,6 +130,7 @@ pub struct Settings {
     /// Имя ассистента: как он представляется в интерфейсе и разговоре.
     /// Фраза-активация (`wake_word`) независима — её меняют отдельно.
     pub assistant_name: String,
+    pub user_name: String,
 
     // --- Память ---
     /// Фильтр говорящего: в LLM-цепочку идёт только голос владельца.
@@ -145,6 +140,8 @@ pub struct Settings {
     /// а VAD speakrs, который делит тот же пайплайн, работает независимо от
     /// этого флага — конец фразы по-прежнему определяется по речи.
     pub speaker_filter: bool,
+    /// Привязка к первому голосу без записи профиля на диск.
+    pub speaker_focus: bool,
     /// Порог косинусного сходства с голосовым профилем владельца (0..1).
     pub speaker_threshold: f32,
 
@@ -196,14 +193,15 @@ pub struct McpServerConfig {
 /// перенос настроек — дело ядра, оболочка только показывает окно.
 ///
 /// Список намеренно короткий: в нём только то, что нужно обычному
-/// пользователю. Тонкие параметры генерации (температура, лимит токенов,
-/// шаги диффузии), фильтр говорящего и сценарии живут в `settings.toml` —
+/// пользователю. Тонкие параметры генерации (температура, лимит токенов), фильтр говорящего и сценарии живут в `settings.toml` —
 /// их место в файле, а не в интерфейсе: подрубленный интерфейс ими
 /// пользуется незаметно, а лишние переключатели только мешают.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct UiSettings {
+    pub speaker_focus: bool,
     pub assistant_name: String,
+    pub user_name: String,
     pub wake_word: String,
     pub tts_speak_answers: bool,
     pub tts_speed: f32,
@@ -285,13 +283,14 @@ impl Default for Settings {
             tts_speed: 1.0,
             // 20 шагов вместо 32: произношение заметно чётче, чем на 12,
             // а синтез всё ещё быстрее полного качества.
-            tts_inference_steps: 20,
             tts_speak_answers: true,
             ack_before_llm: false,
             barge_in: true,
+            user_name: String::new(),
             assistant_name: "Джарвис".to_string(),
             // Проверка голоса владельца выключена: фразы не отсекаются.
             speaker_filter: false,
+            speaker_focus: true,
             speaker_threshold: 0.6,
             telegram_bot_token: String::new(),
             telegram_chat_ids: String::new(),
@@ -356,9 +355,7 @@ impl Settings {
         Ok(s)
     }
 
-    /// Одноразовые переходы при загрузке: голоса «ru_eduard» и прочие
-    /// Silero-дикторы остались от удалённого движка — ZONOS3 не знает
-    /// таких голосов, имя становится «jarvis» (эмбеддинг клона).
+    /// Переход на встроенный голос GigaEdge и локальный Burn.
     fn migrate(&mut self) {
         // Рантайм локального LLM переехал с candle на burn (CubeCL + kernel
         // fusion). Старое имя в settings.toml приводим к новому — иначе в
@@ -424,9 +421,7 @@ impl Settings {
         // выполняется только когда владелец это разрешил.
         crate::net::permissions::set_shell_allowed(self.allow_shell);
         crate::net::permissions::set_scripting_allowed(self.scripting_allowed);
-        crate::audio::tts_state::set_current_voice(self.tts_voice.clone());
         crate::audio::tts_state::set_current_speed(self.tts_speed);
-        crate::audio::tts_state::set_inference_steps(self.tts_inference_steps);
         crate::llm::config::set_backend(&self.llm_backend);
         crate::llm::config::set_model_name(&self.llm_model);
         crate::llm::config::update_generation_params(self.llm_params());
@@ -465,7 +460,7 @@ impl Settings {
     }
 
     /// Применяет настройки, безопасные на живую (hot-reload settings.toml):
-    /// скорость речи, шаги диффузии и параметры
+    /// скорость речи и параметры
     /// генерации LLM.
     ///
     /// Capability-ключи (allow_shell, api_base_url, api_key, api_preset,
@@ -481,7 +476,6 @@ impl Settings {
     /// перезапуска движка.
     pub fn apply_hot(&self) {
         crate::audio::tts_state::set_current_speed(self.tts_speed);
-        crate::audio::tts_state::set_inference_steps(self.tts_inference_steps);
         crate::llm::config::update_generation_params(self.llm_params());
     }
 
@@ -502,7 +496,9 @@ impl Settings {
     pub fn to_ui(&self) -> UiSettings {
         let cloud = self.llm_backend == "api";
         UiSettings {
+            speaker_focus: self.speaker_focus,
             assistant_name: self.assistant_name.clone(),
+            user_name: self.user_name.clone(),
             wake_word: self.wake_word.clone(),
             tts_speak_answers: self.tts_speak_answers,
             tts_speed: self.tts_speed,
@@ -538,7 +534,15 @@ impl Settings {
     /// начала команды, порог wake-детектора, MCP-серверы) живут только в
     /// settings.toml и должны пережить сохранение из UI.
     pub fn apply_ui(&mut self, ui: &UiSettings) {
+        self.speaker_focus = ui.speaker_focus;
         self.assistant_name = ui.assistant_name.clone();
+        self.user_name = ui
+            .user_name
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(48)
+            .collect();
         self.wake_word = ui.wake_word.clone();
         self.tts_speak_answers = ui.tts_speak_answers;
         self.tts_speed = ui.tts_speed;
@@ -1009,6 +1013,19 @@ pub fn spawn_settings_watcher_with(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn user_name_is_optional_and_distinct_from_assistant() {
+        let mut settings: super::Settings = toml::from_str("").unwrap();
+        let mut ui = settings.to_ui();
+        assert!(ui.user_name.is_empty());
+        ui.user_name = "  Павел  ".into();
+        settings.apply_ui(&ui);
+        let restored: super::Settings =
+            toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(restored.to_ui().user_name, "Павел");
+        assert_eq!(restored.assistant_name, "Джарвис");
+    }
+
     use super::*;
 
     #[test]

@@ -231,15 +231,22 @@ impl Native {
             Ok(screen)
         }
     }
+    fn automation(&self) -> Result<&IUIAutomation> {
+        self.ui.as_ref().ok_or_else(|| CHANGED.to_owned())
+    }
+
+    fn element(&self, id: usize) -> Option<&IUIAutomationElement> {
+        self.refs.get(id)
+    }
+
     fn check(&self, s: &Screen, node: &Node, typing: bool) -> Result<()> {
         if front()?.0 != s.window || self.escape() {
             return Err(CHANGED.into());
         }
         let el = self
-            .refs
-            .get(s.nodes.iter().position(|v| v == node).ok_or(CHANGED)?)
+            .element(s.nodes.iter().position(|v| v == node).ok_or(CHANGED)?)
             .ok_or(CHANGED)?;
-        let ui = self.ui.as_ref().ok_or(CHANGED)?;
+        let ui = self.automation()?;
         // SAFETY: compare live elements from the same UIA client. Fail closed on stale providers.
         unsafe {
             if typing {
@@ -289,24 +296,48 @@ impl Desktop for Native {
             .map_err(|e| format!("Windows UI Automation не прочитала окно. {e}"))
     }
     fn send(&mut self, s: &Screen, op: Input<'_>) -> Result<()> {
+        self.send_checked(s, op, &|| false)
+    }
+    fn send_checked(
+        &mut self,
+        s: &Screen,
+        op: Input<'_>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        let guard = || {
+            if cancelled() || self.escape() {
+                Err(STOP.to_owned())
+            } else {
+                Ok(())
+            }
+        };
+        guard()?;
         if front()?.0 != s.window {
             return Err(CHANGED.into());
         }
+        guard()?;
         match op {
             Input::Click(n) => {
                 self.check(s, n, false)?;
+                guard()?;
                 input::point(n.x, n.y, 0, 1)
             }
             Input::Replace(n, q) => {
                 self.check(s, n, true)?;
                 if !n.value.is_empty() {
+                    guard()?;
                     input::chord(&["ctrl".into(), "a".into()])?;
                     self.check(s, n, true)?
                 }
-                input::type_text(q)
+                type_chunks(q, cancelled, |part| {
+                    self.check(s, n, true)?;
+                    guard()?;
+                    input::type_text(part)
+                })
             }
             Input::Submit(n) => {
                 self.check(s, n, true)?;
+                guard()?;
                 input::chord(&["enter".into()])
             }
             Input::Scroll(d) => input::chord(&[if d > 0 { "pagedown" } else { "pageup" }.into()]),
@@ -315,7 +346,7 @@ impl Desktop for Native {
     }
 }
 
-use super::pilot::{Action, Op, Rect as Area};
+use super::protocol::{Action, Op, Rect as Area};
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsIconic};
 pub struct Bound {
     pub(super) process: String,
@@ -324,6 +355,10 @@ pub struct Bound {
     root: IUIAutomationElement,
 }
 impl Bound {
+    /// Identity only. Permission checks still run in select() and observe().
+    pub fn foreground_window() -> Result<Window> {
+        select_front(true).map(|w| w.0)
+    }
     pub fn select() -> Result<Self> {
         let (window, _, name) = select_front(true)?;
         check_process(window.pid, &name)?;
@@ -357,7 +392,7 @@ impl Bound {
             {
                 return Err(CHANGED.into());
             }
-            let ui = self.native.ui.as_ref().ok_or(CHANGED)?;
+            let ui = self.native.automation()?;
             let live = ui.ElementFromHandle(hwnd).map_err(|_| CHANGED)?;
             if !ui
                 .CompareElements(&self.root, &live)
@@ -393,12 +428,28 @@ impl Bound {
         Ok((s, area))
     }
     pub fn apply(&self, s: &Screen, a: &Action) -> Result<()> {
+        self.apply_checked(s, a, || false)
+    }
+    /// Recheck after any slow accessibility queries and before each write.
+    pub fn apply_checked(
+        &self,
+        s: &Screen,
+        a: &Action,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<()> {
+        let check = || -> Result<()> {
+            if cancelled() || self.native.escape() {
+                return Err("Остановлено.".into());
+            }
+            Ok(())
+        };
+        check()?;
         self.checked()?;
-        if s.window != self.window || self.native.escape() {
+        if s.window != self.window {
             return Err(CHANGED.into());
         }
         let n = s.nodes.get(a.id).ok_or(CHANGED)?;
-        let el = self.native.refs.get(a.id).ok_or(CHANGED)?;
+        let el = self.native.element(a.id).ok_or(CHANGED)?;
         // SAFETY: no pointer events or global input. Pattern requests are on the checked UIA element.
         unsafe {
             if !el.CurrentIsEnabled().is_ok_and(|x| x.as_bool())
@@ -418,36 +469,46 @@ impl Bound {
                     if value(el) != n.value {
                         return Err(CHANGED.into());
                     }
-                    el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                        .and_then(|v| v.SetValue(&windows::core::BSTR::from(t.as_str())))
+                    let pattern = el
+                        .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                        .map_err(|_| CHANGED)?;
+                    let text = windows::core::BSTR::from(t.as_str());
+                    check()?;
+                    pattern.SetValue(&text)
                 }
                 Op::Press => {
                     if let Ok(p) =
                         el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
                     {
+                        check()?;
                         p.Invoke()
                     } else if let Ok(p) =
                         el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
                     {
+                        check()?;
                         p.Toggle()
                     } else {
-                        el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
-                            UIA_SelectionItemPatternId,
-                        )
-                        .and_then(|v| v.Select())
+                        let pattern = el
+                            .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                                UIA_SelectionItemPatternId,
+                            )
+                            .map_err(|_| CHANGED)?;
+                        check()?;
+                        pattern.Select()
                     }
                 }
                 Op::Submit => {
                     return Err("Нужна отдельная кнопка поиска, выбери её через press.".into());
                 }
                 Op::Scroll(d) => {
-                    let ui = self.native.ui.as_ref().ok_or(CHANGED)?;
+                    let ui = self.native.automation()?;
                     let walker = ui.ControlViewWalker().map_err(|_| CHANGED)?;
                     let mut here = el.clone();
                     for _ in 0..14 {
                         if let Ok(p) = here
                             .GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
                         {
+                            check()?;
                             return p
                                 .Scroll(
                                     ScrollAmount_NoAmount,
@@ -472,5 +533,87 @@ impl Bound {
             };
             result.map_err(|e| format!("Действие UI Automation недоступно. {e}"))
         }
+    }
+}
+
+#[repr(C)]
+struct LastEvent {
+    bytes: u32,
+    tick: u32,
+}
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetLastInputInfo(info: *mut LastEvent) -> i32;
+}
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetTickCount() -> u32;
+}
+/// Only an idle duration; no key contents or input hooks.
+pub fn recent_input(ms: u64) -> bool {
+    let mut sample = LastEvent {
+        bytes: std::mem::size_of::<LastEvent>() as u32,
+        tick: 0,
+    };
+    // SAFETY: local output with the Win32 LASTINPUTINFO layout, lifetime of call.
+    unsafe {
+        GetLastInputInfo(&mut sample) == 0
+            || u64::from(GetTickCount().wrapping_sub(sample.tick)) < ms
+    }
+}
+
+impl Bound {
+    /// Enumerate native tabs only. Web ARIA tabs inside a document are unrelated.
+    #[allow(non_upper_case_globals)]
+    pub fn tab_titles(&self) -> Result<Vec<String>> {
+        if self.window.app != App::Browser {
+            return Err("Выберите окно браузера.".into());
+        }
+        self.checked()?;
+        let mut titles = Vec::new();
+        let ui = self.native.automation()?;
+        let mut q = std::collections::VecDeque::from([self.root.clone()]);
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(1250);
+        let mut remaining = 900;
+        // SAFETY: the stored root and UIA interfaces belong to this worker.
+        // Only direct children of non-document containers may be enqueued.
+        unsafe {
+            let all = ui.CreateTrueCondition().map_err(|e| e.to_string())?;
+            while let Some(parent) = q.pop_front() {
+                let Ok(nodes) = parent.FindAll(TreeScope_Children, &all) else {
+                    continue;
+                };
+                for i in 0..nodes.Length().unwrap_or(0) {
+                    if remaining == 0 || titles.len() >= 100 || std::time::Instant::now() >= until {
+                        return Ok(titles);
+                    }
+                    remaining -= 1;
+                    let Ok(child) = nodes.GetElement(i) else {
+                        continue;
+                    };
+                    match child.CurrentControlType() {
+                        Ok(
+                            UIA_DocumentControlTypeId
+                            | UIA_EditControlTypeId
+                            | UIA_TextControlTypeId
+                            | UIA_MenuControlTypeId
+                            | UIA_ButtonControlTypeId,
+                        )
+                        | Err(_) => continue,
+                        Ok(UIA_TabItemControlTypeId) => {
+                            if let Ok(n) = child.CurrentName() {
+                                let name = n.to_string();
+                                if !name.trim().is_empty() {
+                                    titles.push(name);
+                                }
+                            }
+                        }
+                        _ => q.push_back(child),
+                    }
+                }
+            }
+        }
+        self.checked()?;
+        Ok(titles)
     }
 }

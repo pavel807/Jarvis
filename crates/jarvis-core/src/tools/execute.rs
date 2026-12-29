@@ -1,10 +1,10 @@
 //! Исполнение инструмента: проверки, события, верификация.
 use super::aliases::shell_commands_in_script;
-use super::fs::glob_in_path;
+use super::fs::glob_in_path_with_paths;
 use super::fs::humanize_seconds;
-use super::fs::list_dir;
+use super::fs::list_dir_with_paths;
 use super::fs::read_lines;
-use super::fs::search_in_path;
+use super::fs::search_in_path_with_paths;
 use super::helpers::UTILS_DEFAULT_TAB;
 use super::helpers::UtilsTab;
 use super::helpers::add_note_impl;
@@ -28,7 +28,7 @@ use crate::store::events::EventTx;
 use crate::store::events::JarvisEvent;
 use crate::tools::tool_call::ToolCall;
 use crate::tools::tool_call::ToolOutcome;
-use std::path::Path;
+
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
@@ -228,6 +228,18 @@ pub fn spec_for(name: &str) -> Option<crate::agent::ToolSpec> {
 }
 
 pub fn execute(call: ToolCall, audio_tx: &Sender<AudioMessage>, events: &EventTx) -> ToolOutcome {
+    execute_collect(call, audio_tx, events, &mut Vec::new())
+}
+
+/// Collect actual paths during the original read. Never reconstruct them from
+/// model prose, a second directory traversal or a changed working directory.
+pub(crate) fn execute_collect(
+    call: ToolCall,
+    audio_tx: &Sender<AudioMessage>,
+    events: &EventTx,
+    paths: &mut Vec<std::path::PathBuf>,
+) -> ToolOutcome {
+    paths.clear();
     let log = |msg: String| {
         let _ = events.send(JarvisEvent::Log { message: msg });
     };
@@ -238,7 +250,7 @@ pub fn execute(call: ToolCall, audio_tx: &Sender<AudioMessage>, events: &EventTx
     });
 
     let spec = spec_for(&tool_name(&call));
-    let outcome = execute_inner(call.clone(), audio_tx, events, &log);
+    let outcome = execute_inner(call.clone(), audio_tx, events, &log, paths);
     // Verification Engine: постусловие инструмента проверяется до того,
     // как результат уйдёт пользователю. Успех без подтверждения — запрещён.
     let outcome = verify_outcome(&call, spec.as_ref(), outcome, &log);
@@ -256,6 +268,7 @@ pub fn execute(call: ToolCall, audio_tx: &Sender<AudioMessage>, events: &EventTx
 /// - StateReadback: фактическое значение читается из системы;
 /// - ProcessState/ExitCode: уже проверены в реализациях инструментов;
 /// - None: проверить нечего — статус остаётся, но речь не усиливается.
+///
 /// Подтверждённый итог: статус «выполнено» и доказательство выставляет
 /// только верификация постусловия — не инструмент и не модель.
 pub(super) fn verified_outcome(mut outcome: ToolOutcome, evidence: String) -> ToolOutcome {
@@ -495,22 +508,29 @@ pub(super) fn verify_outcome(
     }
 }
 
+const BROWSER_SCRIPTS_DISABLED: &str =
+    "Скрипты отключены. Для навигации укажите видимую кнопку или поле поиска.";
+
 pub(super) fn execute_inner(
     call: ToolCall,
     audio_tx: &Sender<AudioMessage>,
     events: &EventTx,
     log: &dyn Fn(String),
+    paths: &mut Vec<std::path::PathBuf>,
 ) -> ToolOutcome {
     if !super::policy::allowed(&call) {
-        return ToolOutcome::fail(super::policy::PROTECTED);
+        return ToolOutcome::fail(match call {
+            ToolCall::BrowserJs { .. } => BROWSER_SCRIPTS_DISABLED,
+            _ => super::policy::PROTECTED,
+        });
     }
     #[cfg(any(windows, target_os = "macos"))]
-    if let Some(outcome) = crate::dive::browser_tool(&call) {
+    if let Some(outcome) = super::desktop::browser_tool(&call) {
         return outcome;
     }
     if matches!(&call, ToolCall::UiClick { .. } | ToolCall::UiType { .. }) {
         #[cfg(any(windows, target_os = "macos"))]
-        return crate::dive::native_tool(&call);
+        return super::desktop::native_tool(&call);
         #[cfg(not(any(windows, target_os = "macos")))]
         if let ToolCall::UiClick { name, .. } = &call
             && !jarvis_dive::drive::protect::navigation(name)
@@ -518,7 +538,8 @@ pub(super) fn execute_inner(
             return ToolOutcome::fail(super::policy::PROTECTED);
         }
     }
-    let outcome = match call {
+
+    match call {
         ToolCall::Shell { cmd } => {
             if is_dangerous(&cmd) {
                 // Проверка живёт в исполнителе, а не только в парсере:
@@ -939,11 +960,7 @@ pub(super) fn execute_inner(
         ToolCall::SetVolume { percent } => {
             println!("🔧 set_volume: {percent}");
             log(format!("🔧 set_volume: {percent}"));
-            if crate::platform::set_volume(percent) {
-                ToolOutcome::ok(format!("Громкость {percent} процентов"))
-            } else {
-                ToolOutcome::fail("Не удалось изменить громкость")
-            }
+            crate::agent::sound::sound(crate::core::pc_intent::Sound::Set(percent))
         }
 
         ToolCall::SetBrightness { percent } => {
@@ -1079,9 +1096,7 @@ pub(super) fn execute_inner(
             }
         }
 
-        ToolCall::BrowserJs { .. } => ToolOutcome::fail(
-            "Скрипты отключены. Для навигации укажите видимую кнопку или поле поиска.",
-        ),
+        ToolCall::BrowserJs { .. } => ToolOutcome::fail(BROWSER_SCRIPTS_DISABLED),
 
         ToolCall::LockScreen => {
             println!("🔧 lock_screen");
@@ -1340,15 +1355,21 @@ pub(super) fn execute_inner(
             }
         }
 
-        ToolCall::FileWrite { .. } | ToolCall::FileAppend { .. } | ToolCall::FileEdit { .. } => {
-            ToolOutcome::fail(super::policy::PROTECTED)
+        ToolCall::FileWrite { path, .. }
+        | ToolCall::FileAppend { path, .. }
+        | ToolCall::FileEdit { path, .. } => {
+            let p = resolve_path(&path);
+            let reason = super::fs::config_write_forbidden(&p)
+                .or_else(|| super::fs::plugin_write_forbidden(&p))
+                .or_else(|| super::fs::autostart_write_forbidden(&p));
+            ToolOutcome::fail(reason.as_deref().unwrap_or(super::policy::PROTECTED))
         }
 
         ToolCall::FileList { path } => {
             let p = resolve_path(&path);
             println!("🔧 file_list: {p}");
             log(format!("🔧 file_list: {p}"));
-            match list_dir(&p) {
+            match list_dir_with_paths(&p, paths) {
                 Ok(list) => ToolOutcome::with_detail(format!("Содержимое {p}"), list),
                 Err(e) => ToolOutcome::fail(format!("Ошибка: {e}")),
             }
@@ -1362,7 +1383,7 @@ pub(super) fn execute_inner(
             let root = resolve_path(path.as_deref().unwrap_or("."));
             println!("🔧 file_search: {query} в {root}");
             log(format!("🔧 file_search: {query} в {root}"));
-            match search_in_path(&root, &query, context.unwrap_or(0)) {
+            match search_in_path_with_paths(&root, &query, context.unwrap_or(0), paths) {
                 Ok(report) => {
                     if report.trim().is_empty() {
                         ToolOutcome::fail(format!("«{query}» не найдено в {root}"))
@@ -1378,7 +1399,7 @@ pub(super) fn execute_inner(
             let root = resolve_path(path.as_deref().unwrap_or("."));
             println!("🔧 file_glob: {pattern} в {root}");
             log(format!("🔧 file_glob: {pattern} в {root}"));
-            match glob_in_path(&root, &pattern) {
+            match glob_in_path_with_paths(&root, &pattern, paths) {
                 Ok(report) => {
                     if report.trim().is_empty() {
                         ToolOutcome::fail(format!("По маске «{pattern}» ничего нет в {root}"))
@@ -1511,7 +1532,5 @@ pub(super) fn execute_inner(
             log(format!("🎵 music_control: {action}"));
             music_control_impl(&action, app.as_deref())
         }
-    };
-
-    outcome
+    }
 }

@@ -160,10 +160,7 @@ fn main() -> Result<()> {
         Some(v) => vec![v],
         None => vec![0.0, 0.002, 0.005, 0.01],
     };
-    println!(
-        "{:>10}  {:>6}  {:>7}  {}",
-        "шум-RMS", "сработал", "счёт", "декод"
-    );
+    println!("{:>10}  {:>6}  {:>7}  декод", "шум-RMS", "сработал", "счёт");
     for level in levels {
         let live = simulate_live_chunked(&samples, level, chunk_frames);
         let (hits, best, decoded, diag) =

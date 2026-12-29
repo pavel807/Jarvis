@@ -9,10 +9,12 @@ fn main() -> anyhow::Result<()> {
         .nth(1)
         .unwrap_or_else(|| "компьютер".into());
     let engine: Arc<dyn jarvis_core::tts::SpeechEngine> =
-        jarvis_core::tts::open_omnivoice_voice("jarvis")?;
+        jarvis_core::tts::open_gigaedge_voice("jarvis")?;
     let stt = Arc::new(Mutex::new(Stt::load(&jarvis_core::paths::models_dir())?));
-    let mut cfg = CtcConfig::default();
-    cfg.window_ms = 3000;
+    let cfg = CtcConfig {
+        window_ms: 3000,
+        ..Default::default()
+    };
 
     for speed in [0.7f32, 0.8, 0.9, 1.0] {
         let audio = match engine.speak(&word, speed) {
@@ -28,7 +30,7 @@ fn main() -> anyhow::Result<()> {
         };
         let mono = jarvis_core::audio::resample_audio(
             &audio,
-            jarvis_core::tts_omnivoice::SAMPLE_RATE as usize,
+            jarvis_core::tts_gigaedge::SAMPLE_RATE as usize,
             16_000,
         );
         let mut stream = vec![0.0f32; 16_000];

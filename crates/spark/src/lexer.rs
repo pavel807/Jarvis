@@ -101,16 +101,16 @@ pub enum Token {
     #[regex(r#""[^"\\]*(?:\\.[^"\\]*)*""#, |lex| {
         let s = lex.slice();
         let inner = &s[1..s.len()-1];
-        let unescaped = inner.replace("\\\"", "\"").replace("\\n", "\n").replace("\\t", "\t").replace("\\\\", "\\");
-        unescaped
+
+        inner.replace("\\\"", "\"").replace("\\n", "\n").replace("\\t", "\t").replace("\\\\", "\\")
     })]
     Str(String),
 
     #[regex(r#"'[^'\\]*(?:\\.[^'\\]*)*'"#, |lex| {
         let s = lex.slice();
         let inner = &s[1..s.len()-1];
-        let unescaped = inner.replace("\\'", "'").replace("\\n", "\n").replace("\\t", "\t").replace("\\\\", "\\");
-        unescaped
+
+        inner.replace("\\'", "'").replace("\\n", "\n").replace("\\t", "\t").replace("\\\\", "\\")
     })]
     StrSingle(String),
 

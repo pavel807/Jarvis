@@ -1,7 +1,7 @@
 //! FFI-привязки к C API audio.cpp (`include/audiocpp.h`, ABI 0.x).
 //!
 //! Единая точка объявлений для всего, что в проекте зовёт audio.cpp:
-//! OmniVoice (TTS) и GigaAM-v4 (ASR). Договорённости ABI (из доков): каждый
+//! GigaEdge (TTS) и GigaAM-v4 (ASR). Договорённости ABI (из доков): каждый
 //! вызов возвращает `audiocpp_status`; детали последней ошибки на этом
 //! потоке — `audiocpp_last_error()`; хендлы держат родителей живыми,
 //! поэтому порядок освобождения свободный; возвращённые указатели заимствованы
@@ -133,13 +133,6 @@ unsafe extern "C" {
         sample_rate: c_int,
         channels: c_int,
     ) -> Status;
-    pub fn audiocpp_request_set_voice_audio(
-        request: *mut Request,
-        samples: *const c_float,
-        frames: usize,
-        sample_rate: c_int,
-        channels: c_int,
-    ) -> Status;
     pub fn audiocpp_request_set_option(
         request: *mut Request,
         key: *const c_char,
@@ -166,7 +159,7 @@ unsafe extern "C" {
         out_language: *mut *const c_char,
     ) -> Status;
 
-    /// Именованные аудиовыходы (у OmniVoice-стриминга — chunk_N).
+    /// Именованные аудиовыходы (у GigaEdge-стриминга — chunk_N).
     pub fn audiocpp_result_named_audio_count(result: *const AbiResult) -> usize;
     pub fn audiocpp_result_named_audio(
         result: *const AbiResult,
@@ -294,6 +287,9 @@ pub fn check(status: Status, context: &str) -> Result<()> {
 ///
 /// `samples` заимствован у владельца (результат/событие): копируем сразу,
 /// пока хендл жив. Многоканальное аудио сводим в моно.
+///
+/// # Safety
+/// Non-null samples must reference frames × channels readable floats for this call.
 pub unsafe fn copy_mono_audio(samples: *const c_float, frames: usize, channels: c_int) -> Vec<f32> {
     if samples.is_null() || frames == 0 {
         return Vec::new();

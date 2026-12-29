@@ -102,7 +102,16 @@ fn sample(x: f32, y: f32) -> [f32; 4] {
             let b = (0.23 + 0.72 * band(v, 65., 2.3) + 0.52 * band(v, 78., 2.8) + 0.25 * face)
                 * (0.33 + 0.54 * wire + 0.65 * band(s, -0.27, 0.22))
                 * (1. + grain * 0.15);
-            return [b * 0.81, b * 0.454, b * 0.28, 1.];
+            // Enamel catches a narrow white reflection. The retaining bars cast
+            // a soft shadow near the ends of each winding.
+            let shade = 0.63 + 0.37 * smooth((v - 58.).min(83. - v) / 2.4);
+            let shine = band(s, -0.29, 0.135) * (0.12 * face + 0.13 * band(v, 65., 3.));
+            return [
+                shade * (b * 0.81 + shine),
+                shade * (b * 0.454 + shine * 0.92),
+                shade * (b * 0.28 + shine * 0.84),
+                1.,
+            ];
         }
         if t < 11. && v > 56.7 && v < 83.6 {
             return steel((0.12 + 0.40 * band(t, 9.5, 0.47) + 0.22 * band(v, 82., 0.55)) * face);
@@ -166,30 +175,167 @@ fn sample(x: f32, y: f32) -> [f32; 4] {
     let h = 0.95 * (1. - smooth((r - 5.) / 16.)) + 0.23 * band(r, 17.4, 1.25);
     [0.94, 0.99, 1., h]
 }
-pub fn bake() {
-    // 720 logical points at 2× Retina resolution.
-    const SIZE: u32 = 1440;
-    let path = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("housing.png");
-    let mut enc = png::Encoder::new(std::fs::File::create(path).unwrap(), SIZE, SIZE);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    let mut data = Vec::with_capacity((SIZE * SIZE * 4) as usize);
-    for j in 0..SIZE {
-        for i in 0..SIZE {
-            let mut sum = [0.; 4];
-            for (dx, dy) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] {
-                let f = 200. / SIZE as f32;
-                let col = sample((i as f32 + dx) * f - 100., (j as f32 + dy) * f - 100.);
-                for k in 0..3 {
-                    sum[k] += col[k].clamp(0., 1.) * col[3];
+
+// Store linear light premultiplied by coverage until PNG export. This avoids
+// dark halos around the transparent apertures when shrinking the faceplate.
+type Pixel = [f32; 4];
+fn linear(c: f32) -> f32 {
+    let c = c.clamp(0., 1.);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+fn srgb(c: f32) -> u8 {
+    let c = if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1. / 2.4) - 0.055
+    };
+    (c * 255. + 0.5) as u8
+}
+
+fn master(n: usize) -> Vec<Pixel> {
+    let mut surface = vec![[0.; 4]; n * n];
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(6));
+    let chunk = n.div_ceil(threads) * n;
+    let pitch = 200. / n as f32;
+    std::thread::scope(|scope| {
+        for (index, pixels) in surface.chunks_mut(chunk).enumerate() {
+            scope.spawn(move || {
+                for (offset, p) in pixels.iter_mut().enumerate() {
+                    let i = index * chunk + offset;
+                    let x = (i % n) as f32;
+                    let y = (i / n) as f32;
+                    // Rotated 4-sample pattern covers four positions on both axes.
+                    for (dx, dy) in [
+                        (0.375, 0.125),
+                        (0.875, 0.375),
+                        (0.125, 0.625),
+                        (0.625, 0.875),
+                    ] {
+                        let c = sample((x + dx) * pitch - 100., (y + dy) * pitch - 100.);
+                        let coverage = c[3].clamp(0., 1.) * 0.25;
+                        for k in 0..3 {
+                            p[k] += linear(c[k]) * coverage;
+                        }
+                        p[3] += coverage;
+                    }
                 }
-                sum[3] += col[3];
+            });
+        }
+    });
+    surface
+}
+
+// Exact area weights, including fractional edge samples. Compute them just
+// once per axis. Each octave is derived from the unquantised master.
+fn reduce(src: &[Pixel], n: usize, side: usize) -> Vec<Pixel> {
+    let axis: Vec<Vec<(usize, f32)>> = (0..side)
+        .map(|i| {
+            let start = i * n;
+            let end = start + n;
+            (start / side..end.div_ceil(side))
+                .map(|k| {
+                    let span = end.min((k + 1) * side) - start.max(k * side);
+                    (k, span as f32 / n as f32)
+                })
+                .collect()
+        })
+        .collect();
+    let mut out = Vec::with_capacity(side * side);
+    for row in &axis {
+        for col in &axis {
+            let mut p = [0.; 4];
+            for &(y, wy) in row {
+                for &(x, wx) in col {
+                    let c = src[y * n + x];
+                    for j in 0..4 {
+                        p[j] += c[j] * (wx * wy);
+                    }
+                }
             }
-            for c in &sum[..3] {
-                data.push((255. * c / sum[3].max(0.001)) as u8);
-            }
-            data.push((sum[3] * 63.75) as u8);
+            out.push(p);
         }
     }
-    enc.write_header().unwrap().write_image_data(&data).unwrap();
+    out
+}
+
+fn write_png(path: &std::path::Path, side: usize, surface: &[Pixel]) {
+    let mut bytes = Vec::with_capacity(side * side * 4);
+    for &[r, g, b, a] in surface {
+        if a < 0.5 / 255. {
+            bytes.extend_from_slice(&[0; 4]);
+        } else {
+            bytes.extend_from_slice(&[
+                srgb(r / a),
+                srgb(g / a),
+                srgb(b / a),
+                (a * 255. + 0.5) as u8,
+            ]);
+        }
+    }
+    let file = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+    let mut enc = png::Encoder::new(file, side as u32, side as u32);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.set_compression(png::Compression::Fast);
+    let mut writer = enc.write_header().unwrap();
+    writer.write_image_data(&bytes).unwrap();
+    writer.finish().unwrap();
+}
+
+pub fn bake() {
+    // Includes 120 pt and 240 px for the remote, 16–48 px for the
+    // collapsed island, and up to 720 pt at 3x for the desktop view.
+    const SIZES: &[usize] = &[
+        2160, 1728, 1440, 1200, 1080, 900, 720, 600, 540, 480, 432, 384, 360, 320, 288, 256, 240,
+        216, 192, 180, 160, 144, 128, 120, 108, 96, 80, 72, 64, 56, 48, 44, 40, 36, 32, 28, 24, 20,
+        16,
+    ];
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let mut index = String::from("&[\n");
+    let mut n = SIZES[0];
+    let mut base = master(n);
+    for &side in SIZES {
+        while n.is_multiple_of(2) && n / 2 >= side {
+            base = reduce(&base, n, n / 2);
+            n /= 2;
+        }
+        let name = format!("housing-{side}.png");
+        let layer;
+        let pixels = if n == side {
+            &base
+        } else {
+            layer = reduce(&base, n, side);
+            &layer
+        };
+        write_png(&out.join(&name), side, pixels);
+        index.push_str(&format!(
+            "    ({side}, include_bytes!(\"{name}\") as &[u8]),\n"
+        ));
+    }
+    index.push_str("]\n");
+    std::fs::write(out.join("reactor_layers.rs"), index).unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn coverage_survives_fractional_reduction() {
+        let mut pixels = vec![[0.; 4]; 9];
+        pixels[4] = [1., 0., 0., 1.];
+        for p in reduce(&pixels, 3, 2) {
+            assert!((p[3] - 1. / 9.).abs() < 1e-6);
+            assert_eq!(srgb(p[0] / p[3]), 255);
+        }
+    }
+    #[test]
+    fn light_round_trip() {
+        for b in 0..=255u8 {
+            assert_eq!(srgb(linear(b as f32 / 255.)), b);
+        }
+    }
 }

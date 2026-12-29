@@ -3,7 +3,7 @@
 
 pub const FFT_SIZE: usize = 1024;
 
-#[cfg(any(not(windows),test))]
+#[cfg(any(not(windows), test))]
 #[derive(Clone, Copy, Default)]
 pub(super) struct Buffer<'a> {
     pub bytes: &'a [u8],
@@ -27,7 +27,7 @@ impl Default for Ring {
 
 impl Ring {
     // All buffers represent the same interval. Never wait or allocate here.
-    #[cfg(any(not(windows),test))]
+    #[cfg(any(not(windows), test))]
     pub fn push(&mut self, buffers: &[Buffer<'_>]) {
         let mut frames = usize::MAX;
         let mut channels = 0;

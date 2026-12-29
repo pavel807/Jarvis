@@ -10,13 +10,15 @@ default = []
 freefall = ["dep:serde", "dep:serde_json", "dep:base64", "dep:regex", "dep:unicode-normalization", "dep:rusqlite"]
 
 [dependencies]
-anyhow = { workspace = true, optional = true }
 base64 = { version = "0.22", optional = true }
 regex = { workspace = true, optional = true }
 rusqlite = { version = "0.44", features = ["bundled"], optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 unicode-normalization = { version = "0.1", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSWorkspace", "NSRunningApplication", "libc"] }
 
 [dev-dependencies]
 tempfile = "3"

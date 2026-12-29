@@ -77,35 +77,104 @@ pub struct Track {
     pub art: Option<std::sync::Arc<gpui_kit::Image>>,
 }
 #[derive(Default)]
-pub struct Channel {
-    pub voice: Cell<Option<Signal>>,
-    pub rotor: Cell<Option<crate::orbit::Frame>>,
-    pub colors: Cell<Option<(Hsla, Hsla)>>,
-    pub track: RefCell<Option<Track>>,
-    pub sound: crate::sound::Sound,
-    pub transport: RefCell<VecDeque<Transport>>,
-    pub timer: Cell<Option<u64>>,
-    pub visible: Cell<bool>,
-    pub request: Cell<Option<PanelRequest>>,
-    pub music: Cell<f32>,
+struct HostSignals {
+    sound: crate::sound::Sound,
+    voice: Cell<Option<Signal>>,
+    rotor: Cell<Option<crate::orbit::Frame>>,
+    timer: Cell<Option<u64>>,
+    request: Cell<Option<PanelRequest>>,
+}
+
+#[derive(Default)]
+struct OverlayStatus {
+    visible: Cell<bool>,
+    colors: Cell<Option<(Hsla, Hsla)>>,
+    music: Cell<f32>,
+    track: RefCell<Option<Track>>,
+}
+
+#[derive(Default)]
+struct Commands {
+    transport: RefCell<VecDeque<Transport>>,
     queue: RefCell<VecDeque<Action>>,
+}
+
+impl OverlayStatus {
+    fn reset(&self) {
+        self.visible.set(false);
+        self.track.take();
+        self.colors.set(None);
+        self.music.set(0.0);
+    }
+}
+
+#[derive(Default)]
+pub struct Channel {
+    host: HostSignals,
+    overlay: OverlayStatus,
+    commands: Commands,
 }
 pub type Link = Rc<Channel>;
 
 impl Channel {
+    pub fn voice(&self) -> &Cell<Option<Signal>> {
+        &self.host.voice
+    }
+
+    pub fn rotor(&self) -> &Cell<Option<crate::orbit::Frame>> {
+        &self.host.rotor
+    }
+
+    pub fn colors(&self) -> &Cell<Option<(Hsla, Hsla)>> {
+        &self.overlay.colors
+    }
+
+    pub fn track(&self) -> &RefCell<Option<Track>> {
+        &self.overlay.track
+    }
+
+    pub fn sound(&self) -> &crate::sound::Sound {
+        &self.host.sound
+    }
+
+    pub fn transport(&self) -> &RefCell<VecDeque<Transport>> {
+        &self.commands.transport
+    }
+
+    pub fn timer(&self) -> &Cell<Option<u64>> {
+        &self.host.timer
+    }
+
+    pub fn visible(&self) -> &Cell<bool> {
+        &self.overlay.visible
+    }
+
+    pub fn request(&self) -> &Cell<Option<PanelRequest>> {
+        &self.host.request
+    }
+
+    pub fn music(&self) -> &Cell<f32> {
+        &self.overlay.music
+    }
+
+    pub(crate) fn closed(&self) {
+        self.overlay.reset();
+        self.commands.transport.take();
+    }
+
     pub fn control(&self, action: Transport) {
-        let mut q = self.transport.borrow_mut();
+        let mut q = self.commands.transport.borrow_mut();
         if q.len() < 16 {
             q.push_back(action);
         }
     }
     pub fn send(&self, action: Action) {
-        let mut q = self.queue.borrow_mut();
+        let mut q = self.commands.queue.borrow_mut();
         if q.back() != Some(&action) && q.len() < 4 {
             q.push_back(action);
         }
     }
     pub fn take(&self) -> Option<Action> {
-        self.queue.borrow_mut().pop_front()
+        self.commands.queue.borrow_mut().pop_front()
     }
 }

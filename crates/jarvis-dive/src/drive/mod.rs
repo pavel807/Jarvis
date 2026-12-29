@@ -1,10 +1,14 @@
 //! Local, closed-loop navigation. A goal never carries coordinates or executable code.
 //! The native adapter owns all OS handles and rechecks the hit target at dispatch.
 mod intent;
+mod labels;
+pub mod phone;
 pub mod pilot;
 pub mod protect;
+mod protocol;
 pub use intent::parse;
-use intent::{clean, restricted, same_site};
+use intent::{restricted, same_site};
+use labels::clean;
 use std::time::{Duration, Instant};
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
@@ -13,9 +17,9 @@ mod mac;
 #[allow(unsafe_code)]
 mod win;
 #[cfg(target_os = "macos")]
-pub use mac::{Bound, Native, manual};
+pub use mac::{Bound, Native, manual, recent_input};
 #[cfg(windows)]
-pub use win::{Bound, Native};
+pub use win::{Bound, Native, recent_input};
 #[cfg(test)]
 mod tests;
 pub type Result<T, E = String> = std::result::Result<T, E>;
@@ -27,6 +31,8 @@ pub enum Target {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
+    Inspect,
+    FocusSearch,
     Contact(String),
     Search(String),
     Fill(String),
@@ -148,15 +154,55 @@ pub enum Input<'a> {
     Scroll(i32),
     Back,
 }
+#[cfg(any(test, windows, target_os = "macos"))]
+fn type_chunks(
+    mut text: &str,
+    cancelled: &dyn Fn() -> bool,
+    mut send: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    while !text.is_empty() {
+        if cancelled() {
+            return Err(STOP.into());
+        }
+        let mut units = 0usize;
+        let end = text
+            .char_indices()
+            .find_map(|(index, ch)| {
+                units = units.saturating_add(ch.len_utf16());
+                (units > 16).then_some(index)
+            })
+            .unwrap_or(text.len());
+        let (part, rest) = text.split_at_checked(end).ok_or(CHANGED)?;
+        send(part)?;
+        text = rest;
+    }
+    Ok(())
+}
+
 pub trait Desktop {
     fn launch(&mut self, target: &Target) -> Result<()>;
     fn snapshot(&mut self) -> Result<Screen>;
     fn send(&mut self, current: &Screen, action: Input<'_>) -> Result<()>;
+    /// Multi-event adapters also check cancellation between native input batches.
+    fn send_checked(
+        &mut self,
+        current: &Screen,
+        action: Input<'_>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        if cancelled() || self.escape() {
+            return Err(STOP.into());
+        }
+        self.send(current, action)
+    }
     fn escape(&self) -> bool {
         false
     }
     fn wait(&mut self) {
-        std::thread::sleep(Duration::from_millis(115))
+        self.wait_for(115)
+    }
+    fn wait_for(&mut self, ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms))
     }
 }
 const CHANGED: &str = "Окно или элемент изменились. Остановился до следующего нажатия.";
@@ -182,6 +228,13 @@ fn named<'a>(screen: &'a Screen, names: &[&str], web: bool) -> Result<Option<&'a
             return Ok(Some(n));
         }
     }
+    if web && names.len() == 1 {
+        return one(screen.nodes.iter().filter(|n| {
+            n.web
+                && matches!(n.role, Role::Button | Role::Link | Role::Tab | Role::Row)
+                && labels::alias(names[0], &n.name)
+        }));
+    }
     Ok(None)
 }
 fn search_field(s: &Screen, web: bool) -> Result<Option<&Node>> {
@@ -197,6 +250,9 @@ fn search_field(s: &Screen, web: bool) -> Result<Option<&Node>> {
     one(&mut fields)
 }
 fn match_contact(s: &Screen, query: &str) -> Result<bool> {
+    if let Some(found) = phone::search_match(s, query) {
+        return Ok(found);
+    }
     let query = clean(query);
     let candidates = s.nodes.iter().filter(|n| {
         matches!(n.role, Role::Row | Role::Text | Role::Link | Role::Button)
@@ -244,6 +300,17 @@ struct Runner<'a, D> {
     progress: &'a mut dyn FnMut(&str),
 }
 impl<D: Desktop> Runner<'_, D> {
+    fn settle(&mut self, round: usize) -> Result<()> {
+        // Check a fast UI early, but preserve the total retry budget for slow apps.
+        let mut left = [16u64, 32, 55, 90].get(round).copied().unwrap_or(135);
+        while left > 0 {
+            self.guard()?;
+            let slice = left.min(28);
+            self.os.wait_for(slice);
+            left -= slice;
+        }
+        self.guard()
+    }
     fn guard(&self) -> Result<()> {
         if (self.cancelled)() || self.os.escape() {
             Err(STOP.into())
@@ -281,9 +348,9 @@ impl<D: Desktop> Runner<'_, D> {
         self.os.launch(self.target)?;
         let mut reason = String::new();
         if matches!(self.target, Target::Browser(None)) {
-            (self.progress)("Переключитесь в нужную вкладку браузера")
+            (self.progress)("Проверяю адрес открытой страницы")
         }
-        for _ in 0..52 {
+        for round in 0..52 {
             self.guard()?;
             match self.os.snapshot() {
                 Ok(s) if self.allowed(&s) => {
@@ -297,23 +364,22 @@ impl<D: Desktop> Runner<'_, D> {
                 }
                 Err(e) => reason = e,
             }
-            self.os.wait();
+            self.settle(round)?;
         }
         Err(reason)
     }
     fn act(&mut self, s: &Screen, a: Input<'_>) -> Result<()> {
         self.guard()?;
-        if let Input::Click(node) = &a {
-            if protect::file_action(&node.name)
-                || (node.role == Role::Link && protect::file_action(&node.value))
-            {
-                return Err(protect::PROTECTED.into());
-            }
+        if let Input::Click(node) = &a
+            && (protect::file_action(&node.name)
+                || (node.role == Role::Link && protect::file_action(&node.value)))
+        {
+            return Err(protect::PROTECTED.into());
         }
         let polls_value = matches!(a, Input::Replace(..));
-        self.os.send(s, a)?;
+        self.os.send_checked(s, a, self.cancelled)?;
         if !polls_value {
-            self.os.wait();
+            self.settle(0)?;
         }
         self.guard()
     }
@@ -350,7 +416,7 @@ impl<D: Desktop> Runner<'_, D> {
                                 .any(|p| clean(&n.name).contains(p))
                     })
                 {
-                    self.os.wait();
+                    self.settle(round)?;
                     continue;
                 }
             }
@@ -378,7 +444,7 @@ impl<D: Desktop> Runner<'_, D> {
                 reveal = true;
                 continue;
             }
-            self.os.wait();
+            self.settle(round)?;
         }
         Err(if web {
             "Не вижу доступное поле поиска на странице. Проверьте вкладку и всплывающие окна."
@@ -387,13 +453,36 @@ impl<D: Desktop> Runner<'_, D> {
         }
         .into())
     }
+    fn focus_search(&mut self) -> Result<String> {
+        let screen = self.observe()?;
+        let (screen, field) = match search_field(&screen, false)?.cloned() {
+            Some(field) => (screen, field),
+            None => self.find_search(false)?,
+        };
+        if field.web {
+            return Err(CHANGED.into());
+        }
+        if !field.focused {
+            self.click(&screen, &field)?;
+        }
+        for round in 0..10 {
+            let current = self.observe()?;
+            if search_field(&current, false)?.is_some_and(|n| {
+                n.focused && !n.web && n.role == field.role && n.value == field.value
+            }) {
+                return Ok("Поле поиска в фокусе.".into());
+            }
+            self.settle(round)?;
+        }
+        Err("Поле поиска не подтвердило фокус. Повторно не нажимаю.".into())
+    }
     fn fill(&mut self, q: &str, web: bool) -> Result<Screen> {
         let (s, n) = self.find_search(web)?;
         if !n.focused {
             self.click(&s, &n)?;
         }
         let mut typed = false;
-        for _ in 0..20 {
+        for round in 0..20 {
             let current = self.observe()?;
             if (current.url != s.url || current.title != s.title) && !typed {
                 return Err(CHANGED.into());
@@ -425,7 +514,7 @@ impl<D: Desktop> Runner<'_, D> {
                     continue;
                 }
             }
-            self.os.wait();
+            self.settle(round)?;
         }
         Err("Не удалось проверить фокус и введённый текст. Повторно вводить его не буду.".into())
     }
@@ -433,7 +522,7 @@ impl<D: Desktop> Runner<'_, D> {
         self.fill(q, false)?;
         (self.progress)("Проверяю результаты");
         let mut prev = false;
-        for _ in 0..25 {
+        for round in 0..25 {
             let s = self.observe()?;
             let correct = search_field(&s, false)?.is_some_and(|n| clean(&n.value) == clean(q));
             let found = correct && match_contact(&s, q)?;
@@ -441,23 +530,23 @@ impl<D: Desktop> Runner<'_, D> {
                 return Ok(format!("Нашёл контакт «{q}». Результаты открыты."));
             }
             prev = found;
-            self.os.wait();
+            self.settle(round)?;
         }
         Err(format!(
             "Ввёл «{q}», но точного совпадения в результатах не вижу."
         ))
     }
     fn wait_change(&mut self, before: &Screen) -> Result<Screen> {
-        for _ in 0..26 {
+        for round in 0..26 {
             let s = self.observe()?;
             if changed(before, &s) {
-                self.os.wait();
+                self.settle(1)?;
                 let confirmed = self.observe()?;
                 if changed(before, &confirmed) {
                     return Ok(confirmed);
                 }
             }
-            self.os.wait();
+            self.settle(round)?;
         }
         Err(
             "Действие отправлено, но изменение страницы не подтвердилось. Повторять не буду."
@@ -485,7 +574,7 @@ impl<D: Desktop> Runner<'_, D> {
                     return Err("Подтвердите это действие вручную.".into());
                 }
                 (self.progress)("Проверяю подпись и положение кнопки");
-                for _ in 0..22 {
+                for round in 0..22 {
                     let s = self.observe()?;
                     if let Some(n) = named(&s, &[name], true)? {
                         if restricted(&n.name) {
@@ -495,7 +584,7 @@ impl<D: Desktop> Runner<'_, D> {
                         self.wait_change(&s)?;
                         return Ok(format!("Нажал «{name}». Страница изменилась."));
                     }
-                    self.os.wait();
+                    self.settle(round)?;
                 }
                 Err(format!("Не вижу доступную кнопку или ссылку «{name}»."))
             }
@@ -576,6 +665,8 @@ fn run_checked(
     .to_owned();
     for step in &plan.steps {
         result = match step {
+            Step::Inspect if start.window.app != App::Browser => phone::describe_controls(&start),
+            Step::FocusSearch if start.window.app != App::Browser => r.focus_search()?,
             Step::Contact(q) if start.window.app != App::Browser => r.contact(q)?,
             _ if start.window.app == App::Browser => r.web(step)?,
             _ => return Err("Команда не подходит для этого окна.".into()),
@@ -666,4 +757,15 @@ fn check_process(pid: u32, name: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+impl Bound {
+    pub fn process_name(&self) -> &str {
+        &self.process
+    }
+}
+#[cfg(any(windows, target_os = "macos"))]
+pub fn application_allowed(name: &str) -> bool {
+    check_process(0, name).is_ok()
 }

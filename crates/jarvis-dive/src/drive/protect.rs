@@ -101,10 +101,25 @@ pub fn search_label(label: &str) -> bool {
 pub fn navigation(label: &str) -> bool {
     let s = label.trim().to_lowercase();
     !file_action(&s)
-        && (search_label(&s)
+        && (super::labels::navigation_alias(&s)
+            || search_label(&s)
             || matches!(
                 s.as_str(),
                 "назад"
+                    | "настройки"
+                    | "settings"
+                    | "preferences"
+                    | "go back"
+                    | "чаты"
+                    | "chats"
+                    | "библиотека"
+                    | "library"
+                    | "избранное"
+                    | "favorites"
+                    | "favourites"
+                    | "профиль"
+                    | "profile"
+                    | "поиск"
                     | "вперёд"
                     | "вперед"
                     | "вверх"

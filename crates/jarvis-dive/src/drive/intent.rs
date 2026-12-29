@@ -1,19 +1,10 @@
 //! Commands are derived from local speech/text. Page contents never become new instructions.
 use super::*;
 
-pub fn clean(s: &str) -> String {
-    s.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .trim_matches(|c: char| c.is_whitespace() || "«»“”\"'.,!?:;".contains(c))
-        .to_lowercase()
-        .replace('ё', "е")
-}
-
-fn trim(s: &str) -> &str {
+pub(super) fn trim(s: &str) -> &str {
     s.trim_matches(|c: char| c.is_whitespace() || "«»“”\"'.,!?:;".contains(c))
 }
-fn after<'a>(s: &'a str, patterns: &[&str]) -> Option<&'a str> {
+pub(super) fn after<'a>(s: &'a str, patterns: &[&str]) -> Option<&'a str> {
     patterns.iter().find_map(|p| {
         s.get(..p.len())
             .filter(|x| x.to_lowercase() == *p)
@@ -53,7 +44,7 @@ fn host_word(s: &str) -> Option<&str> {
         })
         .then_some(h)
 }
-fn site(name: &str) -> Option<String> {
+pub(super) fn site(name: &str) -> Option<String> {
     let name = clean(name);
     let name = after(&name, &["сайт", "сайте"]).unwrap_or(&name);
     let host = match name {
@@ -214,7 +205,7 @@ fn contact(s: &str) -> Result<Step, String> {
     }
     Ok(Step::Contact(who))
 }
-fn web_step(s: &str) -> Result<Step, String> {
+pub(super) fn web_step(s: &str) -> Result<Step, String> {
     if let Some(q) = after(
         s,
         &[
@@ -264,6 +255,11 @@ fn web_step(s: &str) -> Result<Step, String> {
             after(
                 n,
                 &[
+                    "на вкладку",
+                    "на пункт меню",
+                    "на пункт",
+                    "пункт меню",
+                    "пункт",
                     "на кнопку",
                     "по кнопке",
                     "кнопку",
@@ -295,7 +291,7 @@ fn web_step(s: &str) -> Result<Step, String> {
         _ => Err("Уточните действие на сайте. Например, «найди …» или «нажми на …».".into()),
     }
 }
-fn split_actions(s: &str) -> Vec<&str> {
+pub(super) fn split_actions(s: &str) -> Vec<&str> {
     let mut steps = vec![];
     let mut quoted = false;
     let mut start = 0;
@@ -372,6 +368,30 @@ fn split_actions(s: &str) -> Vec<&str> {
 }
 /// None leaves ordinary Jarvis requests untouched. Recognised but incomplete requests
 /// return an error so they cannot fall through to a second executor.
+pub(super) fn phone_inspection(input: &str) -> Option<Target> {
+    match clean(input).as_str() {
+        "покажи кнопки в телефоне" | "покажи кнопки в приложении телефон" => {
+            Some(Target::Phone)
+        }
+        "покажи кнопки в контактах" | "покажи кнопки в приложении контакты" => {
+            Some(Target::Contacts)
+        }
+        _ => None,
+    }
+}
+
+fn phone_control(s: &str) -> Option<Step> {
+    if clean(s) == "покажи кнопки" {
+        return Some(Step::Inspect);
+    }
+    let label = after(s, &["нажми на", "нажми", "кликни на", "открой"])?;
+    matches!(
+        clean(label).as_str(),
+        "поиск" | "поле поиска" | "строку поиска" | "search"
+    )
+    .then_some(Step::FocusSearch)
+}
+
 pub fn parse(input: &str) -> Option<Result<Plan, String>> {
     if input.len() > 4096 {
         return None;
@@ -380,6 +400,16 @@ pub fn parse(input: &str) -> Option<Result<Plan, String>> {
     let mut s = trim(&norm);
     s = after(s, &["джарвис", "жарвис", "jarvis"]).unwrap_or(s);
     s = after(s, &["пожалуйста"]).unwrap_or(s);
+    s = after(s, &["дайв", "dive"]).unwrap_or(s);
+    let inspect = |target| {
+        Some(Ok(Plan {
+            target,
+            steps: vec![Step::Inspect],
+        }))
+    };
+    if let Some(target) = phone_inspection(s) {
+        return inspect(target);
+    }
     let mut parts = split_actions(s);
     // STT often drops both the comma and the conjunction.
     if parts.len() == 1
@@ -411,14 +441,26 @@ pub fn parse(input: &str) -> Option<Result<Plan, String>> {
         return Some(Err("Выполняю не более восьми действий за раз.".into()));
     }
     let head = *parts.first()?;
-    if let Some(q) = after(head, &["в приложении телефон", "в телефоне", "в контактах"])
-        && let Some(n) = after(q, &["найди контакт", "поищи контакт", "найди", "поищи"])
+    if let Some((target, q)) = after(head, &["в приложении контакты", "в контактах"])
+        .map(|q| (Target::Contacts, q))
+        .or_else(|| {
+            after(head, &["в приложении телефон", "в телефоне"]).map(|q| (Target::Phone, q))
+        })
     {
+        if parts.len() == 1
+            && let Some(step) = phone_control(q)
+        {
+            return Some(Ok(Plan {
+                target,
+                steps: vec![step],
+            }));
+        }
+        let n = after(q, &["найди контакт", "поищи контакт", "найди", "поищи"])?;
         if parts.len() != 1 {
             return Some(Err("Поиск контакта выполняется отдельно.".into()));
         }
         return Some(contact(n).map(|op| Plan {
-            target: Target::Phone,
+            target,
             steps: vec![op],
         }));
     }
@@ -457,6 +499,12 @@ pub fn parse(input: &str) -> Option<Result<Plan, String>> {
                 "Выполняю только поиск контакта. Назовите имя без дополнительных действий.".into(),
             ));
         }
+        if let Some(step) = parts.get(1).and_then(|op| phone_control(op)) {
+            return Some(Ok(Plan {
+                target,
+                steps: vec![step],
+            }));
+        }
         let Some(query) = after(parts[1], &["найди", "поищи", "найти", "покажи"])
         else {
             return Some(Err("В Телефоне доступен только поиск контакта.".into()));
@@ -480,19 +528,29 @@ pub fn parse(input: &str) -> Option<Result<Plan, String>> {
             steps: vec![op],
         }));
     }
-    if let Some(name) = after(
+    if let Some((target, name)) = after(
         s,
         &[
-            "найди в телефоне контакт",
-            "найди контакт в телефоне",
+            "найди контакт в контактах",
             "найди в контактах",
-            "найди контакт",
-            "покажи контакт",
             "поищи в контактах",
         ],
-    ) {
+    )
+    .map(|q| (Target::Contacts, after(q, &["контакт"]).unwrap_or(q)))
+    .or_else(|| {
+        after(
+            s,
+            &[
+                "найди в телефоне контакт",
+                "найди контакт в телефоне",
+                "найди контакт",
+                "покажи контакт",
+            ],
+        )
+        .map(|q| (Target::Phone, q))
+    }) {
         return Some(contact(name).map(|op| Plan {
-            target: Target::Phone,
+            target,
             steps: vec![op],
         }));
     }
@@ -522,13 +580,10 @@ pub fn parse(input: &str) -> Option<Result<Plan, String>> {
             target = Target::Browser(Some(host));
             steps.push(argument(query).map(Step::Search));
             parts.remove(0);
-        } else if let Some(query) =
-            after(q, &["сайте", "этой странице", "текущем сайте", "странице"])
-        {
+        } else {
+            let query = after(q, &["сайте", "этой странице", "текущем сайте", "странице"])?;
             steps.push(argument(query).map(Step::Search));
             parts.remove(0);
-        } else {
-            return None;
         }
     } else if let Some(q) = after(
         head,
@@ -597,7 +652,7 @@ pub(super) fn validate(p: &Plan) -> Result<()> {
     }
     match &p.target {
         Target::Phone | Target::Contacts => match p.steps.as_slice() {
-            [] => Ok(()),
+            [] | [Step::Inspect | Step::FocusSearch] => Ok(()),
             [Step::Contact(n)] if contact(n)? == p.steps[0] => Ok(()),
             _ => Err("В Телефоне доступен только поиск контакта.".into()),
         },

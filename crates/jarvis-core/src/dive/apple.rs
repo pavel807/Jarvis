@@ -23,7 +23,9 @@ unsafe impl objc2::encode::RefEncode for CGImage {
         objc2::encode::Encoding::Pointer(&objc2::encode::Encoding::Struct("CGImage", &[]));
 }
 #[link(name = "ScreenCaptureKit", kind = "framework")]
+unsafe extern "C" {}
 #[link(name = "Vision", kind = "framework")]
+unsafe extern "C" {}
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGImageGetWidth(image: Ref) -> usize;
@@ -67,7 +69,9 @@ fn rgb(image: Ref) -> Result<Vec<u8>, String> {
         CGContextDrawImage(ctx, r, image);
         CGContextRelease(ctx);
         Ok(bytes
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|b| [b[0], b[1], b[2]])
             .collect())
     }

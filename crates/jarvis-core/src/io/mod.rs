@@ -1,10 +1,10 @@
 //! Ввод-вывод и локальное состояние: пути, настройки, планировщик, задачи,
 //! таймеры, разбор запроса и выполнение команд оболочки.
 
-pub mod paths;
+pub use crate::paths;
 pub mod prompt_budget;
 pub mod provision;
-pub mod request;
+pub use crate::net::request;
 pub mod request_types;
 pub mod schedule;
 pub mod settings;

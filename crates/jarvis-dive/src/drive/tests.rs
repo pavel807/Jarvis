@@ -17,6 +17,73 @@ fn plan(s: &str) -> Plan {
         .unwrap_or_else(|| panic!("no intent for {s}"))
         .unwrap()
 }
+#[test]
+fn explicit_contact_search_preserves_app_and_name() {
+    for command in [
+        "В контактах найди Тест",
+        "Найди в контактах контакт Тест",
+        "Найди контакт в контактах Тест",
+        "В приложении Контакты найди контакт Тест",
+        "Открой Контакты и найди Тест",
+    ] {
+        let p = plan(command);
+        assert_eq!(p.target, Target::Contacts, "{command}");
+        assert_eq!(p.steps, vec![Step::Contact("Тест".into())], "{command}");
+    }
+    assert_eq!(plan("В телефоне найди Тест").target, Target::Phone);
+    assert!(parse("В контактах найди Тест и позвони").unwrap().is_err());
+}
+
+#[test]
+fn inspecting_phone_controls_never_searches_for_a_contact() {
+    for command in [
+        "Открой телефон и покажи кнопки",
+        "В телефоне покажи кнопки",
+        "Покажи кнопки в телефоне",
+        "Открой Контакты и покажи кнопки",
+        "В контактах покажи кнопки",
+    ] {
+        let p = plan(command);
+        assert!(
+            !p.steps.iter().any(|s| matches!(s, Step::Contact(_))),
+            "{command}"
+        );
+        assert_eq!(p.steps, vec![Step::Inspect]);
+        assert!(pilot::controls::parse(command, false).is_none());
+        let mut os = Fake::new(if p.target == Target::Phone {
+            App::Phone
+        } else {
+            App::Contacts
+        });
+        os.screen
+            .nodes
+            .push(node(Role::Button, "Private Name", false, 100));
+        let summary = os.run(command).unwrap();
+        assert!(!summary.contains("Private Name"));
+        assert!(summary.contains("Полей поиска: 1"));
+        assert_eq!(os.events, vec![format!("open {:?}", p.target)]);
+    }
+}
+
+#[test]
+fn phone_focus_only_clicks_the_search_field() {
+    for command in [
+        "Дайв в телефоне нажми на поиск",
+        "Открой телефон и нажми на поиск",
+        "В контактах нажми на поле поиска",
+    ] {
+        let p = plan(command);
+        let mut os = Fake::new(if p.target == Target::Phone {
+            App::Phone
+        } else {
+            App::Contacts
+        });
+        let result = os.run(command).unwrap();
+        assert!(result.contains("фокус"));
+        assert_eq!(os.events.len(), 2);
+        assert!(os.screen.nodes[0].focused);
+    }
+}
 struct Fake {
     screen: Screen,
     events: Vec<String>,
@@ -144,6 +211,7 @@ impl Desktop for Fake {
         Ok(())
     }
     fn wait(&mut self) {}
+    fn wait_for(&mut self, _ms: u64) {}
     fn escape(&self) -> bool {
         self.esc > 0 && self.reads >= self.esc
     }
@@ -500,4 +568,33 @@ fn accessible_labels_require_unique_exact_target() {
         .push(node(Role::Button, "Каталог", true, 240));
     assert!(named(&os.screen, &["Каталог"], true).is_err());
     assert!(named(&os.screen, &["Кат"], true).unwrap().is_none());
+}
+
+#[test]
+fn stop_mid_typing_does_not_send_the_remainder() {
+    let stopped = std::cell::Cell::new(false);
+    let mut sent = String::new();
+    let result = type_chunks(
+        "123456789012345🦀остаток",
+        &|| stopped.get(),
+        |part| {
+            sent.push_str(part);
+            stopped.set(true);
+            Ok(())
+        },
+    );
+    assert_eq!(sent, "123456789012345");
+    assert_eq!(result.unwrap_err(), STOP);
+}
+#[test]
+fn unicode_chunks_are_bounded_and_lossless() {
+    let text = "а🦀б".repeat(23);
+    let mut sent = String::new();
+    type_chunks(&text, &|| false, |part| {
+        assert!((1..=16).contains(&part.encode_utf16().count()));
+        sent.push_str(part);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(sent, text);
 }

@@ -30,8 +30,7 @@ impl Stt {
     /// сам решил, что модели нужны. Приложение этот путь не использует:
     /// старт не должен качать сотни мегабайт без спроса.
     pub fn load_or_download(models_dir: &Path) -> Result<Self> {
-        crate::voice::model_fetch::ensure_gigaam()
-            .context("Не удалось подготовить модель GigaAM-v4")?;
+        super::model_fetch::ensure_gigaam().context("Не удалось подготовить модель GigaAM-v4")?;
         Self::load_local(models_dir)
     }
 

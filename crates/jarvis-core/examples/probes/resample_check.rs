@@ -48,8 +48,10 @@ fn via_mic(samples: &[f32], src_rate: usize) -> Vec<f32> {
 }
 
 fn run(stt: &Arc<Mutex<Stt>>, word: &str, audio: &[f32]) -> (bool, Vec<String>, Vec<Option<f32>>) {
-    let mut config = CtcConfig::default();
-    config.window_ms = 1200;
+    let config = CtcConfig {
+        window_ms: 1200,
+        ..Default::default()
+    };
     let mut det = CtcWakeEngine::new(Arc::clone(stt), word, config);
     let mut fired = false;
     let mut decodes = Vec::new();

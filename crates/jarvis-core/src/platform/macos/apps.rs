@@ -162,7 +162,8 @@ pub fn app_running(name: &str) -> bool {
 /// Результат кэшируется на минуту — установка приложения раз в сессию
 /// не требует пересканирования на каждую просьбу.
 pub(super) fn bundle_names() -> Vec<String> {
-    pub(super) static CACHE: OnceLock<Mutex<Option<(Instant, Vec<String>)>>> = OnceLock::new();
+    type Snapshot = (Instant, Vec<String>);
+    static CACHE: OnceLock<Mutex<Option<Snapshot>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(None));
     {
         let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -204,7 +205,7 @@ pub fn app_db_entries() -> Vec<(String, String, String)> {
 
 pub fn app_catalog() -> Vec<String> {
     let mut names = bundle_names();
-    names.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    names.sort_by_key(|a| a.to_lowercase());
     names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     names.truncate(40);
     names
@@ -251,7 +252,7 @@ pub fn app_resolve(name: &str) -> String {
         return hit.clone();
     }
 
-    let result = match app_lookup(want) {
+    match app_lookup(want) {
         Some(b) => {
             cache
                 .lock()
@@ -260,8 +261,7 @@ pub fn app_resolve(name: &str) -> String {
             b
         }
         None => want.to_string(),
-    };
-    result
+    }
 }
 
 /// Открывает приложение. `Ok` — уже открыто или открылось (подтверждено

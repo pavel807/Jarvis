@@ -4,16 +4,19 @@
 //! функции и типы, которыми пользуются исполнитель команд, инструменты и
 //! интеграции.
 
-pub mod channel;
-pub mod choice;
-pub mod contact_cache;
-pub mod contacts;
+pub use crate::net::channel;
+pub use crate::store::choice;
+pub(crate) mod clock;
+pub use crate::foundation::contacts;
+pub use crate::net::contact_cache;
 pub mod facts;
 pub mod learned;
-pub mod memory;
-pub mod message_request;
+pub use crate::net::message_request;
+pub use crate::store::memory;
 pub mod router;
-pub mod text;
+pub use crate::foundation::text;
 
-pub mod batch;
-pub mod phrases;
+pub use crate::workflow::batch;
+pub mod pc;
+pub use crate::agent::pc_intent;
+pub use crate::foundation::phrases;

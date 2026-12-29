@@ -41,12 +41,6 @@ const MAX_ATTEMPTS: usize = 3;
 const RETRY_BASE_DELAY: Duration = Duration::from_millis(700);
 /// Потолок паузы (Retry-After может требовать больше).
 const RETRY_MAX_DELAY: Duration = Duration::from_secs(20);
-/// Таймаут чтения: SSE-стрим идёт долго, но «зависший» хост не должен
-/// держать поток генерации вечно — иначе отмена пользователя не работает.
-
-/// Таймаут записи: тело запроса маленькое, но зависший коннект — нельзя
-/// держать поток генерации.
-
 pub struct ApiEngine {
     /// Базовый адрес без хвостового `/`: например `https://llm.api.cloud.yandex.net/openai/v1`.
     base_url: String,
@@ -79,6 +73,26 @@ pub struct ApiEngine {
 const MODEL_CACHE_TTL: Duration = Duration::from_secs(300);
 
 impl ApiEngine {
+    // The screen client reads one complete profile. Never resolve or switch
+    // models after the user has approved a destination.
+    pub(crate) fn screen_client() -> std::result::Result<Self, String> {
+        let _snapshot = super::config::API_SNAPSHOT
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if super::config::backend() != "api" {
+            return Err("Выберите API в «Провайдеры и модели» и сохраните настройки.".into());
+        }
+        let (tx, _) = std::sync::mpsc::channel();
+        Self::load(&tx).map_err(|_| "Проверьте провайдера, ключ и модель в настройках API.".into())
+    }
+    pub(crate) fn screen_destination(&self) -> (String, String, String) {
+        (self.preset.clone(), self.chat_url(), self.model())
+    }
+    pub(crate) fn screen_auth(&self) -> std::result::Result<String, String> {
+        self.auth_header(false)
+            .map_err(|_| "Провайдер API не подтвердил авторизацию.".into())
+    }
+
     /// Сборка из конфига (заполняется из settings.toml до загрузки движка).
     pub fn load(events: &EventTx) -> Result<Self> {
         let preset = match super::config::normalize_preset(&super::config::api_preset()) {
@@ -702,11 +716,13 @@ fn parse_sse<R: std::io::BufRead>(
             outcome.finish_reason = Some(reason.to_string());
         }
         // An explicit message is an authoritative snapshot, not another delta.
-        if let Some(full) = chunk
-            .pointer("/choices/0/message/content")
-            .and_then(Value::as_str)
-        {
-            outcome.text = full.to_owned();
+        if let Some(message) = chunk.pointer("/choices/0/message") {
+            let Some(full) = message.get("content").and_then(Value::as_str) else {
+                outcome.text.clear();
+                outcome.bad_chunks = outcome.bad_chunks.saturating_add(1);
+                break;
+            };
+            full.clone_into(&mut outcome.text);
             on_delta(full, &outcome.text);
             continue;
         }
@@ -740,6 +756,16 @@ mod revision_checks {
         assert!(out.done && !out.cancelled && out.bad_chunks == 0);
         assert_eq!(out.text, "Итог.");
         assert_eq!(out.finish_reason.as_deref(), Some("stop"));
+    }
+    #[test]
+    fn null_snapshot_discards_draft_tool() {
+        let data = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"<tool>draft</tool>\"}}]}\n",
+            "data: {\"choices\":[{\"message\":{\"content\":null},\"finish_reason\":\"stop\"}]}\n",
+            "data: [DONE]\n"
+        );
+        let out = parse_sse(data.as_bytes(), &AtomicBool::new(false), &mut |_, _| {});
+        assert!(out.bad_chunks > 0 && out.text.is_empty());
     }
     #[test]
     fn stream_errors_are_fatal_even_with_done() {

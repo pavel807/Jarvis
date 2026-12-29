@@ -291,6 +291,56 @@ pub fn send(channel: Option<Channel>, contact: &str, text: &str) -> Result<Strin
     }
 }
 
+/// Признак того, что речь про сообщение.
+pub fn looks_like_message(text: &str, contact: Option<&str>) -> bool {
+    if contact.is_some() {
+        return true;
+    }
+    let lower = text.to_lowercase();
+    [
+        "сообщени",
+        "письм",
+        "поздрав",
+        "смс",
+        "sms",
+        "imessage",
+        "аймес",
+    ]
+    .iter()
+    .any(|w| lower.contains(w))
+}
+
+/// Разобрать просьбу на отправку сообщения.
+///
+/// «напиши Ивану что завтра в десять» → получатель «Иван», текст «завтра в
+/// десять». Падежи урезаются: «Ивану» → «Иван» (дальше контакт ищется по
+/// началу имени).
+pub fn parse_send_request(prompt: &str) -> Option<SendRequest> {
+    // 1. Канал: упоминание вырезается — «в телеграме» это канал, а не имя.
+    let (channel, cleaned) = Channel::detect(prompt);
+    // 2. Детали запроса: кто и что. Тот же разбор, что у любой команды.
+    //    Нет глагола отправки — это не отправка («сообщение Вове привет»).
+    let details = crate::io::request::extract(&cleaned, &MESSAGE_SPEC)?;
+    let contact = details
+        .get("получатель")
+        .map(resolve_contact)
+        .filter(|c| !c.is_empty());
+    let text = details
+        .get("текст")
+        .map(|t| t.trim().trim_end_matches('.').trim().to_string())
+        .filter(|t| !t.is_empty());
+    // 3. Без признака сообщения это не отправка: «напиши код на питоне» —
+    //    просьба написать код, а не отправить его кому-то.
+    if !looks_like_message(&cleaned, contact.as_deref()) {
+        return None;
+    }
+    Some(SendRequest {
+        contact,
+        text,
+        channel,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -567,54 +617,4 @@ mod tests {
         }
         clear();
     }
-}
-
-/// Признак того, что речь про сообщение.
-pub fn looks_like_message(text: &str, contact: Option<&str>) -> bool {
-    if contact.is_some() {
-        return true;
-    }
-    let lower = text.to_lowercase();
-    [
-        "сообщени",
-        "письм",
-        "поздрав",
-        "смс",
-        "sms",
-        "imessage",
-        "аймес",
-    ]
-    .iter()
-    .any(|w| lower.contains(w))
-}
-
-/// Разобрать просьбу на отправку сообщения.
-///
-/// «напиши Ивану что завтра в десять» → получатель «Иван», текст «завтра в
-/// десять». Падежи урезаются: «Ивану» → «Иван» (дальше контакт ищется по
-/// началу имени).
-pub fn parse_send_request(prompt: &str) -> Option<SendRequest> {
-    // 1. Канал: упоминание вырезается — «в телеграме» это канал, а не имя.
-    let (channel, cleaned) = Channel::detect(prompt);
-    // 2. Детали запроса: кто и что. Тот же разбор, что у любой команды.
-    //    Нет глагола отправки — это не отправка («сообщение Вове привет»).
-    let details = crate::io::request::extract(&cleaned, &MESSAGE_SPEC)?;
-    let contact = details
-        .get("получатель")
-        .map(resolve_contact)
-        .filter(|c| !c.is_empty());
-    let text = details
-        .get("текст")
-        .map(|t| t.trim().trim_end_matches('.').trim().to_string())
-        .filter(|t| !t.is_empty());
-    // 3. Без признака сообщения это не отправка: «напиши код на питоне» —
-    //    просьба написать код, а не отправить его кому-то.
-    if !looks_like_message(&cleaned, contact.as_deref()) {
-        return None;
-    }
-    Some(SendRequest {
-        contact,
-        text,
-        channel,
-    })
 }

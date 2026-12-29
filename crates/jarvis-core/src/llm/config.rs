@@ -105,6 +105,7 @@ pub fn set_backend(name: &str) {
 
 /// Параметры облачного провайдера: пресет, адрес, ключ, модель, каталог.
 /// Заполняются из settings.toml до старта загрузчика LLM.
+pub(super) static API_SNAPSHOT: std::sync::RwLock<()> = std::sync::RwLock::new(());
 static API_PRESET: std::sync::OnceLock<std::sync::RwLock<String>> = std::sync::OnceLock::new();
 static API_BASE_URL: std::sync::OnceLock<std::sync::RwLock<String>> = std::sync::OnceLock::new();
 static API_KEY: std::sync::OnceLock<std::sync::RwLock<String>> = std::sync::OnceLock::new();
@@ -196,6 +197,7 @@ pub fn set_api_config(
     scope: &str,
 ) -> Result<()> {
     let preset = normalize_preset(preset)?;
+    let _snapshot = API_SNAPSHOT.write().unwrap_or_else(|e| e.into_inner());
     *api_lock(&API_PRESET, "")
         .write()
         .unwrap_or_else(|e| e.into_inner()) = preset;

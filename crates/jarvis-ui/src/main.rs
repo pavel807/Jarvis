@@ -16,7 +16,7 @@ use gpui_kit::*;
 fn main() {
     eprintln!("[Jarvis] startup");
     jarvis_core::init_tuning();
-    // Bootstrap sets JARVIS_HOME. Do this before GPUI creates any threads.
+    // Resolve the profile before GPUI starts its workers.
     let _ = jarvis_core::paths::bootstrap_home();
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     jarvis_core::desktop_intent::enable();
@@ -38,7 +38,7 @@ fn main() {
             theme::install(cx);
 
             let link = jarvis_island::bridge::Link::default();
-            link.voice.set(Some(Default::default()));
+            link.voice().set(Some(Default::default()));
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             if std::env::var_os("JARVIS_NO_ISLAND").is_none() {
                 eprintln!("[Jarvis] island open");

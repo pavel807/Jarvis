@@ -100,13 +100,13 @@ fn main() -> Result<()> {
         let mut last = String::new();
         let mut parts = 0usize;
         for block in audio.chunks(chunk) {
-            if let Some(text) = stream.push(block)? {
-                if text != last {
-                    parts += 1;
-                    let at = t1.elapsed().as_secs_f32() * 1000.0;
-                    println!("   [{at:>6.0} мс] частичный: «{text}»");
-                    last = text.clone();
-                }
+            if let Some(text) = stream.push(block)?
+                && text != last
+            {
+                parts += 1;
+                let at = t1.elapsed().as_secs_f32() * 1000.0;
+                println!("   [{at:>6.0} мс] частичный: «{text}»");
+                last = text.clone();
             }
         }
         let final_text = stream.finish()?;

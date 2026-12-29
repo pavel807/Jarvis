@@ -266,31 +266,19 @@ pub fn apply_edit(
     })
 }
 
-/// Дописывает текст в конец файла, добавляя перевод строки при необходимости.
-pub(super) fn append_to_file(path: &str, content: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    let needs_newline = std::fs::read_to_string(path)
-        .map(|existing| !existing.is_empty() && !existing.ends_with('\n'))
-        .unwrap_or(false);
-    if needs_newline {
-        file.write_all(b"\n")?;
-    }
-    file.write_all(content.as_bytes())?;
-    if !content.ends_with('\n') {
-        file.write_all(b"\n")?;
-    }
-    Ok(())
-}
-
 /// Содержимое каталога с типами и размерами: одни имена ничего не говорят
 /// модели о том, что перед ней.
+#[cfg(test)]
 pub(super) fn list_dir(path: &str) -> std::io::Result<String> {
+    list_dir_with_paths(path, &mut Vec::new())
+}
+
+pub(super) fn list_dir_with_paths(
+    path: &str,
+    paths: &mut Vec<std::path::PathBuf>,
+) -> std::io::Result<String> {
     let root = std::path::Path::new(path);
-    let mut entries: Vec<(bool, u64, String)> = Vec::new();
+    let mut entries: Vec<(bool, u64, String, std::path::PathBuf)> = Vec::new();
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_string();
@@ -300,7 +288,7 @@ pub(super) fn list_dir(path: &str) -> std::io::Result<String> {
         let meta = entry.metadata().ok();
         let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
         let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-        entries.push((is_dir, size, name));
+        entries.push((is_dir, size, name, entry.path()));
     }
     if entries.is_empty() {
         return Ok("Пусто".to_string());
@@ -311,7 +299,8 @@ pub(super) fn list_dir(path: &str) -> std::io::Result<String> {
     let list: Vec<String> = entries
         .iter()
         .take(FIND_LIMIT)
-        .map(|(is_dir, size, name)| {
+        .map(|(is_dir, size, name, path)| {
+            paths.push(path.clone());
             if *is_dir {
                 format!("{name}/")
             } else {
@@ -370,6 +359,15 @@ where
 /// Поиск подстроки в файле или дереве. Возвращает готовый отчёт для модели с
 /// номерами строк: без них правка найденного места — угадывание.
 pub fn search_in_path(root: &str, query: &str, context: usize) -> std::io::Result<String> {
+    search_in_path_with_paths(root, query, context, &mut Vec::new())
+}
+
+pub(super) fn search_in_path_with_paths(
+    root: &str,
+    query: &str,
+    context: usize,
+    paths: &mut Vec<std::path::PathBuf>,
+) -> std::io::Result<String> {
     if query.trim().is_empty() {
         return Ok(String::new());
     }
@@ -392,6 +390,9 @@ pub fn search_in_path(root: &str, query: &str, context: usize) -> std::io::Resul
         for (i, line) in lines.iter().enumerate() {
             if !line.contains(query) {
                 continue;
+            }
+            if paths.last().is_none_or(|last| last != file) {
+                paths.push(file.to_path_buf());
             }
             let file_label = display_path(file);
             if reported.is_empty() && !out.is_empty() {
@@ -455,10 +456,18 @@ pub(super) fn glob_match(pattern: &str, name: &str) -> bool {
 
 /// Поиск файлов по маске имени.
 pub fn glob_in_path(root: &str, pattern: &str) -> std::io::Result<String> {
+    glob_in_path_with_paths(root, pattern, &mut Vec::new())
+}
+
+pub(super) fn glob_in_path_with_paths(
+    root: &str,
+    pattern: &str,
+    paths: &mut Vec<std::path::PathBuf>,
+) -> std::io::Result<String> {
     let root_path = std::path::Path::new(root);
-    let mut names: Vec<String> = Vec::new();
+    let mut names = Vec::new();
     if root_path.is_file() {
-        names.push(display_path(root_path));
+        names.push((display_path(root_path), root_path.to_owned()));
     } else {
         walk_files(root_path, &mut |file: &std::path::Path| {
             let name = file
@@ -469,7 +478,7 @@ pub fn glob_in_path(root: &str, pattern: &str) -> std::io::Result<String> {
             // Сначала как есть. Если ничего не нашли — второй проход без учёта
             // регистра: пользователь говорит «найди readme», а файл README.
             if glob_match(pattern, &name) || glob_match(pattern, &rel) {
-                names.push(rel);
+                names.push((rel, file.to_owned()));
             }
             names.len() < FIND_LIMIT
         })?;
@@ -482,14 +491,16 @@ pub fn glob_in_path(root: &str, pattern: &str) -> std::io::Result<String> {
                     .unwrap_or_default();
                 let rel = display_path(file).to_lowercase();
                 if glob_match(&lower, &name) || glob_match(&lower, &rel) {
-                    names.push(display_path(file));
+                    names.push((display_path(file), file.to_owned()));
                 }
                 names.len() < FIND_LIMIT
             })?;
         }
     }
     names.sort();
-    Ok(names.join("\n"))
+    let (labels, ordered): (Vec<_>, Vec<_>) = names.into_iter().unzip();
+    paths.extend(ordered);
+    Ok(labels.join("\n"))
 }
 
 pub fn humanize_seconds(s: u64) -> String {

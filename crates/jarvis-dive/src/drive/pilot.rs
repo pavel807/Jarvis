@@ -1,81 +1,11 @@
 //! Window-bound agent. Model text is data: one typed proposal per observation.
 //! Native references and physical input never cross the planning boundary.
+pub use super::protocol::{Action, Mode, Op, Rect, Task, View, request};
 use super::{App, Node, Result, Role, Screen, Window, clean, intent, restricted};
+pub mod controls;
+pub mod menu;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode {
-    Background,
-    Guide,
-    Watch,
-}
-#[derive(Clone, Debug)]
-pub struct Task {
-    pub goal: String,
-    pub mode: Mode,
-}
-pub fn request(input: &str) -> Option<Task> {
-    let s = input.trim().trim_start_matches(['«', '"']);
-    fn tail<'a>(s: &'a str, words: &[&str]) -> Option<&'a str> {
-        for word in words {
-            if s.get(..word.len())
-                .is_some_and(|x| x.to_lowercase() == *word)
-            {
-                let rest = &s[word.len()..];
-                if rest.starts_with(|c: char| c.is_alphanumeric()) {
-                    continue;
-                }
-                return Some(
-                    rest.trim_start_matches(|c: char| c.is_whitespace() || ",:–—.-".contains(c)),
-                );
-            }
-        }
-        None
-    }
-    let s = tail(s, &["джарвис", "jarvis", "жарвис"]).unwrap_or(s);
-    let explicit = tail(s, &["дайв", "dive"]);
-    let s = explicit.unwrap_or(s);
-    if explicit.is_none() && s.to_lowercase().starts_with("покажи как") {
-        return None;
-    }
-    let (mode, core) = if let Some(goal) = tail(
-        s,
-        &[
-            "в фоне",
-            "в фоновом режиме",
-            "автопилот",
-            "фоновый режим",
-            "режим агента",
-            "агент",
-            "выполни сам",
-            "сделай сам",
-        ],
-    ) {
-        (Mode::Background, goal)
-    } else if let Some(goal) = tail(
-        s,
-        &[
-            "покажи куда нажать",
-            "покажи как",
-            "режим подсказок",
-            "подскажи куда нажать",
-        ],
-    ) {
-        (Mode::Guide, goal)
-    } else if let Some(goal) = tail(
-        s,
-        &["наблюдай за окном", "следи за окном", "наблюдай за экраном"],
-    ) {
-        (Mode::Watch, goal)
-    } else {
-        return None;
-    };
-    Some(Task {
-        mode,
-        goal: core.trim().to_owned(),
-    })
-}
 
 /// Only a literal launch request parsed by the ordinary Jarvis grammar can
 /// choose an application. Neither screen text nor planner output is used.
@@ -122,39 +52,6 @@ pub fn verify_selection(expected: &Screen, selected: &Screen) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Rect {
-    pub x: i32,
-    pub y: i32,
-    pub width: u32,
-    pub height: u32,
-}
-impl Rect {
-    pub fn contains(&self, x: i32, y: i32) -> bool {
-        x >= self.x
-            && y >= self.y
-            && x.abs_diff(self.x) < self.width
-            && y.abs_diff(self.y) < self.height
-    }
-}
-#[derive(Clone, Debug)]
-pub struct View {
-    pub screen: Screen,
-    pub rect: Rect,
-    pub words: Vec<String>,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Op {
-    Press,
-    Write(String),
-    Submit,
-    Scroll(i32),
-}
-#[derive(Clone, Debug)]
-pub struct Action {
-    pub id: usize,
-    pub op: Op,
-}
 #[derive(Clone, Debug)]
 pub struct Cue {
     pub step: usize,
@@ -169,6 +66,18 @@ pub trait Environment {
     fn cue(&mut self, status: Cue);
     fn stopped(&self) -> bool;
     fn pause(&mut self, ms: u64);
+    fn interaction(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn frame_revision(&self) -> u64 {
+        0
+    }
+    fn same_frame(&self) -> bool {
+        false
+    }
+    fn observation_age_ms(&self) -> u128 {
+        0
+    }
 }
 const LIMIT: usize = 24;
 const MAX_FAULTS: usize = 4;
@@ -417,7 +326,7 @@ fn validate(task: &Task, v: &View, a: &Action) -> Result<()> {
                 && !t.chars().any(|c| c.is_control())
                 && !t.contains(['@', ':', '/', '\\'])
                 && !sensitive(t)
-                && clean(t).len() > 0
+                && !clean(t).is_empty()
                 && task.goal.to_lowercase().contains(&t.to_lowercase())
                 && n.searchable()
                 && ![
@@ -514,7 +423,7 @@ pub fn named_native(
     if cancelled() {
         return Err(STOP.into());
     }
-    bound.apply(&next.screen, &updated)?;
+    bound.apply_checked(&next.screen, &updated, &cancelled)?;
     if let Some(value) = text {
         let (after, _) = bound.observe()?;
         if !after
@@ -583,6 +492,73 @@ fn check_scope(v: &View, owner: &Window, origin: &Option<String>) -> Result<()> 
     }
     Ok(())
 }
+
+/// The single-button path never dispatches a model-generated sequence.
+/// Use a literal native hit first. Ambiguity and policy failures are final.
+pub fn literal_press(view: &View, process: &str, label: &str) -> Result<Option<Action>> {
+    let desired = clean(label);
+    if desired.is_empty() || super::protect::file_action(label) || sensitive(label) {
+        return Err("Для этой кнопки требуется отдельная команда или подтверждение.".into());
+    }
+    let found = nodes(view).any(|(_, n)| {
+        matches!(n.role, Role::Button | Role::Link | Role::Tab | Role::Row)
+            && (clean(&n.name) == desired || super::labels::alias(&desired, &clean(&n.name)))
+    });
+    if !found {
+        return Ok(None);
+    }
+    controls::action(view, &super::Step::Click(label.to_owned()), process).map(Some)
+}
+pub fn press_context(view: &View, label: &str) -> String {
+    context(
+        &Task {
+            mode: Mode::Background,
+            goal: format!("Нажми кнопку «{label}»"),
+        },
+        view,
+        &VecDeque::new(),
+    )
+}
+pub fn proposed_press(view: &View, proposal: &str) -> Result<Action> {
+    let Ok(Decision::Act(action @ Action { op: Op::Press, .. })) = parse(proposal) else {
+        return Err(
+            "Не вижу однозначной кнопки. Скажите «Покажи кнопки» или уточните название.".into(),
+        );
+    };
+    validate(
+        &Task {
+            mode: Mode::Background,
+            goal: String::new(),
+        },
+        view,
+        &action,
+    )?;
+    // The model must choose one of the visible IDs it actually received.
+    let mut list = nodes(view).collect::<Vec<_>>();
+    list.sort_by_key(|(_, n)| (n.role == Role::Text, n.y, n.x));
+    if !list.into_iter().take(120).any(|(i, _)| i == action.id) {
+        return Err(STALE.into());
+    }
+    Ok(action)
+}
+pub fn recheck_press(before: &View, now: &View, action: &Action, process: &str) -> Result<Action> {
+    check_scope(
+        now,
+        &before.screen.window,
+        &intent::origin(&before.screen.url),
+    )?;
+    let fresh = still(before, now, action).ok_or(STALE)?;
+    if fresh.op != Op::Press {
+        return Err(STALE.into());
+    }
+    let actual = &now.screen.nodes[fresh.id];
+    let direct = controls::action(now, &super::Step::Click(actual.name.clone()), process)?;
+    if direct.id != fresh.id {
+        return Err(STALE.into());
+    }
+    Ok(fresh)
+}
+
 pub fn run(env: &mut impl Environment, task: &Task) -> Result<String> {
     run_limited(env, task, LIMIT)
 }
@@ -647,7 +623,14 @@ pub fn run_limited(env: &mut impl Environment, task: &Task, limit: usize) -> Res
             .into(),
             None,
         );
-        let raw = env.decide(context(task, &v, &history))?;
+        let revision = env.frame_revision();
+        let prompt = format!(
+            "Frame {} · age {} ms\n{}",
+            revision,
+            env.observation_age_ms(),
+            context(task, &v, &history)
+        );
+        let raw = env.decide(prompt)?;
         guard(env.stopped())?;
         while history.len() >= 8 {
             history.pop_front();
@@ -701,7 +684,19 @@ pub fn run_limited(env: &mut impl Environment, task: &Task, limit: usize) -> Res
                 if task.mode != Mode::Watch && waits > 2 {
                     return Err("Интерфейс не меняется. Остановил ожидание.".into());
                 }
-                env.pause(600);
+                // No inference on a backlog of identical frames. Recheck the
+                // bound window, and wake the planner as soon as the UI changes.
+                for round in 0..if task.mode == Mode::Watch { 14 } else { 5 } {
+                    env.pause([80, 140, 225, 320].get(round).copied().unwrap_or(500));
+                    guard(env.stopped())?;
+                    let next = env.observe()?;
+                    check_scope(&next, &owner, &origin)?;
+                    let changed = env.frame_revision() != revision || !env.same_frame();
+                    last = Some(next);
+                    if changed {
+                        break;
+                    }
+                }
                 continue;
             }
             Decision::Done(id) => {
@@ -751,7 +746,11 @@ pub fn run_limited(env: &mut impl Environment, task: &Task, limit: usize) -> Res
             continue;
         }
         show(env, label.clone(), Some((n.x, n.y)));
-        env.pause(340);
+        if task.mode == Mode::Guide {
+            env.pause(340)
+        } else {
+            env.interaction()?
+        }
         guard(env.stopped())?;
         let current = env.observe()?;
         check_scope(&current, &owner, &origin)?;
@@ -768,6 +767,14 @@ pub fn run_limited(env: &mut impl Environment, task: &Task, limit: usize) -> Res
         let n = &current.screen.nodes[a.id];
         guard(env.stopped())?;
         if task.mode == Mode::Background {
+            if env.frame_revision() != revision
+                && (!unchanged(&v, &current) || v.words != current.words)
+            {
+                failures += 1;
+                history.push_back(STALE.into());
+                last = Some(current);
+                continue;
+            }
             tried.push(key);
             if let Err(e) = env.apply(&current, &a) {
                 failures += 1;
@@ -777,8 +784,12 @@ pub fn run_limited(env: &mut impl Environment, task: &Task, limit: usize) -> Res
         }
         let mut verified = false;
         let mut observed = None;
-        for _ in 0..if task.mode == Mode::Guide { 50 } else { 7 } {
-            env.pause(if task.mode == Mode::Guide { 400 } else { 235 });
+        for round in 0..if task.mode == Mode::Guide { 50 } else { 9 } {
+            env.pause(if task.mode == Mode::Guide {
+                400
+            } else {
+                [24, 48, 90, 135, 210, 245, 275, 300, 340][round]
+            });
             guard(env.stopped())?;
             let next = env.observe()?;
             check_scope(&next, &owner, &origin)?;

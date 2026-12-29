@@ -10,11 +10,6 @@ use serde_json::Value;
 /// * `{"name":..,"arguments":{..}}` / `input` / `parameters`;
 /// * `{"name":..,"args":"{..}"}` — args как строка с JSON;
 /// * `{"name":"open_url","url":".."}` — аргументы в плоском виде.
-/// Извлекает объект аргументов. Поддерживает:
-/// * `{"name":..,"args":{..}}` — канонический вид;
-/// * `{"name":..,"arguments":{..}}` / `input` / `parameters`;
-/// * `{"name":..,"args":"{..}"}` — args как строка с JSON;
-/// * `{"name":"open_url","url":".."}` — аргументы в плоском виде.
 pub(super) fn extract_args(v: &Value) -> Value {
     let mut out = serde_json::Map::new();
 
@@ -66,9 +61,7 @@ pub(super) fn arg_str<'a>(args: &'a Value, keys: &[&str]) -> Option<&'a str> {
 /// desktop/workspace или значение вроде «стол 2», «table_2», «workspace:3».
 /// Возвращает строку-номер для ToolCall::Window.desktop.
 pub(super) fn desktop_arg_from_args(args: &Value) -> Option<String> {
-    let Some(map) = args.as_object() else {
-        return None;
-    };
+    let map = args.as_object()?;
     let bases = ["стол", "table", "воркспейс", "workspace", "desktop"];
     for (key, value) in map {
         let Some(text) = value.as_str() else {

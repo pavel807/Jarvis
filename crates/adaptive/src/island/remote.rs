@@ -1,5 +1,7 @@
 use crate::{
-    app::IslandApp, calendar::view as calendar, theme::ThemeColors, widgets::custom_button::button,
+    app::{IslandApp, PanelView},
+    theme::ThemeColors,
+    widgets::custom_button::button,
 };
 use gpui_kit::{base::Button, prelude::FluentBuilder, *};
 
@@ -8,7 +10,7 @@ fn pill(
     text: impl Into<SharedString>,
     width: f32,
     theme: ThemeColors,
-    app: &IslandApp,
+    app: &PanelView,
     cx: &Context<IslandApp>,
 ) -> Button {
     let (hover, press) = app.buttons.values(id);
@@ -24,7 +26,7 @@ fn pill(
 }
 
 pub fn render(
-    app: &IslandApp,
+    app: &PanelView,
     theme: ThemeColors,
     cx: &mut Context<IslandApp>,
 ) -> impl IntoElement + use<> {
@@ -80,7 +82,7 @@ pub fn render(
                         )
                     })
                     .on_click(cx.listener(move |app, _, _, cx| {
-                        app.page = remote;
+                        app.select_page(remote);
                         cx.notify();
                     }))
             }),
@@ -89,7 +91,7 @@ pub fn render(
     // Only the requested page is interactive. The ink follows the selected tab.
     let id = app.page;
     let page = match id {
-        1 => calendar::render(app, theme, cx).into_any_element(),
+        1 => super::calendar::render(app, theme, cx).into_any_element(),
         2 => tools(app, theme, cx).into_any_element(),
         _ => instrument(app, theme, cx).into_any_element(),
     };
@@ -108,8 +110,8 @@ pub fn render(
         .child(body)
 }
 
-fn tools(app: &IslandApp, theme: ThemeColors, cx: &Context<IslandApp>) -> Div {
-    let media = &app.media;
+fn tools(app: &PanelView, theme: ThemeColors, cx: &Context<IslandApp>) -> Div {
+    let media = app.media;
     let row = || {
         div()
             .flex()
@@ -126,14 +128,14 @@ fn tools(app: &IslandApp, theme: ThemeColors, cx: &Context<IslandApp>) -> Div {
             .child(s.to_owned())
     };
     use crate::sound::Change;
-    let audio = app.link.sound.read();
+    let audio = app.sound.read();
     let caption = audio.label();
     let volume = row()
         .child(label(&format!("Звук  {caption}")))
         .child(
             pill("vol-minus", "−", 32., theme, app, cx)
                 .disabled(audio.level.is_none())
-                .on_click(cx.listener(|app, _, _, _| app.link.sound.send(Change::Step(-5)))),
+                .on_click(cx.listener(|app, _, _, _| app.change_sound(Change::Step(-5)))),
         )
         .child(
             pill(
@@ -149,12 +151,12 @@ fn tools(app: &IslandApp, theme: ThemeColors, cx: &Context<IslandApp>) -> Div {
                 cx,
             )
             .disabled(audio.muted.is_none())
-            .on_click(cx.listener(|app, _, _, _| app.link.sound.send(Change::Mute(None)))),
+            .on_click(cx.listener(|app, _, _, _| app.change_sound(Change::Mute(None)))),
         )
         .child(
             pill("vol-plus", "+", 32., theme, app, cx)
                 .disabled(audio.level.is_none())
-                .on_click(cx.listener(|app, _, _, _| app.link.sound.send(Change::Step(5)))),
+                .on_click(cx.listener(|app, _, _, _| app.change_sound(Change::Step(5)))),
         );
     let left = media.timer_left();
     let status = left
@@ -197,7 +199,7 @@ fn tools(app: &IslandApp, theme: ThemeColors, cx: &Context<IslandApp>) -> Div {
                     theme.muted
                 })
                 .on_click(cx.listener(move |app, _, _, cx| {
-                    app.media.set_timer(minutes);
+                    app.set_timer(minutes);
                     cx.notify();
                 }))
         }),
@@ -210,11 +212,7 @@ fn tools(app: &IslandApp, theme: ThemeColors, cx: &Context<IslandApp>) -> Div {
             theme.muted
         })
         .on_click(cx.listener(|app, _, _, cx| {
-            if let Some(text) = app.media.track_text() {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                app.media.copied();
-                cx.notify();
-            }
+            app.copy_track(cx);
         }));
     let source = media.source_name().unwrap_or(if media.has_info() {
         "Медиасессия системы"
@@ -244,9 +242,9 @@ fn tools(app: &IslandApp, theme: ThemeColors, cx: &Context<IslandApp>) -> Div {
         )
 }
 
-fn instrument(app: &IslandApp, theme: ThemeColors, cx: &Context<IslandApp>) -> Div {
+fn instrument(app: &PanelView, theme: ThemeColors, cx: &Context<IslandApp>) -> Div {
     use crate::{bridge::Action, reactor};
-    let voice = app.link.voice.get();
+    let voice = app.voice;
     let caption = voice.map_or("Открыть плеер", |v| v.mode.label());
     let button_title = if voice.is_some() {
         "Открыть JARVIS"
@@ -270,10 +268,10 @@ fn instrument(app: &IslandApp, theme: ThemeColors, cx: &Context<IslandApp>) -> D
             theme.flare,
         ))
         .on_click(cx.listener(|app, _, _, cx| {
-            if app.link.voice.get().is_some() {
-                app.link.send(Action::Activate);
+            if app.integrated() {
+                app.send(Action::Activate);
             } else {
-                crate::studio::show(app, cx);
+                super::studio::show(app, cx);
             }
         }));
     let footer = button("open-jarvis", cx)
@@ -293,10 +291,10 @@ fn instrument(app: &IslandApp, theme: ThemeColors, cx: &Context<IslandApp>) -> D
             format!("{caption}  ↗")
         })
         .on_click(cx.listener(|app, _, _, cx| {
-            if app.link.voice.get().is_some() {
-                app.link.send(Action::Show);
+            if app.integrated() {
+                app.send(Action::Show);
             } else {
-                crate::studio::show(app, cx);
+                super::studio::show(app, cx);
             }
         }));
     div()
@@ -307,7 +305,7 @@ fn instrument(app: &IslandApp, theme: ThemeColors, cx: &Context<IslandApp>) -> D
         .justify_between()
         .when(integrated, |el| {
             let paused = voice.is_some_and(|s| s.mode == crate::bridge::Mode::Paused);
-            let timer = app.link.timer.get();
+            let timer = app.timer;
             let state = timer
                 .map(|s| format!("{:02}:{:02}  ↗", s / 60, s % 60))
                 .unwrap_or_else(|| "+ 5 мин".into());
@@ -328,11 +326,11 @@ fn instrument(app: &IslandApp, theme: ThemeColors, cx: &Context<IslandApp>) -> D
                             app,
                             cx,
                         )
-                        .on_click(cx.listener(|app, _, _, _| app.link.send(Action::Pause))),
+                        .on_click(cx.listener(|app, _, _, _| app.send(Action::Pause))),
                     )
                     .child(
                         pill("assist-time", state, 94., theme, app, cx)
-                            .on_click(cx.listener(|app, _, _, _| app.link.send(Action::Timer))),
+                            .on_click(cx.listener(|app, _, _, _| app.send(Action::Timer))),
                     ),
             )
         })

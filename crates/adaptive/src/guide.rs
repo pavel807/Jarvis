@@ -28,6 +28,8 @@ pub fn open(cx: &mut App, poll: fn() -> Option<Badge>) {
         ))),
         titlebar: None,
         focus: false,
+        #[cfg(windows)]
+        show: false,
         is_resizable: false,
         kind: WindowKind::PopUp,
         window_background: WindowBackgroundAppearance::Transparent,
@@ -140,11 +142,8 @@ impl Render for Guide {
         } else {
             format!("{}  ·  ESC", state.frames)
         };
-        let label = if state.text.chars().count() > 37 {
-            format!("{}…", state.text.chars().take(36).collect::<String>())
-        } else {
-            state.text.clone()
-        };
+        // Clip by rendered width. Counting characters cuts wide Cyrillic labels mid-word.
+        let label = state.text.clone();
         layer.child(
             div()
                 .absolute()
@@ -178,7 +177,13 @@ impl Render for Guide {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(0xf5f8ff))
                         .overflow_hidden()
-                        .whitespace_nowrap()
+                        .w_full()
+                        .min_w_0()
+                        .line_height(px(16.))
+                        .max_h(px(32.))
+                        .whitespace_normal()
+                        .line_clamp(2)
+                        .text_ellipsis()
                         .child(label),
                 ),
         )

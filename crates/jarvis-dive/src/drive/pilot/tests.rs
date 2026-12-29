@@ -24,6 +24,8 @@ struct Demo {
     swap_at: usize,
     stop_at: usize,
     missing: bool,
+    hold: bool,
+    pauses: Vec<u64>,
 }
 impl Demo {
     fn new(lines: &[&str]) -> Self {
@@ -65,6 +67,8 @@ impl Demo {
             swap_at: 0,
             stop_at: 0,
             missing: false,
+            hold: false,
+            pauses: vec![],
         }
     }
     fn run(&mut self, mode: Mode) -> Result<String> {
@@ -121,7 +125,15 @@ impl Environment for Demo {
     fn stopped(&self) -> bool {
         self.stop_at > 0 && self.reads >= self.stop_at
     }
-    fn pause(&mut self, _: u64) {}
+    fn pause(&mut self, ms: u64) {
+        self.pauses.push(ms)
+    }
+    fn interaction(&mut self) -> Result<()> {
+        if self.hold {
+            return Err("пауза".into());
+        }
+        Ok(())
+    }
 }
 #[test]
 fn plans_from_new_observations_and_checks_evidence() {
@@ -346,4 +358,51 @@ fn agent_preserves_goal_and_rejects_file_buttons() {
         let _ = d.run(Mode::Background);
         assert!(d.sent.is_empty(), "{name}");
     }
+}
+
+#[test]
+fn operator_has_priority_and_quick_readback() {
+    let mut paused = Demo::new(&["press 2"]);
+    paused.hold = true;
+    assert!(paused.run(Mode::Background).is_err());
+    assert!(paused.sent.is_empty());
+    let mut fast = Demo::new(&["press 2", "done 4"]);
+    assert!(fast.run(Mode::Background).is_ok());
+    assert_eq!(fast.pauses, [24]);
+    assert_eq!(fast.sent.len(), 1);
+}
+
+#[test]
+fn one_press_is_bound_to_the_same_control() {
+    let v = Demo::new(&[]).page;
+    let a = literal_press(&v, "Firefox", "Каталог").unwrap().unwrap();
+    assert_eq!(a.id, 2);
+    assert!(
+        literal_press(&v, "Firefox", "ещё одна кнопка")
+            .unwrap()
+            .is_none()
+    );
+    assert!(literal_press(&v, "Firefox", "Удалить файл").is_err());
+    assert!(proposed_press(&v, "press 3").is_ok());
+    for line in [
+        "press 999",
+        "write 1 hello",
+        "press 5",
+        "point 20 30",
+        "press 3
+press 4",
+        "stop",
+    ] {
+        assert!(proposed_press(&v, line).is_err(), "{line}");
+    }
+    assert!(recheck_press(&v, &v, &a, "Firefox").is_ok());
+    let mut next = v.clone();
+    next.screen.window.id += 1;
+    assert!(recheck_press(&v, &next, &a, "Firefox").is_err());
+    let mut next = v.clone();
+    next.screen.nodes[2].x += 20;
+    assert!(recheck_press(&v, &next, &a, "Firefox").is_err());
+    let mut next = v.clone();
+    next.screen.nodes.push(v.screen.nodes[2].clone());
+    assert!(recheck_press(&v, &next, &a, "Firefox").is_err());
 }

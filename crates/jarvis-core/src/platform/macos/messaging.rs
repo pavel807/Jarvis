@@ -187,6 +187,36 @@ pub(super) fn normalize_phone(phone: &str) -> String {
     }
 }
 
+/// Для предпросмотра звонка нельзя использовать нечёткий поиск или первый из нескольких номеров.
+pub(crate) fn unique_contact_number(name: &str) -> Result<String, String> {
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return Err("Уточните имя контакта.".into());
+    }
+    let script = format!(
+        r#"tell application "Contacts"
+set hits to every person whose name is "{}"
+if (count of hits) is not 1 then return "ambiguous"
+set nums to value of every phone of (item 1 of hits)
+if (count of nums) is not 1 then return "choose"
+return item 1 of nums
+end tell"#,
+        applescript_escape(name)
+    );
+    let raw = osascript(&script).map_err(|_| "Проверьте доступ Jarvis к приложению «Контакты».")?;
+    match raw.as_str() {
+        "ambiguous" => Err("Нужна одна карточка с точным именем. Уточните контакт.".into()),
+        "choose" => Err("В карточке нет единственного номера. Выберите номер вручную.".into()),
+        _ if raw
+            .chars()
+            .all(|c| c.is_ascii_digit() || "+ ()-\u{a0}‑".contains(c))
+            && (7..=15).contains(&raw.chars().filter(char::is_ascii_digit).count()) =>
+        {
+            Ok(raw)
+        }
+        _ => Err("Проверьте формат номера в карточке контакта.".into()),
+    }
+}
+
 /// Контакт из «Контактов» macOS по имени (вместе с телефоном).
 pub(super) fn contacts_people_matching(name: &str) -> Option<(String, String)> {
     let people = contacts_people().ok()?;

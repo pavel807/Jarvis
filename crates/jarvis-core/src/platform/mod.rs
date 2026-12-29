@@ -33,6 +33,8 @@ use linux as imp;
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
+pub(crate) use imp::activate_dive;
+#[cfg(target_os = "windows")]
 use windows as imp;
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -48,10 +50,21 @@ pub use imp::{
     clipboard_write, create_event, dark_mode_enabled, get_volume, is_muted, known_contacts,
     lock_screen, login_required, media_key, music_control, music_playing, music_status, notify,
     power_action, read_browser_page, screenshot, send_message, set_bluetooth, set_brightness,
-    set_dark_mode, set_mute, set_volume, set_wifi, sleep_now, switch_input_source, system_info,
-    terminal_category_names, toggle_focus_mode, wifi_enabled, window_control,
-    window_control_checked, window_control_target,
+    set_dark_mode, set_mute, set_volume, set_wifi, sleep_now, system_info, terminal_category_names,
+    toggle_focus_mode, wifi_enabled, window_control, window_control_checked, window_control_target,
 };
+
+#[cfg(not(target_os = "windows"))]
+pub use imp::switch_input_source;
+
+/// Переключает раскладку системным сочетанием Win+Space.
+#[cfg(target_os = "windows")]
+pub fn switch_input_source() -> Result<String, String> {
+    use desktop::{DesktopAction, execute};
+    execute(&DesktopAction::Hotkey {
+        keys: vec!["super".into(), "space".into()],
+    })
+}
 
 /// Итог выполнения JavaScript в странице браузера.
 ///
@@ -165,6 +178,16 @@ pub const COMMON_ALIASES: &[(&str, &str)] = &[
 /// не оконная система. Ctrl-вариант — универсальный; macOS «Command»
 /// подставляет нормализация ключей (cmd → super → Core Graphics cmd).
 pub(crate) fn tab_hotkey(verb: &str) -> &'static [&'static str] {
+    // macOS uses Command for tab creation, restoration and closing.
+    // Switching tabs uses Control on both desktop platforms.
+    #[cfg(target_os = "macos")]
+    match verb {
+        "tab_close" => return &["CMD", "W"],
+        "tab_close_all" => return &["CMD", "SHIFT", "W"],
+        "tab_restore" => return &["CMD", "SHIFT", "T"],
+        "tab_new" => return &["CMD", "T"],
+        _ => {}
+    }
     match verb {
         "tab_close" => &["CTRL", "W"],
         "tab_close_all" => &["CTRL", "SHIFT", "W"],
@@ -190,8 +213,8 @@ pub(crate) fn tab_action_via_hotkey(verb: &str, title: &dyn Fn() -> Option<Strin
     }
     // Подтверждение следствием — заголовок переднего окна (как на Linux).
     let mut now: Option<String> = None;
-    for _ in 0..10 {
-        std::thread::sleep(std::time::Duration::from_millis(400));
+    for ms in [50, 90, 160, 240, 350, 450] {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
         now = title();
         if now.is_some() && now != before {
             let open = now.clone().unwrap_or_default();
@@ -847,5 +870,38 @@ mod terminal_tests {
         // Без терминалов нигде — честный None, никакого выдуманного.
         let installed = vec!["Docker".to_string(), "Zed".to_string()];
         assert_eq!(terminal_app_name(&installed, &[]), None);
+    }
+}
+
+pub(crate) fn battery_percent() -> Option<u8> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("/usr/bin/pmset")
+            .args(["-g", "batt"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| {
+                let (start, _) = line.split_once('%')?;
+                start
+                    .split_whitespace()
+                    .next_back()?
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|n| *n <= 100)
+            })
+            .next()
+    }
+    #[cfg(windows)]
+    {
+        windows::ps_run("Get-CimInstance Win32_Battery | Select-Object -First 1 -ExpandProperty EstimatedChargeRemaining").ok()?.trim().parse::<u8>().ok().filter(|n|*n<=100)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        None
     }
 }

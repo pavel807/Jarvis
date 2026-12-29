@@ -101,20 +101,23 @@ fn action_slices_stay_within_budget() {
     budget("action с четырьмя срезами", &worst, 2700);
 }
 
-/// Файловые инструменты — половина смысла агента: он должен уметь найти файл,
-/// прочитать его по строкам и точечно поправить, а не перезаписывать целиком.
+/// Модель должна видеть поиск и чтение, но не запрещённые операции записи.
 #[test]
 fn file_tools_are_described_for_the_model() {
     let prompt = jarvis_core::router::action_prompt();
     for must in [
         "file_read",
-        "file_write",
-        "file_append",
-        "file_edit",
+        "file_list",
         "file_search",
         "file_glob",
         "Рабочая папка",
     ] {
         assert!(prompt.contains(must), "в промпте нет «{must}»");
+    }
+    for blocked in ["file_write", "file_append", "file_edit"] {
+        assert!(
+            !prompt.contains(blocked),
+            "в промпте запрещённый «{blocked}»"
+        );
     }
 }

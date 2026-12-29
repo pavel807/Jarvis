@@ -204,7 +204,8 @@ pub(super) fn exec_binary(exec: &str) -> Option<String> {
 /// Установленные приложения из .desktop-каталогов. Кэш на минуту: список
 /// читается при каждом распознавании имени, а меняется редко.
 pub(super) fn desktop_apps() -> Vec<DesktopApp> {
-    pub(super) static CACHE: OnceLock<Mutex<Option<(Instant, Vec<DesktopApp>)>>> = OnceLock::new();
+    type Snapshot = (Instant, Vec<DesktopApp>);
+    static CACHE: OnceLock<Mutex<Option<Snapshot>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(None));
     {
         let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -250,10 +251,10 @@ pub(super) fn find_desktop_app(want: &str) -> Option<DesktopApp> {
             .filter(|a| a.terminal)
             .map(|a| a.name.clone())
             .collect();
-        if let Some(name) = crate::platform::terminal_app_name(&names, &by_category) {
-            if let Some(app) = apps.iter().find(|a| a.name == name) {
-                return Some(app.clone());
-            }
+        if let Some(name) = crate::platform::terminal_app_name(&names, &by_category)
+            && let Some(app) = apps.iter().find(|a| a.name == name)
+        {
+            return Some(app.clone());
         }
     }
     let exact = |pred: &dyn Fn(&DesktopApp) -> bool| apps.iter().find(|a| pred(a)).cloned();
@@ -300,16 +301,16 @@ pub fn app_open(name: &str) -> Result<String, String> {
     }
 
     // «Открой браузер» — системный браузер по умолчанию, а не Firefox вслепую.
-    if crate::core::text::compact_name(want) == "браузер" {
-        if let Some(desktop) = default_browser_desktop() {
-            let display = desktop.trim_end_matches(".desktop").to_string();
-            if command_exists("gtk-launch") && run_ok("gtk-launch", &[&desktop]) {
-                return Ok(format!("Открыл {display}"));
-            }
-            return Err(format!(
-                "Не удалось запустить браузер по умолчанию ({desktop}): нет gtk-launch"
-            ));
+    if crate::core::text::compact_name(want) == "браузер"
+        && let Some(desktop) = default_browser_desktop()
+    {
+        let display = desktop.trim_end_matches(".desktop").to_string();
+        if command_exists("gtk-launch") && run_ok("gtk-launch", &[&desktop]) {
+            return Ok(format!("Открыл {display}"));
         }
+        return Err(format!(
+            "Не удалось запустить браузер по умолчанию ({desktop}): нет gtk-launch"
+        ));
     }
 
     // Разрешаем имя в .desktop-запись — по ней и запускаем.
@@ -446,7 +447,7 @@ pub fn terminal_category_names() -> Vec<String> {
 
 pub fn app_catalog() -> Vec<String> {
     let mut names: Vec<String> = desktop_apps().into_iter().map(|a| a.name).collect();
-    names.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    names.sort_by_key(|a| a.to_lowercase());
     names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     names.truncate(40);
     names
@@ -793,7 +794,7 @@ pub(super) fn hyprland_window_action(window: &LinuxWindow, action: &str) -> Stri
                 // Hyprland применяет диспетчер асинхронно: читаем с ретраем.
                 for _ in 0..6 {
                     match hypr_window_state(&addr) {
-                        Some((true, _, fs2)) if fs2 == 0 => {
+                        Some((true, _, 0)) => {
                             return format!("Вернул окно {title} к обычному виду");
                         }
                         _ => std::thread::sleep(Duration::from_millis(300)),
@@ -1054,7 +1055,7 @@ pub(super) fn hypr_minimize_all() -> String {
     let v = match run("hyprctl", &["-j", "clients"])
         .ok()
         .and_then(|out| serde_json::from_str::<serde_json::Value>(&out).ok())
-        .and_then(|v| v.as_array().map(|a| a.clone()))
+        .and_then(|v| v.as_array().cloned())
     {
         Some(v) => v,
         None => return "Не смог прочитать список окон".to_string(),
@@ -1098,7 +1099,7 @@ pub(super) fn hypr_visible_windows() -> usize {
     run("hyprctl", &["-j", "clients"])
         .ok()
         .and_then(|out| serde_json::from_str::<serde_json::Value>(&out).ok())
-        .and_then(|v| v.as_array().map(|a| a.clone()))
+        .and_then(|v| v.as_array().cloned())
         .map(|list| {
             list.iter()
                 .filter(|w| {
@@ -1340,10 +1341,10 @@ pub(super) fn hyprctl_active() -> Option<LinuxWindow> {
 
 pub(super) fn wmctrl_windows() -> Option<Vec<LinuxWindow>> {
     // Wayland: сначала Hyprland IPC, wmctrl там не видит ничего.
-    if wayland_session_env() {
-        if let Some(windows) = hyprctl_windows() {
-            return Some(windows);
-        }
+    if wayland_session_env()
+        && let Some(windows) = hyprctl_windows()
+    {
+        return Some(windows);
     }
     run("wmctrl", &["-lx"])
         .ok()
@@ -1364,18 +1365,18 @@ pub(super) fn xdotool_search(flag: &str, pattern: &str) -> Option<Vec<String>> {
 /// Активное окно: id и заголовок. На Hyprland — IPC; xdotool точнее на X11;
 /// xprop — запасной путь.
 pub fn active_window() -> Option<(String, String)> {
-    if wayland_session_env() {
-        if let Some(w) = hyprctl_active() {
-            return Some((w.class, w.title));
-        }
+    if wayland_session_env()
+        && let Some(w) = hyprctl_active()
+    {
+        return Some((w.class, w.title));
     }
     if command_exists("xdotool") {
         // Без `?`: неудача xdotool не должна закрывать путь к xprop.
-        if let Ok(id) = run("xdotool", &["getactivewindow"]) {
-            if !id.is_empty() {
-                let title = run("xdotool", &["getwindowname", &id]).unwrap_or_default();
-                return Some((id, title));
-            }
+        if let Ok(id) = run("xdotool", &["getactivewindow"])
+            && !id.is_empty()
+        {
+            let title = run("xdotool", &["getwindowname", &id]).unwrap_or_default();
+            return Some((id, title));
         }
     }
     if command_exists("xprop") {
@@ -1446,15 +1447,15 @@ pub(super) fn find_window_xdotool(want: &str) -> Option<LinuxWindow> {
         patterns.push(target.to_string());
     }
     for pattern in patterns {
-        if let Some(ids) = xdotool_search("--name", &pattern) {
-            if let Some(id) = ids.into_iter().next() {
-                let title = run("xdotool", &["getwindowname", &id]).unwrap_or_default();
-                return Some(LinuxWindow {
-                    id,
-                    class: String::new(),
-                    title,
-                });
-            }
+        if let Some(ids) = xdotool_search("--name", &pattern)
+            && let Some(id) = ids.into_iter().next()
+        {
+            let title = run("xdotool", &["getwindowname", &id]).unwrap_or_default();
+            return Some(LinuxWindow {
+                id,
+                class: String::new(),
+                title,
+            });
         }
     }
     None
@@ -1860,34 +1861,35 @@ pub fn window_control_target(action: &str, app: &str, title: &str) -> String {
 pub fn window_control(action: &str, app: Option<&str>) -> String {
     // Чтение списка окон на Wayland идёт через Hyprland IPC — wmctrl и
     // xdotool там не смотрят, но наблюдению это не мешает.
-    if action == "list" {
-        if let Some(windows) = hyprctl_windows() {
-            let shown: Vec<String> = windows
-                .iter()
-                .filter(|w| !w.title.trim().is_empty())
-                .take(12)
-                .map(|w| {
-                    let class_last = class_words(&w.class)
-                        .into_iter()
-                        .next_back()
-                        .unwrap_or_else(|| w.class.clone());
-                    format!("{class_last}: {}", w.title)
-                })
-                .collect();
-            return if shown.is_empty() {
-                "Открытых окон не нашёл".to_string()
-            } else {
-                shown.join("; ")
-            };
-        }
+    if action == "list"
+        && let Some(windows) = hyprctl_windows()
+    {
+        let shown: Vec<String> = windows
+            .iter()
+            .filter(|w| !w.title.trim().is_empty())
+            .take(12)
+            .map(|w| {
+                let class_last = class_words(&w.class)
+                    .into_iter()
+                    .next_back()
+                    .unwrap_or_else(|| w.class.clone());
+                format!("{class_last}: {}", w.title)
+            })
+            .collect();
+        return if shown.is_empty() {
+            "Открытых окон не нашёл".to_string()
+        } else {
+            shown.join("; ")
+        };
     }
     // Hyprland (Wayland): нативное IPC-управление. wmctrl/xdotool там слепы,
     // а диспетчеры hl.dsp.* закрывают весь набор: close/minimize/maximize/
     // fullscreen/restore/focus — с верификацией факта после действия.
-    if in_wayland_session() && command_exists("hyprctl") {
-        if let Some(result) = hyprland_window_control(action, app) {
-            return result;
-        }
+    if in_wayland_session()
+        && command_exists("hyprctl")
+        && let Some(result) = hyprland_window_control(action, app)
+    {
+        return result;
     }
 
     // Изменения окон — инструменты X11: без DISPLAY им нечего смотреть.
@@ -1908,7 +1910,7 @@ pub fn window_control(action: &str, app: Option<&str>) -> String {
 
     match app {
         Some(wanted) if crate::platform::is_self_window_target(wanted) => {
-            return window_control(action, None);
+            window_control(action, None)
         }
         Some(wanted)
             if [

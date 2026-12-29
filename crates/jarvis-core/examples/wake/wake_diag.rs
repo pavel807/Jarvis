@@ -61,9 +61,11 @@ fn main() -> Result<()> {
     // Та же модель, что в бою: общий экземпляр STT (Metal на macOS).
     let stt = Arc::new(Mutex::new(Stt::load(&jarvis_core::paths::models_dir())?));
 
-    let mut config = CtcConfig::default();
-    config.window_ms = settings.wake_window_ms.clamp(1200, 4000);
-    config.threshold = settings.wake_ctc_threshold;
+    let config = CtcConfig {
+        window_ms: settings.wake_window_ms.clamp(1200, 4000),
+        threshold: settings.wake_ctc_threshold,
+        ..Default::default()
+    };
     println!(
         "⚙️ окно {} мс, хоп {} мс, порог {}, min_hits {}, сглаживание {}",
         config.window_ms, config.hop_ms, config.threshold, config.min_hits, config.smoothing
@@ -85,22 +87,22 @@ fn main() -> Result<()> {
         n += 1;
         let hit = det.process(chunk);
         let diag = det.last_diag();
-        if let Some(d) = diag {
-            if d.encoder_ran {
-                println!(
-                    "  окно #{n:>3}  rms {:.4}  декод «{}»  счёт {}  {:?}",
-                    d.rms,
-                    d.decoded,
-                    d.score
-                        .map(|s| format!("{s:+.3}"))
-                        .unwrap_or_else(|| "  —  ".into()),
-                    if hit.is_some() {
-                        "СРАБОТАЛО"
-                    } else {
-                        ""
-                    }
-                );
-            }
+        if let Some(d) = diag
+            && d.encoder_ran
+        {
+            println!(
+                "  окно #{n:>3}  rms {:.4}  декод «{}»  счёт {}  {:?}",
+                d.rms,
+                d.decoded,
+                d.score
+                    .map(|s| format!("{s:+.3}"))
+                    .unwrap_or_else(|| "  —  ".into()),
+                if hit.is_some() {
+                    "СРАБОТАЛО"
+                } else {
+                    ""
+                }
+            );
         }
         if hit.is_some() {
             fired = true;

@@ -13,8 +13,16 @@
 //! - [`agent_loop`] — цикл агента поверх LLM и инструментов;
 //! - [`auto`] — автоматизация экрана без модели зрения (AX / AT-SPI2 / UIA).
 
-pub mod agent_loop;
+pub use crate::workflow::agent_loop;
 pub mod auto;
+pub mod desktop_intent;
+pub mod pc_intent;
+mod pc_sound;
+pub mod permissions;
+pub(crate) mod policy;
+pub(crate) mod sound;
+pub mod tool_call;
+pub mod tool_guard;
 
 use std::time::Duration;
 

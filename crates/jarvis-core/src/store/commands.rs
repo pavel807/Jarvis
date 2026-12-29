@@ -119,9 +119,20 @@ impl CommandsConfig {
             return Ok(Self::default());
         }
 
+        // A byte-for-byte key avoids duplicate TOML deserialization across
+        // routing, command matching and the same turn's model catalog. Read
+        // the current file first, even after an in-place, same-length edit.
+        static LAST: Mutex<Option<(String, CommandsConfig)>> = Mutex::new(None);
+        if let Some((raw, parsed)) = LAST.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            && raw == &content
+        {
+            return Ok(parsed.clone());
+        }
         let config: Self =
             toml::from_str(&content).with_context(|| format!("Ошибка парсинга {:?}", path))?;
-
+        if content.len() <= 1024 * 1024 {
+            *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((content, config.clone()));
+        }
         Ok(config)
     }
 
@@ -192,9 +203,9 @@ impl CommandsConfig {
         // Глагол направления обязан стоять первым: «что открой ютуб значит» —
         // вопрос, а не просьба открыть YouTube. Копия строки: дальше список
         // слов меняется, а глагол нужен и после.
-        let direction = words.first()?.to_string();
-        let closing = STOP_VERBS.contains(&direction.as_str());
-        let opening = !closing && OPEN_VERBS.contains(&direction.as_str());
+        let direction = *words.first()?;
+        let closing = STOP_VERBS.contains(&direction);
+        let opening = !closing && OPEN_VERBS.contains(&direction);
         if !closing && !opening {
             return None;
         }
@@ -209,7 +220,39 @@ impl CommandsConfig {
         // он точнее любых догадок.
         let (cmd, after) = match self.find_command(&target) {
             Some(cmd) => (cmd, 0),
-            None => self.find_command_in(&target)?,
+            None => self.find_command_in(&target).or_else(|| {
+                if !opening
+                    || words.len() > 5
+                    || words
+                        .iter()
+                        .any(|w| matches!(*w, "не" | "или" | "и" | "затем" | "кроме"))
+                    || crate::io::request::request_is_path(&target)
+                    || crate::io::request::request_is_media(&target)
+                {
+                    return None;
+                }
+                let apps: Vec<_> = self
+                    .commands
+                    .iter()
+                    .filter(|c| c.enabled && c.action_type.trim() == "app")
+                    .collect();
+                if apps.is_empty() {
+                    return None;
+                }
+                let scores = crate::embeddings::shared()?
+                    .scores(
+                        "Найди приложение по названию или описанию",
+                        &target,
+                        apps.iter()
+                            .map(|c| format!("{}: {}", c.name, c.trigger_words.join(", "))),
+                    )
+                    .ok()?;
+                let mut ranked: Vec<_> = scores.into_iter().zip(apps).collect();
+                ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+                let &(score, cmd) = ranked.first()?;
+                (score >= 0.80 && ranked.get(1).is_none_or(|(next, _)| score - next >= 0.08))
+                    .then(|| (cmd.clone(), 0))
+            })?,
         };
 
         // Файл-папка: «открой папку документы» — это папка, а не приложение
@@ -375,7 +418,6 @@ const SILENCE_PHRASES: &[&str] = &[
     "замолчи уже",
     "замолчать",
     "заткнись",
-    "тише",
     "тихо",
     "стоп",
     "стоп говори",
@@ -736,7 +778,7 @@ pub fn execute_command(
                     Ok(speech) => {
                         println!("🚀 {speech}");
                         // app_open уже ждёт процесс (постусловие) — успех.
-                        return true;
+                        true
                     }
                     Err(reason) => {
                         eprintln!("⚠️ {reason}");
@@ -744,7 +786,7 @@ pub fn execute_command(
                             message: reason.clone(),
                         });
                         let _ = audio_tx.send(AudioMessage::SynthesizeAndPlay(reason.clone()));
-                        return false;
+                        false
                     }
                 }
             }
@@ -900,6 +942,11 @@ pub fn run_command_from(
         });
 
     let Some(cmd) = cmd.cloned() else {
+        if args.is_empty()
+            && let Some(result) = crate::agent::sound::named_sound(wanted)
+        {
+            return result;
+        }
         let names: Vec<String> = cfg
             .commands
             .iter()
@@ -907,7 +954,8 @@ pub fn run_command_from(
             .take(15)
             .collect();
         let hint = if names.is_empty() {
-            "список команд пуст".to_string()
+            "пользовательских команд нет. Встроенные доступны по фразе «Покажи команды ПК»"
+                .to_string()
         } else {
             format!("есть: {}", names.join(", "))
         };
@@ -997,9 +1045,16 @@ pub fn run_command_tool(
 ) -> crate::tools::tool_call::ToolOutcome {
     match CommandsConfig::load(&paths::commands_file()) {
         Ok(cfg) => run_command_from(&cfg, name, args, events),
-        Err(e) => crate::tools::tool_call::ToolOutcome::fail(format!(
-            "Не удалось прочитать commands.toml: {e}"
-        )),
+        Err(e) => {
+            if args.is_empty()
+                && let Some(result) = crate::agent::sound::named_sound(name)
+            {
+                return result;
+            }
+            crate::tools::tool_call::ToolOutcome::fail(format!(
+                "Не удалось прочитать commands.toml. {e}"
+            ))
+        }
     }
 }
 
@@ -1077,6 +1132,41 @@ pub fn matches_user_command(prompt: &str) -> bool {
     }
 }
 
+// =========================================================================
+// Закрытие приложения
+// =========================================================================
+
+/// Закрыть приложение целиком и подтвердить это исчезновением процесса.
+/// «Запрос отправлен» — не успех: приложение с окном сохранения продолжает
+/// работать, и пользователь должен услышать правду.
+pub fn quit_app_impl(name: &str) -> ToolOutcome {
+    let requested = name.trim();
+    if requested.is_empty() {
+        return ToolOutcome::fail("Не понял, какое приложение закрыть");
+    }
+    let canonical = crate::platform::app_lookup(requested)
+        .unwrap_or_else(|| crate::platform::app_resolve(requested));
+    let target = canonical.trim();
+    if target.is_empty() {
+        return ToolOutcome::fail(format!("Не понял, какое приложение закрыть: {requested}"));
+    }
+    if !crate::platform::app_running(target) && !crate::platform::app_running(requested) {
+        return ToolOutcome::fail(format!("{target} и не запущен"));
+    }
+    if !crate::platform::app_quit(target) {
+        return ToolOutcome::fail(format!("Не удалось отправить запрос на выход {target}"));
+    }
+    for _ in 0..15 {
+        std::thread::sleep(Duration::from_millis(300));
+        if !crate::platform::app_running(target) && !crate::platform::app_running(requested) {
+            return ToolOutcome::ok(format!("Закрыл {target}"));
+        }
+    }
+    ToolOutcome::fail(format!(
+        "{target} не закрылся. Скорее всего, на экране окно сохранения — подтверди его"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1141,7 +1231,7 @@ mod tests {
             "Замолчи!",
             "замолчись",
             "джарвис, замолчи",
-            "тише",
+            "тихо",
             "хватит говорить",
             "перестань болтать",
             "стоп",
@@ -1168,6 +1258,7 @@ mod tests {
         }
         // Просьба про музыку — это медиа-команда, а не остановка речи.
         assert!(!is_silence_request("стоп музыку"));
+        assert!(!is_silence_request("тише"));
     }
 
     fn test_config() -> CommandsConfig {
@@ -1491,39 +1582,4 @@ mod tests {
         // Пустой конфиг — пустой каталог (блок не попадает в промпт).
         assert!(prompt_catalog_from(&CommandsConfig::default()).is_empty());
     }
-}
-
-// =========================================================================
-// Закрытие приложения
-// =========================================================================
-
-/// Закрыть приложение целиком и подтвердить это исчезновением процесса.
-/// «Запрос отправлен» — не успех: приложение с окном сохранения продолжает
-/// работать, и пользователь должен услышать правду.
-pub fn quit_app_impl(name: &str) -> ToolOutcome {
-    let requested = name.trim();
-    if requested.is_empty() {
-        return ToolOutcome::fail("Не понял, какое приложение закрыть");
-    }
-    let canonical = crate::platform::app_lookup(requested)
-        .unwrap_or_else(|| crate::platform::app_resolve(requested));
-    let target = canonical.trim();
-    if target.is_empty() {
-        return ToolOutcome::fail(format!("Не понял, какое приложение закрыть: {requested}"));
-    }
-    if !crate::platform::app_running(target) && !crate::platform::app_running(requested) {
-        return ToolOutcome::fail(format!("{target} и не запущен"));
-    }
-    if !crate::platform::app_quit(target) {
-        return ToolOutcome::fail(format!("Не удалось отправить запрос на выход {target}"));
-    }
-    for _ in 0..15 {
-        std::thread::sleep(Duration::from_millis(300));
-        if !crate::platform::app_running(target) && !crate::platform::app_running(requested) {
-            return ToolOutcome::ok(format!("Закрыл {target}"));
-        }
-    }
-    ToolOutcome::fail(format!(
-        "{target} не закрылся. Скорее всего, на экране окно сохранения — подтверди его"
-    ))
 }

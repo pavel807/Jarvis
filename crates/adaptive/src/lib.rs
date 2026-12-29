@@ -9,14 +9,14 @@ pub fn check_audio_tap() -> bool {
     island_macos::AudioCapture::start(&[], false).is_some()
 }
 pub mod bridge;
-#[cfg(any(windows,target_os="macos"))]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod guide;
 pub mod orbit;
 pub mod reactor;
 pub mod sound;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-mod studio;
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod animations;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod app;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -35,7 +35,7 @@ mod widgets;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub fn open(cx: &mut gpui_kit::App, link: bridge::Link) {
     use gpui_kit::*;
-    if link.visible.replace(true) {
+    if link.visible().replace(true) {
         return;
     }
     let state = link.clone();
@@ -45,10 +45,16 @@ pub fn open(cx: &mut gpui_kit::App, link: bridge::Link) {
 
     let display_bounds = cx
         .primary_display()
-        .map(|d| d.bounds())
+        .map(|d| {
+            if cfg!(windows) {
+                d.visible_bounds()
+            } else {
+                d.bounds()
+            }
+        })
         .unwrap_or_else(|| Bounds::new(point(px(0.0), px(0.0)), size(px(1440.0), px(900.0))));
 
-    // Top-centre of the full display frame (not visibleFrame).
+    // Windows keeps the taskbar free. On macOS align with the physical cutout.
     let x = display_bounds.origin.x + (display_bounds.size.width - window_size.width) / 2.0;
     let y = display_bounds.origin.y;
 
@@ -75,11 +81,11 @@ pub fn open(cx: &mut gpui_kit::App, link: bridge::Link) {
         window.on_next_frame(move |window, _| {
             notch::window::configure_overlay(window, window_size);
         });
-        cx.new(|cx| app::IslandApp::new(window, cx, link))
+        cx.new(|cx| app::IslandApp::new(window, cx, link, island::content))
     });
     cx.spawn(async move |_| {
         if let Err(error) = task.await {
-            state.visible.set(false);
+            state.visible().set(false);
             eprintln!("Не удалось открыть остров: {error}");
         }
     })

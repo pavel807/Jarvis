@@ -1,11 +1,11 @@
-//! Линковка prebuilt-библиотеки audio.cpp (C API) — TTS OmniVoice идёт
+//! Линковка prebuilt-библиотеки audio.cpp (C API) — TTS GigaEdge идёт
 //! в процессе, без внешнего CLI.
 //!
 //! Откуда берётся библиотека:
 //! 1. `AUDIOCPP_LIB_DIR` — каталог с `libaudiocpp.{dylib,so}` / `audiocpp.dll`
 //!    (+ `audiocpp.lib` на Windows). Его задаёт CI-сборка;
 //! 2. иначе архив `audio-<ver>-lib-<платформа>-<бэкенд>` скачивается один раз
-//!    с релизов audio.cpp в `<репо>/models/audiocpp/lib/` и распаковывается;
+//!    с релизов audio.cpp в `<репо>/models/audiocpp/v0.9.9/lib/` и распаковывается;
 //! 3. на Linux ARM64 готового ассета нет: там библиотеку собирают из
 //!    исходников (tools/audiocpp/build_audiocpp.sh) и передают `AUDIOCPP_LIB_DIR`.
 //!
@@ -15,72 +15,15 @@
 
 use std::path::{Path, PathBuf};
 
-/// Минимальная версия audio.cpp, совместимая с нашим C API.
-///
-/// GigaAM-v4 (Zapformer) и потоковый OmniVoice появились в v0.9.7, а
-/// потоковое распознавание GigaAM-v4 (сессия mode="streaming" с опцией
-/// gigaam_asr.future_context_ms) — в v0.9.8: на более старых нет ни
-/// `audiocpp_stream_push`, ни семейства моделей gigaam_asr — приложение
-/// собралось бы, но озвучка и распознавание не работали бы.
-const MIN_VERSION: (u32, u32, u32) = (0, 9, 8);
+const MIN_VERSION: (u32, u32, u32) = (0, 9, 9);
+const FALLBACK_VERSION: &str = "v0.9.9";
 
-/// Фолбэк на случай, когда сеть недоступна (сборка офлайн): последняя
-/// заведомо рабочая версия.
-const FALLBACK_VERSION: &str = "v0.9.8";
-
-/// Версия audio.cpp для сборки.
-///
-/// Порядок: явное переопределение `AUDIOCPP_VERSION` → последний релиз на
-/// GitHub → фолбэк (сеть недоступна). Версия из репозитория больше не
-/// зашита: релиз audio.cpp выходит, и сборка подхватывает его сама.
 fn resolve_version() -> String {
-    if let Ok(v) = std::env::var("AUDIOCPP_VERSION") {
-        let v = v.trim().to_string();
-        if !v.is_empty() {
-            println!("cargo:rerun-if-env-changed=AUDIOCPP_VERSION");
-            return v;
-        }
-    }
-    match latest_release() {
-        Ok(tag) => tag,
-        Err(e) => {
-            println!(
-                "cargo:warning=jarvis-core: не удалось узнать последний релиз audio.cpp ({e}); \
-                 беру {FALLBACK_VERSION}"
-            );
-            FALLBACK_VERSION.to_string()
-        }
-    }
+    println!("cargo:rerun-if-env-changed=AUDIOCPP_VERSION");
+    std::env::var("AUDIOCPP_VERSION").unwrap_or_else(|_| FALLBACK_VERSION.to_owned())
 }
 
-/// Тег последнего релиза audio.cpp через GitHub API.
-fn latest_release() -> Result<String, String> {
-    let url = "https://api.github.com/repos/0xShug0/audio.cpp/releases/latest";
-    let resp = ureq::get(url)
-        .call()
-        .map_err(|e| format!("GET {url}: {e}"))?;
-    if resp.status().as_u16() != 200 {
-        return Err(format!("GET {url}: HTTP {}", resp.status()));
-    }
-    let body = resp
-        .into_body()
-        .read_to_string()
-        .map_err(|e| format!("прочитать ответ: {e}"))?;
-    json_string_field(&body, "tag_name").ok_or_else(|| "в ответе нет tag_name".to_string())
-}
-
-/// Значение строкового поля JSON без serde: ищем "поле": "значение".
-fn json_string_field(json: &str, field: &str) -> Option<String> {
-    let needle = format!("\"{field}\"");
-    let start = json.find(&needle)? + needle.len();
-    let rest = json[start..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
-}
-
-/// Разбор тега "v0.9.8" в (major, minor, patch).
+/// Разбор тега "v0.9.9" в (major, minor, patch).
 fn parse_version(tag: &str) -> Option<(u32, u32, u32)> {
     let t = tag.trim().trim_start_matches('v');
     let mut parts = t.split('.');
@@ -112,8 +55,8 @@ const REQUIRED_SYMBOLS: &[&str] = &[
 
 /// Семейства моделей, без которых голос не работает: их спеки должны быть
 /// вшиты в библиотеку (AUDIOCPP_DEPLOYMENT_BUILD=ON), иначе рантайм падает
-/// с "model spec not found for family 'omnivoice'".
-const REQUIRED_FAMILIES: &[&str] = &["gigaam_asr", "omnivoice"];
+/// с "model spec not found for family 'gigaedge_tts'".
+const REQUIRED_FAMILIES: &[&str] = &["gigaam_asr", "gigaedge_tts"];
 
 /// Проверка совместимости библиотеки: нужные символы C API на месте и спеки
 /// моделей вшиты. Сборка падает здесь — с понятным текстом, а не позже в
@@ -148,8 +91,8 @@ fn default_cache_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(|p| p.parent())
-        .map(|repo| repo.join("models/audiocpp/lib"))
-        .unwrap_or_else(|| PathBuf::from("models/audiocpp/lib"))
+        .map(|repo| repo.join("models/audiocpp/v0.9.9/lib"))
+        .unwrap_or_else(|| PathBuf::from("models/audiocpp/v0.9.9/lib"))
 }
 
 /// (ОС, архитектура) ЦЕЛЕВОЙ платформы: cargo задаёт TARGET для build
@@ -189,7 +132,7 @@ fn asset_platform() -> Option<&'static str> {
 }
 
 /// Имя ассета библиотеки заданной версии:
-/// audio-v0.9.8-lib-macos-arm64-metal.tar.gz (на Windows — .zip).
+/// audio-v0.9.9-lib-macos-arm64-metal.tar.gz (на Windows — .zip).
 fn asset_name(version: &str, platform: &str) -> String {
     let ext = if platform.starts_with("windows") {
         "zip"
@@ -250,13 +193,13 @@ fn lib_variants(dir: &Path) -> Vec<PathBuf> {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_file()
-            && path
-                .file_name()
-                .is_some_and(|f| {
-                    let name=f.to_string_lossy();
-                    name.starts_with(prefix) || cfg!(windows) &&
-                        (name.starts_with("ggml") || name.starts_with("libggml")) && name.ends_with(".dll")
-                })
+            && path.file_name().is_some_and(|f| {
+                let name = f.to_string_lossy();
+                name.starts_with(prefix)
+                    || cfg!(windows)
+                        && (name.starts_with("ggml") || name.starts_with("libggml"))
+                        && name.ends_with(".dll")
+            })
         {
             out.push(path);
         }
@@ -311,14 +254,14 @@ fn main() {
         Err(_) => default_cache_dir(),
     };
 
-    // Версия библиотеки: последний релиз audio.cpp (или переопределение
+    // Версия библиотеки: закреплённый релиз audio.cpp (или переопределение
     // переменной окружения). Старше минимума не берём — API не совпадёт.
     let version = resolve_version();
     if let Some(v) = parse_version(&version) {
         if v < MIN_VERSION {
             panic!(
                 "audio.cpp {version} старее нужной v{}.{}.{}: в ней нет потокового \
-                 GigaAM-v4 и OmniVoice. Возьми последний релиз.",
+                 GigaAM-v4 и GigaEdge. Возьми последний релиз.",
                 MIN_VERSION.0, MIN_VERSION.1, MIN_VERSION.2
             );
         }
@@ -335,7 +278,7 @@ fn main() {
         None => {
             let Some(platform) = asset_platform() else {
                 // Нет готового ассета и нет AUDIOCPP_LIB_DIR: оставляем
-                // сборку без TTS (крейт компилируется, tts_omnivoice
+                // сборку без TTS (крейт компилируется, tts_gigaedge_tts
                 // становится заглушкой, но CLI/GUI/ASR работают).
                 return;
             };
@@ -411,9 +354,12 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", lib_parent.display());
     println!("cargo:rustc-link-lib=dylib=audiocpp");
     if let Some(import) = import_lib {
-        let import_path=find_file(&lib_dir,import)
-            .unwrap_or_else(||panic!("Missing {import} in {}",lib_dir.display()));
-        println!("cargo:rustc-link-search=native={}",import_path.parent().unwrap().display());
+        let import_path = find_file(&lib_dir, import)
+            .unwrap_or_else(|| panic!("Missing {import} in {}", lib_dir.display()));
+        println!(
+            "cargo:rustc-link-search=native={}",
+            import_path.parent().unwrap().display()
+        );
     }
 
     // Библиотека рядом с бинарником: rpath по месту запуска.

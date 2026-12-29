@@ -246,6 +246,7 @@ fn main() -> Result<()> {
     println!("🚀 Джарвис готов к работе!");
 
     let handles = EngineHandles {
+        shared_tts,
         commands: commands_arc,
         settings,
         audio_tx,
@@ -255,7 +256,6 @@ fn main() -> Result<()> {
         wakeword_reload,
         llm_cancel,
         llm_history: Arc::new(Mutex::new(Vec::new())),
-        voice_history: Arc::new(Mutex::new(Vec::new())),
         llm: shared_llm,
         events: events_tx,
         speaker_tx,

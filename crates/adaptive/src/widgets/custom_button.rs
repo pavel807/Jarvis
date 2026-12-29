@@ -1,4 +1,7 @@
-use crate::{app::IslandApp, theme::ThemeColors};
+use crate::{
+    app::{IslandApp, PanelView},
+    theme::ThemeColors,
+};
 use gpui_kit::base::Button;
 use gpui_kit::*;
 
@@ -101,20 +104,20 @@ pub fn button(id: &'static str, cx: &Context<IslandApp>) -> Button {
     Button::new(id)
         .cursor_pointer()
         .on_hover(cx.listener(move |app, over: &bool, _, cx| {
-            app.buttons.hover(id, *over);
+            app.hover(id, *over);
             cx.notify();
         }))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |app, _, _, cx| {
-                app.buttons.press(id, true);
+                app.press(id, true);
                 cx.notify();
             }),
         )
         .on_mouse_up(
             MouseButton::Left,
             cx.listener(move |app, _, _, cx| {
-                app.buttons.press(id, false);
+                app.press(id, false);
                 cx.notify();
             }),
         )
@@ -125,7 +128,7 @@ pub fn control(
     label: &'static str,
     icon: Icon,
     theme: ThemeColors,
-    app: &IslandApp,
+    app: &PanelView,
     cx: &Context<IslandApp>,
 ) -> Button {
     let primary = matches!(icon, Icon::Play | Icon::Pause);

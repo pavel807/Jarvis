@@ -163,16 +163,15 @@ pub fn set_brightness(percent: u8) -> bool {
     if command_exists("brightnessctl") {
         return run_ok("brightnessctl", &["-q", "set", &format!("{percent}%")]);
     }
-    if command_exists("xrandr") {
-        if let Ok(out) = run("xrandr", &["--query"])
-            && let Some(output) = parse_xrandr_connected(&out)
-        {
-            let v = (percent as f32 / 100.0).clamp(0.05, 1.0);
-            return run_ok(
-                "xrandr",
-                &["--output", &output, "--brightness", &format!("{v}")],
-            );
-        }
+    if command_exists("xrandr")
+        && let Ok(out) = run("xrandr", &["--query"])
+        && let Some(output) = parse_xrandr_connected(&out)
+    {
+        let v = (percent as f32 / 100.0).clamp(0.05, 1.0);
+        return run_ok(
+            "xrandr",
+            &["--output", &output, "--brightness", &format!("{v}")],
+        );
     }
     false
 }

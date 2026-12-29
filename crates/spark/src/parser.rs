@@ -261,18 +261,13 @@ impl Parser {
         let mut bases = Vec::new();
         if self.peek() == Some(Token::LParen) {
             self.advance();
-            loop {
-                match self.peek() {
-                    Some(Token::Ident(n)) => {
-                        bases.push(n);
-                        self.advance();
-                        if self.peek() == Some(Token::Comma) {
-                            self.advance();
-                        } else {
-                            break;
-                        }
-                    }
-                    _ => break,
+            while let Some(Token::Ident(n)) = self.peek() {
+                bases.push(n);
+                self.advance();
+                if self.peek() == Some(Token::Comma) {
+                    self.advance();
+                } else {
+                    break;
                 }
             }
             self.consume(Token::RParen);
@@ -449,18 +444,13 @@ impl Parser {
         self.consume(Token::Import);
 
         let mut items = Vec::new();
-        loop {
-            match self.peek() {
-                Some(Token::Ident(n)) => {
-                    items.push(n);
-                    self.advance();
-                    if self.peek() == Some(Token::Comma) {
-                        self.advance();
-                    } else {
-                        break;
-                    }
-                }
-                _ => break,
+        while let Some(Token::Ident(n)) = self.peek() {
+            items.push(n);
+            self.advance();
+            if self.peek() == Some(Token::Comma) {
+                self.advance();
+            } else {
+                break;
             }
         }
 
@@ -485,17 +475,12 @@ impl Parser {
     fn parse_global(&mut self) -> Stmt {
         self.advance();
         let mut vars = Vec::new();
-        loop {
-            match self.advance() {
-                Some(Token::Ident(n)) => {
-                    vars.push(n);
-                    if self.peek() == Some(Token::Comma) {
-                        self.advance();
-                    } else {
-                        break;
-                    }
-                }
-                _ => break,
+        while let Some(Token::Ident(n)) = self.advance() {
+            vars.push(n);
+            if self.peek() == Some(Token::Comma) {
+                self.advance();
+            } else {
+                break;
             }
         }
         self.consume_newline();
@@ -505,17 +490,12 @@ impl Parser {
     fn parse_nonlocal(&mut self) -> Stmt {
         self.advance();
         let mut vars = Vec::new();
-        loop {
-            match self.advance() {
-                Some(Token::Ident(n)) => {
-                    vars.push(n);
-                    if self.peek() == Some(Token::Comma) {
-                        self.advance();
-                    } else {
-                        break;
-                    }
-                }
-                _ => break,
+        while let Some(Token::Ident(n)) = self.advance() {
+            vars.push(n);
+            if self.peek() == Some(Token::Comma) {
+                self.advance();
+            } else {
+                break;
             }
         }
         self.consume_newline();
@@ -580,18 +560,13 @@ impl Parser {
         if self.peek() == Some(Token::Lambda) {
             self.advance();
             let mut args = Vec::new();
-            loop {
-                match self.peek() {
-                    Some(Token::Ident(n)) => {
-                        args.push(n);
-                        self.advance();
-                        if self.peek() == Some(Token::Comma) {
-                            self.advance();
-                        } else {
-                            break;
-                        }
-                    }
-                    _ => break,
+            while let Some(Token::Ident(n)) = self.peek() {
+                args.push(n);
+                self.advance();
+                if self.peek() == Some(Token::Comma) {
+                    self.advance();
+                } else {
+                    break;
                 }
             }
             self.consume(Token::Colon);

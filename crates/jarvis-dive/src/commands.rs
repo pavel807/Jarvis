@@ -1199,15 +1199,6 @@ pub struct LineParser {
 }
 
 impl LineParser {
-    pub(crate) fn elements(&self) -> &Option<ElementTable> {
-        &self.elements
-    }
-    pub(crate) fn width(&self) -> &Option<i32> {
-        &self.width
-    }
-    pub(crate) fn height(&self) -> &Option<i32> {
-        &self.height
-    }
     pub fn new() -> Self {
         Self {
             width: None,

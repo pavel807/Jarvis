@@ -6326,7 +6326,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jarvis-cli"
-version = "7.0.6"
+version = "7.1.0"
 dependencies = [
  "anyhow",
  "jarvis-core",
@@ -6334,13 +6334,14 @@ dependencies = [
 
 [[package]]
 name = "jarvis-core"
-version = "7.0.6"
+version = "7.1.0"
 dependencies = [
  "anyhow",
  "atspi 0.30.0",
  "base64 0.22.1",
  "block2 0.6.2",
  "burn",
+ "burn-store",
  "chrono",
  "cpal",
  "flate2",
@@ -6361,6 +6362,7 @@ dependencies = [
  "rustfft",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "spark",
  "speakrs",
  "tar",
@@ -6378,11 +6380,11 @@ dependencies = [
 
 [[package]]
 name = "jarvis-dive"
-version = "7.0.6"
+version = "7.1.0"
 dependencies = [
- "anyhow",
  "base64 0.22.1",
  "jarvis-endpoint",
+ "objc2-app-kit 0.3.2",
  "regex",
  "rusqlite",
  "serde",
@@ -6414,7 +6416,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-ui"
-version = "7.0.6"
+version = "7.1.0"
 dependencies = [
  "anyhow",
  "gpui-kit",
@@ -10977,7 +10979,7 @@ checksum = "8c63890bd112432d974bab5e562a256e2ea23c6b690c02f0e2210d774e6ead2b"
 
 [[package]]
 name = "spark"
-version = "7.0.6"
+version = "7.1.0"
 dependencies = [
  "logos 0.16.2",
  "tempfile",

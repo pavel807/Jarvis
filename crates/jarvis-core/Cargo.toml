@@ -6,15 +6,17 @@ edition.workspace = true
 [dependencies]
 tempfile = "3"
 anyhow.workspace = true
+sha2 = "0.10.9"
 png = "0.18"
 base64 = "0.22"
-# Голосовой стек: микрофон (cpal/CoreAudio), Silero TTS и GigaAM-v4 RNN-T STT
+# Голосовой стек: микрофон (cpal/CoreAudio), GigaEdge TTS и GigaAM-v4 RNN-T STT
 # на audio.cpp, wav-чтение (hound), токенизаторы. Всё это работает и на
 # iOS: tap-to-talk вместо wake-слова, модели качаются в отдельную папку.
 cpal.workspace = true
 hound.workspace = true
 # Локальный LLM — на burn 0.22 (CubeCL + kernel fusion).
 burn.workspace = true
+burn-store = { version = "0.22", default-features = false, features = ["memmap"] }
 memmap2.workspace = true
 tokenizers.workspace = true
 # БПФ iSTFT-головы ZAC-декодера и fbank спикер-энкодера (zonos3).
@@ -215,14 +217,6 @@ path = "examples/tts/tts_real.rs"
 [[example]]
 name = "tts_smoke"
 path = "examples/tts/tts_smoke.rs"
-
-[[example]]
-name = "voice_clone"
-path = "examples/agent/voice_clone.rs"
-
-[[example]]
-name = "voice_clone_file"
-path = "examples/agent/voice_clone_file.rs"
 
 [[example]]
 name = "wake_check"

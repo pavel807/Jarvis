@@ -331,7 +331,7 @@ fn tool_slices_appear_only_when_the_request_needs_them() {
         assert!(window.contains(must), "в промпте нет «{must}»");
     }
     let desktop = action_prompt_for("введи текст и нажми Ctrl+S в редакторе");
-    for must in ["desktop_input", "type_text", "hotkey", "wait"] {
+    for must in ["desktop_input", "ui_read", "ui_click", "ui_type", "wait"] {
         assert!(
             desktop.contains(must),
             "в промпте управления ПК нет «{must}»"
@@ -350,21 +350,12 @@ fn tool_slices_appear_only_when_the_request_needs_them() {
     let simple = action_prompt_for("открой хром");
     assert!(!simple.contains("set_timer"));
     assert!(!simple.contains("music_control"));
-    // Ядро инструментов на месте всегда — это страховка от неверного
-    // среза. Исключение — shell: он попадает в промпт только с явного
-    // разрешения владельца (гейт безопасности), поэтому включаем его
-    // на время проверки.
-    crate::net::permissions::set_shell_allowed(true);
-    let simple = action_prompt_for("открой хром");
-    for must in ["shell", "open_app", "open_url", "web_search", "file_write"] {
+    for must in ["open_app", "open_url", "web_search", "file_read"] {
         assert!(simple.contains(must), "в ядре промпта нет «{must}»");
     }
-    crate::net::permissions::set_shell_allowed(false);
-    let no_shell = action_prompt_for("открой хром");
-    assert!(
-        !no_shell.contains("shell {\"cmd\""),
-        "shell не должен попадать в промпт без разрешения"
-    );
+    for blocked in ["shell {\"cmd\"", "file_write", "type_text", "hotkey"] {
+        assert!(!tool_block_for("нажми кнопку").contains(blocked));
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -698,4 +689,31 @@ fn spoken_compound_uses_the_system_browser_and_then_quiet() {
     assert!(matches!(plan_system_command_with(&parts[0],|_|None),
         Some(crate::tools::tool_call::ToolCall::OpenApp{name}) if name=="браузер"));
     assert!(crate::core::phrases::quiet(&parts[1]));
+}
+
+#[test]
+fn desktop_tools_available_without_user_catalog() {
+    for s in [
+        "выключи звук",
+        "А почему ты не можешь?",
+        "громкость 40%",
+        "сделай потише",
+        "нажми на Настройки",
+    ] {
+        let block = tool_block_for(s);
+        for needed in [
+            "run_command",
+            "mute",
+            "unmute",
+            "get_volume",
+            "volume_up",
+            "volume_down",
+            "ui_read",
+            "ui_click",
+            "\"submit\":false",
+        ] {
+            assert!(block.contains(needed), "{s} → {needed}");
+        }
+        assert_eq!(block.matches("set_volume ").count(), 1, "{s}");
+    }
 }

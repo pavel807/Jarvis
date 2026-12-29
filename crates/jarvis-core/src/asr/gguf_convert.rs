@@ -66,18 +66,18 @@ impl Tensor {
         let mut out = Vec::with_capacity(count);
         match self.dtype {
             DType::F32 => {
-                for chunk in self.data.chunks_exact(4) {
+                for chunk in self.data.as_chunks::<4>().0 {
                     out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
                 }
             }
             DType::F16 => {
-                for chunk in self.data.chunks_exact(2) {
+                for chunk in self.data.as_chunks::<2>().0 {
                     let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
                     out.push(f16_to_f32(bits));
                 }
             }
             DType::BF16 => {
-                for chunk in self.data.chunks_exact(2) {
+                for chunk in self.data.as_chunks::<2>().0 {
                     let bits = u16::from_le_bytes([chunk[0], chunk[1]]) as u32;
                     out.push(f32::from_bits(bits << 16));
                 }

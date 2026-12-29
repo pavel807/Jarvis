@@ -107,7 +107,7 @@ fn probe(
 /// Синтез фразы разными темпами — проверка «любой интонации и тона».
 fn synth_cases(word: &str) -> Result<Vec<(String, Vec<f32>)>> {
     let engine: Arc<dyn jarvis_core::tts::SpeechEngine> =
-        jarvis_core::tts::open_omnivoice_voice("jarvis")?;
+        jarvis_core::tts::open_gigaedge_voice("jarvis")?;
     let mut out = Vec::new();
     for speed in [0.85f32, 0.95, 1.0, 1.05, 1.2] {
         let Ok(audio) = engine.speak(word, speed) else {
@@ -115,7 +115,7 @@ fn synth_cases(word: &str) -> Result<Vec<(String, Vec<f32>)>> {
         };
         let mono = jarvis_core::audio::resample_audio(
             &audio,
-            jarvis_core::tts_omnivoice::SAMPLE_RATE as usize,
+            jarvis_core::tts_gigaedge::SAMPLE_RATE as usize,
             16_000,
         );
         out.push((format!("синтез, темп {speed}"), mono));

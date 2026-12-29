@@ -3,11 +3,11 @@
 //! Группы модулей:
 //! - [`asr`], [`voice`], [`audio`] — голосовой контур: распознавание речи,
 //!   wake-слово, синтез и воспроизведение звука;
-//! - [`llm`], [`agent`] — модель и агентный цикл;
+//! - [`llm`], [`agent`] — модель и контракты агента;
 //! - [`core`], [`store`], [`io`] — логика, данные и локальное состояние;
 //! - [`tools`], [`platform`] — инструменты и платформенный слой;
 //! - [`net`] — внешние интеграции;
-//! - `engine` — конечный автомат ассистента (десктоп).
+//! - `workflow` — агентный цикл, пакетные команды и движок ассистента.
 //!
 //! Плоские реэкспорты ниже сохраняют исторические пути вида
 //! `jarvis_core::commands`; новый код может обращаться к модулям по группам
@@ -18,18 +18,22 @@ pub mod agent;
 pub mod asr;
 pub mod audio;
 pub mod core;
-pub mod desktop_intent;
+mod foundation;
+mod workflow;
+pub use agent::desktop_intent;
 pub mod dive;
+pub mod embeddings;
+pub(crate) use foundation::latency;
 #[cfg(not(target_os = "ios"))]
-pub mod engine;
-mod latency;
+pub use workflow::engine;
 pub mod io;
 pub mod llm;
 pub mod net;
+pub mod paths;
 pub mod platform;
 pub mod store;
 pub mod tools;
-pub mod voice;
+pub use asr::voice;
 
 // Плоский публичный фасад для совместимости с прежними путями.
 pub use agent::{agent_loop, auto};
@@ -38,13 +42,13 @@ pub use asr::audiocpp_ffi;
 pub use asr::{audiocpp, audiocpp_log, gguf_convert, stream_worker, stt};
 #[cfg(not(target_os = "ios"))]
 pub use audio::speaker;
-pub use audio::{resample, speech, tts, tts_engine, tts_normalizer, tts_omnivoice, tts_state};
+pub use audio::{resample, speech, tts, tts_engine, tts_gigaedge, tts_normalizer, tts_state};
 pub use core::{
     channel, choice, contact_cache, contacts, facts, learned, memory, message_request, router, text,
 };
 pub use io::{
-    paths, prompt_budget, provision, request, request_types, schedule, settings, shell, site_cache,
-    tasks, timers,
+    prompt_budget, provision, request, request_types, schedule, settings, shell, site_cache, tasks,
+    timers,
 };
 #[cfg(not(target_os = "ios"))]
 pub use net::plugins;
@@ -80,14 +84,6 @@ pub fn init_tuning() {
         // потоков, и других записей окружения в процессе нет — гонок нет.
         unsafe { std::env::set_var("RAYON_NUM_THREADS", threads) };
     });
-}
-
-/// Тесты, которые мутируют глобальное окружение (`JARVIS_HOME`), обязаны
-/// держать этот мьютекс: параллельный тест, читающий пути, иначе поймает
-/// чужую временную папку (реальный случай — schedule против tasks).
-#[cfg(test)]
-pub(crate) mod test_support {
-    pub(crate) static FS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 }
 
 /// Версия библиотеки audio.cpp: (ABI, версия сборки).
@@ -184,4 +180,12 @@ pub fn warm_startup() {
     // iOS: плагинов нет (см. mod net::plugins).
     #[cfg(not(target_os = "ios"))]
     net::plugins::warm();
+}
+
+/// Тесты, которые мутируют глобальное окружение (`JARVIS_HOME`), обязаны
+/// держать этот мьютекс: параллельный тест, читающий пути, иначе поймает
+/// чужую временную папку (реальный случай — schedule против tasks).
+#[cfg(test)]
+pub(crate) mod test_support {
+    pub(crate) static FS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 }

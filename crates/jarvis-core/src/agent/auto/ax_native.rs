@@ -45,17 +45,14 @@ const AX_ERROR_APPLICATION_NOT_ACTIVE: AXError = -25308;
 #[link(name = "ApplicationServices", kind = "framework")]
 // Accessibility API из ApplicationServices.
 unsafe extern "C" {
-    fn AXIsProcessTrusted() -> bool;
+    safe fn AXIsProcessTrusted() -> u8;
     fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
     fn AXUIElementCopyAttributeValue(
         element: AXUIElementRef,
         attribute: CFStringRef,
         value: *mut CFTypeRef,
     ) -> AXError;
-    fn AXUIElementPerformAction(
-        element: AXUIElementRef,
-        action: CFStringRef,
-    ) -> AXError;
+    fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> AXError;
     fn AXUIElementSetAttributeValue(
         element: AXUIElementRef,
         attribute: CFStringRef,
@@ -85,8 +82,7 @@ unsafe extern "C" {
 
 /// Доверяет ли система этому процессу управлять интерфейсом.
 pub fn trusted() -> bool {
-    // SAFETY: функция без аргументов и без указателей.
-    unsafe { AXIsProcessTrusted() }
+    AXIsProcessTrusted() != 0
 }
 
 // =========================================================================
@@ -293,7 +289,14 @@ pub fn collect(pid: i32) -> Result<NativeSnapshot, String> {
         if window_title.is_empty() {
             window_title = attribute_string(window.0, "AXTitle").unwrap_or_default();
         }
-        walk(window.0, 1, index + 1, &mut elements, &mut refs, &mut 0usize);
+        walk(
+            window.0,
+            1,
+            index + 1,
+            &mut elements,
+            &mut refs,
+            &mut 0usize,
+        );
     }
 
     let snapshot = ScreenSnapshot::new(String::new(), window_title, elements);

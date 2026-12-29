@@ -150,9 +150,7 @@ pub(super) fn control_browser_media(browser: Browser, verb: &str) -> Option<Resu
 pub fn music_playing(app: Option<&str>) -> Option<bool> {
     match app.map(str::trim).filter(|n| !n.is_empty()) {
         Some(name) => {
-            let Some(browser) = Browser::by_name(name) else {
-                return None;
-            };
+            let browser = Browser::by_name(name)?;
             browser_media_playing(browser)
         }
         None => {
@@ -289,7 +287,6 @@ pub(super) fn same_page(requested: &str, actual: &str) -> bool {
 }
 
 /// Разделы текущей страницы: пути ссылок на тот же хост.
-
 pub(super) fn page_links(browser: Browser) -> Vec<String> {
     let Some(s) = active_page(browser) else {
         return Vec::new();

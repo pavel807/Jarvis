@@ -51,22 +51,20 @@ pub fn unread_from_title(title: &str) -> Option<u32> {
         }
     };
     // Префикс «(3) …» — типовой у мессенджеров.
-    if let Some(rest) = t.strip_prefix('(') {
-        if let Some(close) = rest.find(')') {
-            if let Some(n) = take(&rest[..close]) {
-                return Some(n);
-            }
-        }
+    if let Some(rest) = t.strip_prefix('(')
+        && let Some(close) = rest.find(')')
+        && let Some(n) = take(&rest[..close])
+    {
+        return Some(n);
     }
     // Суффикс «… (3)» — типовой у браузеров и почты.
     if let Some(open) = t.rfind(" (") {
         let inner = &t[open + 2..];
-        if let Some(close) = inner.find(')') {
-            if close == inner.len() - 1 {
-                if let Some(n) = take(&inner[..close]) {
-                    return Some(n);
-                }
-            }
+        if let Some(close) = inner.find(')')
+            && close == inner.len() - 1
+            && let Some(n) = take(&inner[..close])
+        {
+            return Some(n);
         }
     }
     None

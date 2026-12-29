@@ -80,9 +80,7 @@ impl SpeechBuffer {
             early: crate::latency::fast(),
         }
     }
-    pub(crate) fn clear(&mut self) {
-        self.text.clear();
-    }
+
     pub(crate) fn push(&mut self, delta: &str, mut emit: impl FnMut(&str)) {
         self.text.push_str(delta);
         loop {
@@ -104,9 +102,7 @@ impl SpeechBuffer {
             }
             let limit = if self.early { 48 } else { MAX_SENTENCE_CHARS };
             let boundary = find_chunk_end(buf).or_else(|| {
-                if buf.chars().nth(limit).is_none() {
-                    return None;
-                }
+                buf.chars().nth(limit)?;
                 let pos = buf.rfind(' ')?;
                 // Avoid isolated articles before a very long word or URL.
                 (buf[..pos].trim().chars().count() >= MIN_CLAUSE_CHARS).then_some(pos + 1)

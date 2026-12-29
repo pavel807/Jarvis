@@ -85,6 +85,10 @@ fn write_lines(path: &Path, lines: &[String]) -> Result<()> {
 
 /// Путь к файлу задачника.
 pub fn path() -> PathBuf {
+    #[cfg(test)]
+    if let Some(path) = fs_tests::TASK_FILE.with_borrow(Clone::clone) {
+        return path;
+    }
     paths::tasks_file()
 }
 
@@ -371,37 +375,27 @@ mod tests {
 mod fs_tests {
     use super::*;
 
-    /// JARVIS_HOME — переменная процесса, поэтому тесты с файлами идут
-    /// строго по одному и каждый работает в своей временной директории.
-    /// Замок общий с прочими env-мутирующими тестами (lib.rs test_support):
-    /// локальный защищал бы только tasks против tasks, а schedule продолжал
-    /// бы ловить чужую JARVIS_HOME.
+    thread_local! {
+        pub(super) static TASK_FILE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    }
     struct TempHome {
         dir: PathBuf,
-        _guard: std::sync::MutexGuard<'static, ()>,
     }
 
     impl TempHome {
         fn new(tag: &str) -> Self {
-            let guard = crate::test_support::FS_ENV_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let dir = std::env::temp_dir().join(format!("jarvis-tasks-test-{tag}"));
-            let _ = fs::remove_dir_all(&dir);
-            // SAFETY: set_var небезопасен в edition 2024 (гонка с чтением
-            // окружения). Тест держит FS_ENV_LOCK, и в этот момент других
-            // читателей JARVIS_HOME нет.
-            unsafe { std::env::set_var("JARVIS_HOME", &dir) };
-            TempHome { dir, _guard: guard }
+            let dir = std::env::temp_dir()
+                .join(format!("jarvis-tasks-test-{}-{tag}", std::process::id()));
+            fs::create_dir(&dir).expect("создать временную папку задач");
+            TASK_FILE.set(Some(dir.join("tasks.md")));
+            TempHome { dir }
         }
     }
 
     impl Drop for TempHome {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.dir);
-            // SAFETY: remove_var небезопасен в edition 2024 по той же
-            // причине; мьютекс всё ещё заперт, других читателей нет.
-            unsafe { std::env::remove_var("JARVIS_HOME") };
+            TASK_FILE.set(None);
+            fs::remove_dir_all(&self.dir).expect("удалить временные задачи");
         }
     }
 

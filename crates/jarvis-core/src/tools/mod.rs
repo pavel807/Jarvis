@@ -38,6 +38,7 @@ pub const fn is_macos() -> bool {
 mod aliases;
 mod args;
 mod build;
+pub(crate) mod desktop;
 mod execute;
 mod fs;
 mod helpers;
@@ -45,11 +46,13 @@ mod naming;
 mod parse;
 #[cfg(test)]
 mod tests;
-pub mod tool_call;
-pub mod tool_guard;
+pub use crate::agent::tool_call;
+pub use crate::agent::tool_guard;
 mod ui;
 
+pub(crate) use crate::agent::policy;
 pub use execute::execute;
+pub(crate) use execute::execute_collect;
 pub use execute::is_playback_attempt;
 pub use execute::is_side_effect_call;
 pub use execute::playback_goal;
@@ -71,7 +74,6 @@ pub(crate) use parse::parse_final;
 pub use parse::parse_lenient;
 pub use parse::raw_call;
 pub use parse::strip_tool_blocks;
-pub(crate) mod policy;
 pub use ui::canonical_ui_action;
 pub use ui::canonical_ui_target;
 pub use ui::desktop_number_from_prompt;

@@ -159,56 +159,59 @@ impl SystemStream {
             return;
         };
         let data = self.info.clone();
-        std::thread::Builder::new().name("Jarvis Media".into()).spawn(move || {
-            super::init();
-            let mut manager = None;
-            let mut last_attempt = Instant::now();
-            let mut misses = 0;
-            loop {
-                if manager.is_none() {
-                    manager = Manager::RequestAsync().and_then(|op| op.join()).ok();
-                }
-                let session = manager.as_ref().and_then(|m| m.GetCurrentSession().ok());
-                let prev = data.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                let retry = last_attempt.elapsed() >= Duration::from_secs(3);
-                if retry {
-                    last_attempt = Instant::now();
-                }
-                let snap = session
-                    .as_ref()
-                    .and_then(|s| snapshot(s, prev.as_deref(), retry).ok());
-                if snap.is_none() {
-                    misses += 1;
-                } else {
-                    misses = 0;
-                }
-                if misses > 5 {
-                    manager = None;
-                    misses = 2;
-                }
-                if snap.is_some() || (misses >= 2 && prev.is_some()) {
-                    *data.lock().unwrap_or_else(|e| e.into_inner()) = snap.map(Arc::new);
-                    notify(());
-                }
-                match rx.recv_timeout(Duration::from_millis(if session.is_some() {
-                    600
-                } else {
-                    1000
-                })) {
-                    Ok(cmd) => {
-                        if let Some(current) =
-                            manager.as_ref().and_then(|m| m.GetCurrentSession().ok())
-                        {
-                            if !matches!(cmd.run(&current), Ok(true)) {
-                                eprintln!("GSMTC: команда не принята");
+        std::thread::Builder::new()
+            .name("Jarvis Media".into())
+            .spawn(move || {
+                super::init();
+                let mut manager = None;
+                let mut last_attempt = Instant::now();
+                let mut misses = 0;
+                loop {
+                    if manager.is_none() {
+                        manager = Manager::RequestAsync().and_then(|op| op.join()).ok();
+                    }
+                    let session = manager.as_ref().and_then(|m| m.GetCurrentSession().ok());
+                    let prev = data.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let retry = last_attempt.elapsed() >= Duration::from_secs(3);
+                    if retry {
+                        last_attempt = Instant::now();
+                    }
+                    let snap = session
+                        .as_ref()
+                        .and_then(|s| snapshot(s, prev.as_deref(), retry).ok());
+                    if snap.is_none() {
+                        misses += 1;
+                    } else {
+                        misses = 0;
+                    }
+                    if misses > 5 {
+                        manager = None;
+                        misses = 2;
+                    }
+                    if snap.is_some() || (misses >= 2 && prev.is_some()) {
+                        *data.lock().unwrap_or_else(|e| e.into_inner()) = snap.map(Arc::new);
+                        notify(());
+                    }
+                    match rx.recv_timeout(Duration::from_millis(if session.is_some() {
+                        600
+                    } else {
+                        1000
+                    })) {
+                        Ok(cmd) => {
+                            if let Some(current) =
+                                manager.as_ref().and_then(|m| m.GetCurrentSession().ok())
+                            {
+                                if !matches!(cmd.run(&current), Ok(true)) {
+                                    eprintln!("GSMTC: команда не принята");
+                                }
                             }
                         }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
                     }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
-            }
-        }).expect("Jarvis Media worker");
+            })
+            .expect("Jarvis Media worker");
     }
     pub fn play(&self) {
         let _ = self.tx.send(Action::Play);

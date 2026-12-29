@@ -258,7 +258,7 @@ fn gen_stmt(stmt: Stmt, ctx: &Ctx) -> String {
             }
 
             if !has_new {
-                impl_code.push_str(&format!("    pub fn new() -> Self {{\n",));
+                impl_code.push_str("    pub fn new() -> Self {\n");
                 impl_code.push_str(&format!("        {} {{ }}\n", name));
                 impl_code.push_str("    }\n");
             }
@@ -619,7 +619,7 @@ fn gen_expr(expr: Expr, ctx: &Ctx) -> String {
                 } else if args_str.len() == 2 {
                     format!("{}..{}", args_str[0], args_str[1])
                 } else {
-                    format!("0..1")
+                    "0..1".to_string()
                 }
             } else if let Some(mapped) = builtin(&fname, &args_str) {
                 mapped
@@ -634,7 +634,7 @@ fn gen_expr(expr: Expr, ctx: &Ctx) -> String {
             }
         }
         Expr::Lambda { args, body } => {
-            let params: Vec<String> = args.iter().map(|s| s.clone()).collect();
+            let params: Vec<String> = args.to_vec();
             let body_str = gen_expr(*body, ctx);
             format!("|{}| {}", params.join(", "), body_str)
         }
@@ -646,8 +646,6 @@ fn gen_expr(expr: Expr, ctx: &Ctx) -> String {
                 gen_expr(*else_, ctx)
             )
         }
-        Expr::Input(_prompt) => {
-            format!("{{ input() }}")
-        }
+        Expr::Input(_prompt) => "{ input() }".to_string(),
     }
 }

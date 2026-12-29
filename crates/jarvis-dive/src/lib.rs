@@ -12,11 +12,7 @@ pub mod brain;
 #[cfg(feature = "freefall")]
 pub mod capture;
 #[cfg(feature = "freefall")]
-pub mod clock;
-#[cfg(feature = "freefall")]
 pub mod commands;
-#[cfg(feature = "freefall")]
-pub mod config;
 #[cfg(feature = "freefall")]
 pub mod decide;
 #[cfg(feature = "freefall")]
@@ -26,9 +22,11 @@ pub mod redact;
 #[cfg(feature = "freefall")]
 pub mod safety;
 #[cfg(feature = "freefall")]
-pub mod tasks;
+mod session;
 #[cfg(feature = "freefall")]
-pub mod types;
+pub use session::{clock, config, types};
+#[cfg(feature = "freefall")]
+pub mod tasks;
 #[cfg(feature = "freefall")]
 pub mod ui;
 
@@ -45,5 +43,5 @@ pub const ENABLED: bool = true;
 #[cfg(not(feature = "freefall"))]
 pub const ENABLED: bool = false;
 
-#[cfg(feature="freefall")]
+#[cfg(feature = "freefall")]
 pub mod review;

@@ -47,7 +47,7 @@ copy /y "%OUT%\island.exe" "%STAGE%\Jarvis Island.exe" >nul || goto :stagefail
 copy /y "%OUT%\jarvis_dive.exe" "%STAGE%\Jarvis Dive.exe" >nul || goto :stagefail
 copy /y "%OUT%\*.dll" "%STAGE%\" >nul || goto :stagefail
 if not exist "%STAGE%\commands.toml" copy /y "commands.toml" "%STAGE%\" >nul || goto :stagefail
-for %%F in (LIVE.md DIVE.md PULSE.md JARVIS.md) do copy /y "%%F" "%STAGE%\" >nul || goto :stagefail
+copy /y "README.md" "%STAGE%\" >nul || goto :stagefail
 if exist "%DIST%\." (
     move "%DIST%" "%OLD%" >nul || goto :stagefail
 )
@@ -72,7 +72,7 @@ goto :failed
 echo Install LLVM x64 or set LIBCLANG_PATH to the directory containing libclang.dll.
 goto :failed
 :noslang
-echo Extract the Slang SDK to tools\slang or set SLANG_DIR. See PULSE.md.
+echo Extract the Slang SDK to tools\slang or set SLANG_DIR. See README.md.
 goto :failed
 :noaudio
 echo Missing audiocpp.dll. Check AUDIOCPP_LIB_DIR and rebuild jarvis-core.

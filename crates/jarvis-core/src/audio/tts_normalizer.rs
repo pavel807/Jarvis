@@ -1,6 +1,6 @@
 //! Подготовка текста к озвучке: только снятие Markdown-разметки.
 //!
-//! Произношение не трогаем: OmniVoice сам читает числа, даты, «45-й»,
+//! Произношение не трогаем: GigaEdge сам читает числа, даты, «45-й»,
 //! латиницу, аббревиатуры и смешанный текст. Любая подмена слов и цифр
 //! до синтеза только портит чтение, поэтому здесь остаётся лишь структура:
 //! заголовки, списки, ссылки, код и таблицы превращаются в обычные фразы.
@@ -181,32 +181,32 @@ fn inline_markdown(s: &str) -> String {
     let mut i = 0;
     while i < chars.len() {
         // Ссылки и картинки: [text](url), ![alt](url)
-        if chars[i] == '[' || (chars[i] == '!' && i + 1 < chars.len() && chars[i + 1] == '[') {
-            if let Some((text, rest)) = link_text(&chars, i) {
-                let text = text.trim();
-                if !text.is_empty() {
-                    if !out.is_empty() && !out.ends_with(' ') {
-                        out.push(' ');
-                    }
-                    out.push_str(text);
+        if (chars[i] == '[' || (chars[i] == '!' && i + 1 < chars.len() && chars[i + 1] == '['))
+            && let Some((text, rest)) = link_text(&chars, i)
+        {
+            let text = text.trim();
+            if !text.is_empty() {
+                if !out.is_empty() && !out.ends_with(' ') {
+                    out.push(' ');
                 }
-                i = rest;
-                continue;
+                out.push_str(text);
             }
+            i = rest;
+            continue;
         }
         // Код в строке: `...`
-        if chars[i] == '`' {
-            if let Some(end) = find_char(&chars, i + 1, '`') {
-                let code: String = chars[i + 1..end].iter().collect();
-                if !code.trim().is_empty() {
-                    if !out.is_empty() && !out.ends_with(' ') {
-                        out.push(' ');
-                    }
-                    out.push_str(code.trim());
+        if chars[i] == '`'
+            && let Some(end) = find_char(&chars, i + 1, '`')
+        {
+            let code: String = chars[i + 1..end].iter().collect();
+            if !code.trim().is_empty() {
+                if !out.is_empty() && !out.ends_with(' ') {
+                    out.push(' ');
                 }
-                i = end + 1;
-                continue;
+                out.push_str(code.trim());
             }
+            i = end + 1;
+            continue;
         }
         // **жирный**, *курсив*, _курсив_
         if chars[i] == '*' || chars[i] == '_' {
@@ -226,11 +226,7 @@ fn inline_markdown(s: &str) -> String {
         i += 1;
     }
     // Остаточные одиночные '`' и '*': подчистить, чтобы не читались.
-    out.trim()
-        .replace('`', "")
-        .replace('*', "")
-        .trim()
-        .to_string()
+    out.trim().replace(['`', '*'], "").trim().to_string()
 }
 
 /// Текст ссылки/картинки: возвращает (текст, индекс после закрывающей скобки).

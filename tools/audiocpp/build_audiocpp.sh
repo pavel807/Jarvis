@@ -3,14 +3,14 @@
 # Сборка audio.cpp для продакшна и установка в models/audiocpp/.
 #
 # Зачем именно так, а не prebuilt-релиз:
-#   * нужны GigaAM-v4 (Zapformer) и стриминг OmniVoice — оба есть в v0.9.7;
+#   * нужны GigaAM-v4 (Zapformer) и стриминг GigaEdge — оба есть в v0.9.9;
 #   * AUDIOCPP_DEPLOYMENT_BUILD=ON вшивает каталог model_specs в библиотеку —
-#     без него приложение падает с "model spec not found for family 'omnivoice'";
+#     без него приложение падает с "model spec not found for family 'gigaedge_tts'";
 #   * AUDIOCPP_MODEL_SET=custom собирает только нужные семейства (gigaam_asr +
-#     omnivoice) — заметно меньше время сборки и размер библиотеки.
+#     gigaedge_tts) — заметно меньше время сборки и размер библиотеки.
 #
 # Использование:
-#   tools/audiocpp/build_audiocpp.sh                        # хост (macOS/Linux), v0.9.7
+#   tools/audiocpp/build_audiocpp.sh                        # хост (macOS/Linux), v0.9.9
 #   AUDIOCPP_REF=<commit> tools/audiocpp/build_audiocpp.sh  # зафиксировать коммит
 #   AUDIOCPP_PLATFORM=linux tools/audiocpp/build_audiocpp.sh # контейнер/Linux
 #   TOOLS_OUT=/opt/audiocpp tools/audiocpp/build_audiocpp.sh # другой каталог установки
@@ -20,11 +20,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-# Ветка/тег/коммит audio.cpp. По умолчанию — последний релизный тег:
-# GigaAM-v4 и стриминг OmniVoice нужны с v0.9.7, а новее — лучше.
-# Задать конкретную версию: AUDIOCPP_REF=v0.9.7 tools/audiocpp/build_audiocpp.sh
+# Ветка/тег/коммит audio.cpp. По умолчанию — закреплённый тег:
+# GigaAM-v4 и стриминг GigaEdge нужны с v0.9.9.
+# Задать конкретную версию: AUDIOCPP_REF=v0.9.9 tools/audiocpp/build_audiocpp.sh
 if [[ -z "${AUDIOCPP_REF:-}" ]]; then
-  AUDIOCPP_REF="$("$SCRIPT_DIR/audiocpp_version.sh" --min v0.9.7)"
+  AUDIOCPP_REF="$("$SCRIPT_DIR/audiocpp_version.sh" --min v0.9.9)"
 fi
 # Куда ставить библиотеку.
 TOOLS_OUT="${TOOLS_OUT:-$REPO_ROOT/models/audiocpp}"
@@ -37,7 +37,7 @@ if [[ -z "${JOBS:-}" ]]; then
   JOBS="$(sysctl -n hw.logicalcpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
 fi
 # Семейства моделей, нужные приложению.
-AUDIOCPP_MODELS="${AUDIOCPP_MODELS:-gigaam_asr;omnivoice}"
+AUDIOCPP_MODELS="${AUDIOCPP_MODELS:-gigaam_asr;gigaedge_tts}"
 
 if [[ "$AUDIOCPP_PLATFORM" == "auto" ]]; then
   case "$(uname -s)" in
@@ -70,7 +70,7 @@ CMAKE_ARGS=(
   # Спеки моделей внутрь библиотеки: приложению не нужен каталог
   # model_specs рядом с бинарником.
   -DAUDIOCPP_DEPLOYMENT_BUILD=ON
-  # Только нужные семейства: gigaam_asr (ASR) и omnivoice (TTS).
+  # Только нужные семейства: gigaam_asr (ASR) и gigaedge_tts (TTS).
   -DAUDIOCPP_MODEL_SET=custom
   "-DAUDIOCPP_MODELS=$AUDIOCPP_MODELS"
   # Менеджер моделей со скачиванием не нужен — модели тянет приложение.

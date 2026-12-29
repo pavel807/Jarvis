@@ -207,17 +207,18 @@ fn navigation(args: &[String]) -> Result<(), String> {
     if args[0] == "--inspect" {
         #[cfg(any(windows, target_os = "macos"))]
         {
-            use drive::Desktop;
-            println!("Переключитесь в Телефон, Контакты или браузер. Снимок через 3 секунды.");
+            println!("Выберите окно приложения. Проверка через 3 секунды.");
             std::thread::sleep(std::time::Duration::from_secs(3));
-            let s = drive::Native::default().snapshot()?;
+            let mut bound = drive::Bound::select()?;
+            let (s, _) = bound.observe()?;
             let count = s
                 .nodes
                 .iter()
                 .filter(|n| n.searchable() && (s.window.app != drive::App::Browser || n.web))
                 .count();
             println!(
-                "Окно {:?}, элементов {}, полей поиска {}, адрес доступен {}",
+                "Окно {} ({:?}), элементов {}, полей поиска {}, адрес доступен {}",
+                bound.process_name(),
                 s.window.app,
                 s.nodes.len(),
                 count,
@@ -228,8 +229,57 @@ fn navigation(args: &[String]) -> Result<(), String> {
         #[cfg(not(any(windows, target_os = "macos")))]
         return Err("Для чтения окна нужна macOS или Windows.".into());
     }
-    let plan = drive::parse(&args[1..].join(" "))
-        .ok_or("Задача не распознана. Для ручного режима используйте --task.")??;
+    let command = args[1..].join(" ");
+    #[cfg(target_os = "macos")]
+    if let Some(name) = drive::phone::lookup_preview(&command) {
+        if args[0] == "--plan" {
+            println!(
+                "Телефон → поиск «{name}» → проверка номера и кнопки → ожидание подтверждения звонка"
+            );
+            return Ok(());
+        }
+        return Err(
+            "Для предпросмотра звонка с отдельным подтверждением используйте локальный чат Jarvis."
+                .into(),
+        );
+    }
+    let plan = drive::parse(&command);
+    if plan.is_none()
+        && let Some(request) = drive::pilot::controls::parse(&command, false)
+    {
+        let request = request?;
+        if args[0] == "--plan" {
+            println!("{request:#?}");
+            return Ok(());
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            use drive::{Desktop, pilot::controls};
+            let bound = drive::Bound::select()?;
+            if let Some(name) = &request.app
+                && !controls::matches_process(name, bound.process_name())
+            {
+                return Err(format!(
+                    "Выберите окно «{name}» или используйте --task для запуска приложения."
+                ));
+            }
+            if request.launch_only() {
+                println!("{} уже на экране.", bound.process_name());
+                return Ok(());
+            }
+            let os = drive::Native::default();
+            let result = controls::run(
+                bound,
+                &request.steps,
+                || os.escape(),
+                |cue| println!("{}", cue.line),
+            )?;
+            println!("{result}");
+            return Ok(());
+        }
+    }
+    let plan =
+        plan.ok_or("Уточните приложение и действие или используйте --task для выбора окна.")??;
     if args[0] == "--plan" {
         println!("{plan:#?}");
         return Ok(());

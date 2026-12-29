@@ -879,6 +879,15 @@ mod imp {
 
 pub use imp::{GigaAmAsr, StreamingAsr};
 
+/// Имя файла пакета GigaAM-v4 в каталоге моделей: энкодер F16, головы F32
+/// (так же названы готовые пакеты на HuggingFace).
+pub const GGUF_NAME: &str = "gigaam-v4-rnnt-f16.gguf";
+
+/// Путь к пакету GigaAM-v4 в каталоге моделей.
+pub fn gguf_path(models_dir: &Path) -> std::path::PathBuf {
+    models_dir.join("gigaam").join(GGUF_NAME)
+}
+
 #[cfg(test)]
 mod tests {
     use super::merge_interim;
@@ -912,13 +921,4 @@ mod tests {
         assert_eq!(merge_interim("", "Запрос"), "Запрос");
         assert_eq!(merge_interim("", ""), "");
     }
-}
-
-/// Имя файла пакета GigaAM-v4 в каталоге моделей: энкодер F16, головы F32
-/// (так же названы готовые пакеты на HuggingFace).
-pub const GGUF_NAME: &str = "gigaam-v4-rnnt-f16.gguf";
-
-/// Путь к пакету GigaAM-v4 в каталоге моделей.
-pub fn gguf_path(models_dir: &Path) -> std::path::PathBuf {
-    models_dir.join("gigaam").join(GGUF_NAME)
 }

@@ -1,4 +1,4 @@
-//! Диагностика TTS на этой машине: загружается ли OmniVoice (audio.cpp)
+//! Диагностика TTS на этой машине: загружается ли GigaEdge (audio.cpp)
 //! и синтезирует ли звук (RMS > 0 = не тишина). Модель и бинарник ищутся
 //! в системной папке моделей, путь можно переопределить:
 //! JARVIS_MODELS_DIR=/path/to/models. Запись кладётся в
@@ -13,17 +13,8 @@ fn main() -> Result<()> {
     jarvis_core::init_tuning();
     let started = std::time::Instant::now();
     let voice = std::env::var("JARVIS_SMOKE_VOICE").unwrap_or_else(|_| "jarvis".into());
-    let engine: Arc<dyn SpeechEngine> = jarvis_core::tts::open_omnivoice_voice(&voice)?;
-    println!("✅ OmniVoice готов за {:.1?}", started.elapsed());
-
-    // Число шагов диффузии: в приложении берётся из настроек (12),
-    // здесь — из переменной окружения для замеров.
-    if let Ok(steps) = std::env::var("JARVIS_TTS_STEPS")
-        && let Ok(steps) = steps.parse::<u32>()
-    {
-        engine.set_steps(Some(steps));
-        println!("⚙️ шагов диффузии: {steps}");
-    }
+    let engine: Arc<dyn SpeechEngine> = jarvis_core::tts::open_gigaedge_voice(&voice)?;
+    println!("✅ GigaEdge готов за {:.1?}", started.elapsed());
 
     let text = std::env::var("JARVIS_SMOKE_TEXT")
         .unwrap_or_else(|_| "Привет! Проверка синтеза речи на этой машине.".into());
@@ -109,7 +100,7 @@ fn main() -> Result<()> {
         // 2) Тот же текст по предложениям: сколько стоит вызов целиком и
         //    когда готов первый кусок.
         let sentences: Vec<&str> = long
-            .split(|c| c == '.' || c == '!' || c == '?')
+            .split(['.', '!', '?'])
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .collect();
@@ -137,35 +128,6 @@ fn main() -> Result<()> {
             t0.elapsed(),
             first.unwrap_or_default()
         );
-
-        // 3) Число шагов диффузии: скорость против разборчивости.
-        //    Разборчивость проверяем РАСПОЗНАВАНИЕМ (GigaAM): что услышано
-        //    — то и сказано. Меньше шагов — быстрее первый звук.
-        let mut stt = jarvis_core::stt::Stt::load(&jarvis_core::paths::models_dir()).ok();
-        let sentence = "Привет, это проверка скорости синтеза речи в движке Джарвис.";
-        for steps in [32u32, 16, 12, 8] {
-            engine.set_steps(Some(steps));
-            let t0 = std::time::Instant::now();
-            let audio = engine.speak(sentence, 1.0)?;
-            let secs = audio.len() as f32 / engine.sample_rate() as f32;
-            let heard = stt
-                .as_mut()
-                .map(|s| {
-                    let mono16 = jarvis_core::audio::resample_audio(
-                        &audio,
-                        engine.sample_rate() as usize,
-                        16_000,
-                    );
-                    s.transcribe(&mono16).unwrap_or_default()
-                })
-                .unwrap_or_default();
-            println!(
-                "⏱ шагов {steps}: {:.1} с звука за {:?} | ASR: «{heard}»",
-                secs,
-                t0.elapsed()
-            );
-        }
-        engine.set_steps(None);
     }
 
     // Конверт речи: огибающая по 100-мс окнам — шум плоский, речь неровная.

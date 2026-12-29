@@ -174,6 +174,11 @@ pub struct Answer {
 }
 
 impl Answer {
+    /// The question kind this answer was constructed for.
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+
     pub(crate) fn set_probability(&mut self, p: f64) {
         self.probability = Some(p.clamp(0.0, 1.0));
     }

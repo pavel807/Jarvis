@@ -12,7 +12,7 @@ use jarvis_core::paths;
 use jarvis_core::stt::Stt;
 use jarvis_core::wake::SAMPLE_RATE;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,8 +23,42 @@ pub struct PttState {
     revision: Arc<AtomicU64>,
 }
 
-/// Текущая запись.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VoicePolicy {
+    focus: bool,
+    owner: bool,
+    threshold: u32,
+}
+impl VoicePolicy {
+    fn read(settings: &crate::backend::SettingsHandle) -> Self {
+        let s = settings.read().unwrap_or_else(|e| e.into_inner());
+        Self {
+            focus: s.speaker_focus,
+            owner: s.speaker_filter,
+            threshold: s.speaker_threshold.to_bits(),
+        }
+    }
+    fn accepts(self, current: Self, ticket: u64, revision: u64) -> bool {
+        self == current && ticket == revision
+    }
+}
+
+#[test]
+fn stale_recordings_never_inherit_a_new_ticket_or_policy() {
+    let p = VoicePolicy {
+        focus: false,
+        owner: false,
+        threshold: 0.6_f32.to_bits(),
+    };
+    assert!(p.accepts(p, 1, 1));
+    assert!(!p.accepts(p, 1, 2));
+    assert!(!p.accepts(VoicePolicy { focus: true, ..p }, 1, 1));
+    assert!(!p.accepts(VoicePolicy { owner: true, ..p }, 1, 1));
+}
+
 struct Session {
+    ticket: u64,
+    policy: VoicePolicy,
     /// Останов записи: поток захвата видит флаг и отпускает микрофон.
     stop: Arc<AtomicBool>,
     /// Поток захвата: держит cpal-стрим, пока не остановлен.
@@ -37,7 +71,22 @@ struct Session {
 ///
 /// Возвращает `"listening"`, когда микрофон действительно открыт: если
 /// доступ закрыт или устройство не открылось — честная ошибка.
-pub fn start(state: &PttState, events: &Sender<JarvisEvent>) -> Result<String, String> {
+pub fn start(state: &PttState, shared: &Shared) -> Result<String, String> {
+    if !shared.tts_ready() {
+        return Err("Установите Jarvis Voice в настройках".into());
+    }
+    let events = shared.events();
+    let settings = shared.settings();
+    let policy = VoicePolicy::read(&settings);
+    let focus = if policy.focus || policy.owner {
+        Some((
+            shared.speaker_queries()?,
+            f32::from_bits(policy.threshold),
+            policy.owner,
+        ))
+    } else {
+        None
+    };
     let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_some() {
         return Err("Запись уже идёт".into());
@@ -49,12 +98,11 @@ pub fn start(state: &PttState, events: &Sender<JarvisEvent>) -> Result<String, S
     let revision = state.revision.clone();
     let ticket = revision.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
     let (tx, rx) = sync_channel::<Vec<f32>>(128);
-    let samples = Arc::new(Mutex::new(Vec::new()));
     let stop = Arc::new(AtomicBool::new(false));
     let (ready_tx, ready_rx) = sync_channel::<Result<usize, String>>(1);
     let (text_tx, text_rx) = channel::<Result<String, String>>();
 
-    let worker_samples = Arc::clone(&samples);
+    let mut worker_samples = Vec::new();
     let worker_stop = Arc::clone(&stop);
     let worker_events = events.clone();
     let worker = std::thread::spawn(move || {
@@ -87,19 +135,37 @@ pub fn start(state: &PttState, events: &Sender<JarvisEvent>) -> Result<String, S
                 None
             }
         };
-        let mut session: Option<StreamingAsr> = match stt.as_mut() {
-            Some(stt) if streaming_enabled() => match stt.open_stream(default_context_ms()) {
-                Ok(session) => Some(session),
+        let mut resampler = if native_rate != SAMPLE_RATE {
+            match jarvis_core::resample::Resampler::new(native_rate, SAMPLE_RATE) {
+                Ok(r) => Some(r),
                 Err(e) => {
-                    let _ = worker_events.send(JarvisEvent::Error {
-                        message: format!("Живое распознавание не поднялось: {e:#}"),
-                    });
-                    None
+                    if let Err(disconnected) = text_tx.send(Err(format!(
+                        "Не удалось преобразовать частоту микрофона: {e}"
+                    ))) {
+                        eprintln!("Запись уже отменена: {disconnected}");
+                    }
+                    return;
                 }
-            },
+            }
+        } else {
+            None
+        };
+        let mut session: Option<StreamingAsr> = match stt.as_mut() {
+            Some(stt) if focus.is_none() && streaming_enabled() => {
+                match stt.open_stream(default_context_ms()) {
+                    Ok(session) => Some(session),
+                    Err(e) => {
+                        let _ = worker_events.send(JarvisEvent::Error {
+                            message: format!("Живое распознавание не поднялось: {e:#}"),
+                        });
+                        None
+                    }
+                }
+            }
             _ => None,
         };
 
+        let mut recorded = 0usize;
         let mut level = 0.0f32;
         let mut last_emit = Instant::now();
         loop {
@@ -108,17 +174,44 @@ pub fn start(state: &PttState, events: &Sender<JarvisEvent>) -> Result<String, S
             }
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(chunk) => {
+                    if !policy.accepts(
+                        VoicePolicy::read(&settings),
+                        ticket,
+                        revision.load(Ordering::Acquire),
+                    ) {
+                        return;
+                    }
                     if chunk.is_empty() {
                         continue;
                     }
-                    worker_samples
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .extend_from_slice(&chunk);
-                    if let Some(session) = session.as_mut()
-                        && let Ok(Some(text)) = session.push(&chunk)
+                    recorded = recorded.saturating_add(chunk.len());
+                    if recorded > native_rate.saturating_mul(120) {
+                        let _ = text_tx.send(Err(
+                            "Запись длиннее двух минут. Разделите запрос на части.".into(),
+                        ));
+                        return;
+                    }
+                    let offset = worker_samples.len();
+                    if let Some(r) = &mut resampler {
+                        r.process(&chunk, &mut worker_samples);
+                    } else {
+                        worker_samples.extend_from_slice(&chunk);
+                    }
+                    if let Some(live) = session.as_mut()
+                        && let Some(pcm) = worker_samples.get(offset..).filter(|s| !s.is_empty())
                     {
-                        let _ = worker_events.send(JarvisEvent::PartialTranscript { text });
+                        match live.push(pcm) {
+                            Ok(Some(text)) => {
+                                if worker_events
+                                    .send(JarvisEvent::PartialTranscript { text })
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(_) => session = None, // Retry the entire recording offline.
+                        }
                     }
                     let rms = audio::calculate_rms(&chunk);
                     let peak = chunk.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
@@ -137,17 +230,43 @@ pub fn start(state: &PttState, events: &Sender<JarvisEvent>) -> Result<String, S
             }
         }
         drop(stream);
-        if revision.load(Ordering::SeqCst) != ticket {
+        if !policy.accepts(
+            VoicePolicy::read(&settings),
+            ticket,
+            revision.load(Ordering::Acquire),
+        ) {
             return;
         }
-        let text = match session.as_mut() {
-            Some(session) => match session.finish() {
-                Ok(text) if !text.trim().is_empty() => text,
-                _ => offline_text(stt.as_mut(), &worker_samples, native_rate),
-            },
-            None => offline_text(stt.as_mut(), &worker_samples, native_rate),
-        };
-        let _ = text_tx.send(Ok(text));
+        let result = (|| -> Result<String, String> {
+            if let Some(r) = &mut resampler {
+                let offset = worker_samples.len();
+                // Pad a complete block so the FIR delay cannot swallow the last phoneme.
+                r.process(&[0.0; 2048], &mut worker_samples);
+                r.flush(&mut worker_samples);
+                if let Some(live) = session.as_mut()
+                    && let Some(tail) = worker_samples.get(offset..)
+                    && live.push(tail).is_err()
+                {
+                    session = None;
+                }
+            }
+            if let Some(session) = session.as_mut()
+                && let Ok(text) = session.finish()
+                && !text.trim().is_empty()
+            {
+                return Ok(text);
+            }
+            let stt = stt.as_mut().ok_or("Модель распознавания недоступна")?;
+            let pcm = worker_samples;
+            if let Some((tx, threshold, owner)) = focus {
+                jarvis_core::speaker::check_focus(&tx, &pcm, threshold, owner)?;
+            }
+            stt.transcribe(&pcm)
+                .map_err(|e| format!("Ошибка распознавания: {e}"))
+        })();
+        if text_tx.send(result).is_err() {
+            return;
+        }
 
         let _ = worker_events.send(JarvisEvent::AudioLevel {
             level: 0.0,
@@ -158,6 +277,8 @@ pub fn start(state: &PttState, events: &Sender<JarvisEvent>) -> Result<String, S
     match ready_rx.recv_timeout(Duration::from_secs(10)) {
         Ok(Ok(_native_rate)) => {
             *guard = Some(Session {
+                policy,
+                ticket,
                 stop,
                 worker,
                 text_rx,
@@ -177,25 +298,8 @@ pub fn start(state: &PttState, events: &Sender<JarvisEvent>) -> Result<String, S
     }
 }
 
-/// Запасной путь: распознать накопленное офлайн.
-fn offline_text(
-    stt: Option<&mut Stt>,
-    samples: &Arc<Mutex<Vec<f32>>>,
-    native_rate: usize,
-) -> String {
-    let Some(stt) = stt else {
-        return String::new();
-    };
-    let samples = samples.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if samples.is_empty() {
-        return String::new();
-    }
-    let pcm = audio::resample_audio(&samples, native_rate, SAMPLE_RATE);
-    stt.transcribe(&pcm).unwrap_or_default()
-}
-
 /// Остановить запись, распознать речь и отдать её в конвейер.
-pub fn stop(state: &PttState, shared: &Arc<Shared>) -> Result<(), String> {
+pub fn stop(state: &PttState, shared: Arc<Shared>) -> Result<(), String> {
     let session = state
         .session
         .lock()
@@ -206,13 +310,22 @@ pub fn stop(state: &PttState, shared: &Arc<Shared>) -> Result<(), String> {
     };
     session.stop.store(true, Ordering::SeqCst);
     let revision = state.revision.clone();
-    let ticket = revision.load(Ordering::SeqCst);
+    let ticket = session.ticket;
+    let policy = session.policy;
     let text_rx = session.text_rx;
     let events = shared.events();
-    let shared = Arc::clone(shared);
     std::thread::spawn(move || {
         let result = text_rx.recv_timeout(Duration::from_secs(60));
-        if revision.load(Ordering::SeqCst) != ticket || shared.paused() {
+        let current = revision.load(Ordering::Acquire);
+        if current != ticket || shared.paused() {
+            return;
+        }
+        if !policy.accepts(VoicePolicy::read(&shared.settings()), ticket, current) {
+            if let Err(e) = events.send(JarvisEvent::Error {
+                message: "Настройки голоса изменились. Повторите запись.".into(),
+            }) {
+                eprintln!("Не удалось сообщить об отмене записи: {e}");
+            }
             return;
         }
         let text = match result {
@@ -233,6 +346,29 @@ pub fn stop(state: &PttState, shared: &Arc<Shared>) -> Result<(), String> {
                 message: "Не расслышал ни слова — скажи ещё раз".into(),
             });
             return;
+        }
+        let Some(text) = shared.tts_state().filter_transcript(&text) else {
+            return;
+        };
+        if revision.load(Ordering::Acquire) != ticket
+            || shared.paused()
+            || !policy.accepts(
+                VoicePolicy::read(&shared.settings()),
+                ticket,
+                revision.load(Ordering::Acquire),
+            )
+        {
+            return;
+        }
+        if shared.speaking() {
+            shared.stop_audio();
+            if shared
+                .audio()
+                .send(jarvis_core::tts::AudioMessage::Stop)
+                .is_err()
+            {
+                return;
+            }
         }
         let _ = events.send(JarvisEvent::Transcript { text: text.clone() });
         ask_llm(&shared, text);

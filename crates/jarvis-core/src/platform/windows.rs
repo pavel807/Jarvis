@@ -140,6 +140,7 @@ public class JWin {
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
 }
 '@
 "#;
@@ -184,6 +185,54 @@ pub fn parse_start_apps(out: &str) -> Vec<(String, String)> {
             Some((name.to_string(), appid.trim().to_string()))
         })
         .collect()
+}
+
+/// Dive only accepts exact catalog names. Do not start a program from PATH,
+/// match a window title, or pass speech as a command line.
+pub(crate) fn activate_dive(name: &str) -> Result<(), String> {
+    use jarvis_dive::drive::pilot::controls::matches_process;
+    let process = match name {
+        "Calculator" => "CalculatorApp",
+        "Apple Music" => "AppleMusic",
+        _ => name,
+    };
+    let focus = [
+        WIN32_HEADER,
+        &want_var(&b64(process)),
+        r#"
+$wins=@(Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.ProcessName -eq $want });
+if ($wins.Count -gt 1) { 'MULTIPLE' }
+elseif ($wins.Count -eq 1) {
+  $h=$wins[0].MainWindowHandle;
+  if ([JWin]::IsIconic($h)) { [void][JWin]::ShowWindowAsync($h,9) }
+  [void][JWin]::SetForegroundWindow($h);
+  'FOCUS'
+} else { 'MISSING' }
+"#,
+    ]
+    .concat();
+    match ps_run(&focus)?.as_str() {
+        "FOCUS" => return Ok(()),
+        "MULTIPLE" => return Err(format!("Выберите нужное окно {name}.")),
+        "MISSING" => {}
+        _ => return Err("Не удалось проверить открытые окна.".into()),
+    }
+    let mut entries = start_apps()
+        .into_iter()
+        .filter(|(label, _)| matches_process(name, label));
+    let (_, id) = entries.next().ok_or_else(|| {
+        format!("Не нашёл «{name}» в меню «Пуск». Откройте приложение и скажите «В текущем окне…».")
+    })?;
+    if entries.next().is_some() {
+        return Err(format!(
+            "В меню «Пуск» несколько приложений «{name}». Выберите окно вручную."
+        ));
+    }
+    let script = format!(
+        r"{} Start-Process ('shell:AppsFolder\' + $want) -ErrorAction Stop",
+        want_var(&b64(&id))
+    );
+    ps_run(&script).map(|_| ())
 }
 
 fn find_start_app(want: &str) -> Option<(String, String)> {
@@ -1144,10 +1193,4 @@ pub fn power_action(action: &str) -> Result<String, String> {
         }
         _ => Err("Действие питания недоступно".into()),
     }
-}
-pub fn switch_input_source() -> Result<String, String> {
-    use super::desktop::{DesktopAction, execute};
-    execute(&DesktopAction::Hotkey {
-        keys: vec!["super".into(), "space".into()],
-    })
 }

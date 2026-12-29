@@ -21,10 +21,10 @@ pub mod burn_common;
 /// Каталог локальных моделей: что приложение умеет ставить и считать.
 pub mod catalog;
 pub mod config;
-pub mod endpoints;
+mod providers;
+pub use providers::{endpoints, model_list};
 pub(crate) mod final_answer;
 pub mod http;
-pub mod model_list;
 pub mod qwen35;
 pub mod sampler;
 pub mod streaming;
@@ -47,6 +47,53 @@ pub use template::ChatTurn;
 /// Сколько обменов (вопрос+ответ) держать в разговорной памяти. 6 было
 /// впритык: «а почему?» после двух уточнений уже теряло контекст.
 pub const MAX_HISTORY_ENTRIES: usize = 10;
+
+/// Retain the opening question as a topic anchor while recent turns roll over.
+/// Never feed unbounded web pages or tool output back into every later request.
+pub(crate) fn remember_turn(history: &mut Vec<ChatTurn>, mut question: String, mut answer: String) {
+    fn bound(text: &mut String) {
+        const MAX_BYTES: usize = 4096;
+        if text.len() > MAX_BYTES {
+            text.truncate(text.floor_char_boundary(MAX_BYTES));
+            text.push('…');
+            text.shrink_to_fit();
+        }
+    }
+    if question.trim().is_empty() || answer.trim().is_empty() {
+        return;
+    }
+    bound(&mut question);
+    bound(&mut answer);
+    if history.len() >= MAX_HISTORY_ENTRIES {
+        let end = history.len().saturating_sub(MAX_HISTORY_ENTRIES - 2);
+        history.drain(1..end);
+    }
+    history.push((question, answer));
+}
+
+#[cfg(test)]
+mod conversation_tests {
+    use super::*;
+    #[test]
+    fn anchor_and_recent_turns_survive_long_conversations() {
+        let mut history = vec![];
+        remember_turn(
+            &mut history,
+            "Тема — поездка в Казань".into(),
+            "Давай.".into(),
+        );
+        for n in 1..=30 {
+            remember_turn(&mut history, n.to_string(), "ответ".repeat(1000));
+        }
+        assert_eq!(history.len(), MAX_HISTORY_ENTRIES);
+        assert_eq!(history[0].0, "Тема — поездка в Казань");
+        assert_eq!(history[1].0, "22");
+        assert_eq!(history.last().unwrap().0, "30");
+        assert!(history.last().unwrap().1.ends_with('…'));
+        remember_turn(&mut history, "отмена".into(), String::new());
+        assert_eq!(history.last().unwrap().0, "30");
+    }
+}
 
 /// Номер последнего обращения пользователя.
 ///
@@ -175,6 +222,8 @@ pub const CHANNEL_SYSTEM_PROMPT: &str = concat!(
 /// для модели такого размера был чистым шумом.
 pub const CHAT_SYSTEM_PROMPT: &str = concat!(
     "Ты Джарвис — живой голосовой ассистент, мужской род. Обращайся «сэр». ",
+    "Управляешь системным звуком. Для громкости есть set_volume с аргументом percent от 0 до 100. ",
+    "Для выключения, включения и проверки звука используй run_command с аргументом name равным mute, unmute или get_volume. Сообщай результат только после проверки. ",
     "Говори по-русски как человек в разговоре: коротко, 1–3 предложения, ",
     "естественно и с лёгким теплом — без канцелярита, markdown и эмодзи ",
     "(тебя озвучивает синтез). Живая речь: «Ага, понял», «Сию минуту, сэр», ",
@@ -195,6 +244,8 @@ pub const CHAT_SYSTEM_PROMPT: &str = concat!(
 /// Для неё честность мягче, а заполнитель примера менее «копируемый».
 pub const UZU_CHAT_SYSTEM_PROMPT: &str = concat!(
     "Ты Джарвис — живой голосовой ассистент, мужской род, обращайся «сэр». ",
+    "Управляешь системным звуком. Для громкости есть set_volume с аргументом percent от 0 до 100. ",
+    "Для выключения, включения и проверки звука используй run_command с аргументом name равным mute, unmute или get_volume. Сообщай результат только после проверки. ",
     "По-русски коротко: одно-три предложения, без markdown и эмодзи — тебя озвучивает синтез. ",
     "Говори как человек: «Ага, понял, сэр», «Сию минуту», «Есть» — и лёгкая ирония в тему; ",
     "когда уместно, задай короткий уточняющий вопрос. ",
@@ -491,7 +542,7 @@ pub(crate) static LAST_BRIGHTNESS: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(50);
 
 /// Удаляет каталог модели по имени — те, что приложение само скачивает
-/// (candle-модели из релиза, OmniVoice, GigaAM и Mirai-каталог uzu).
+/// (candle-модели из релиза, GigaEdge, GigaAM и Mirai-каталог uzu).
 /// Пользовательские каталоги LLM (положенные в models/ руками)
 /// не трогаем.
 pub fn model_dir_remove(name: &str) -> Result<()> {
@@ -499,8 +550,8 @@ pub fn model_dir_remove(name: &str) -> Result<()> {
         // GigaAM — распознавание речи; старый каталог fastconformer
         // тоже даём удалить (модель больше не используется).
         "qwen3.5-0.8b" | "gigaam" | "fastconformer" => crate::io::paths::models_dir().join(name),
-        // OmniVoice лежит в отдельном каталоге omnivoice.
-        "omnivoice" => crate::voice::model_fetch::omnivoice_dir(),
+        // GigaEdge лежит в отдельном каталоге gigaedge.
+        "gigaedge" => crate::voice::model_fetch::gigaedge_dir(),
         // Mirai/uzu (macOS/Windows/Linux): кэш ~/.cache/mirai + локальная
         // копия models/uzu. «qwen3.5-0.8b» — candle-модель, поймана первым arm'ом.
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -683,7 +734,18 @@ pub(crate) fn speak(audio_tx: &Sender<AudioMessage>, events: &EventTx, text: &st
     } else {
         text.trim().to_string()
     };
-    let _ = audio_tx.send(AudioMessage::SynthesizeAndPlay(text.clone()));
+    if text.contains("<think>") || text.contains("<tool>") {
+        let mut buffer = streaming::SpeechBuffer::new();
+        let mut speech = String::new();
+        let mut emit = |part: &str| speech.push_str(part);
+        buffer.push(&streaming::strip_think(&text, &mut false), &mut emit);
+        buffer.finish(emit);
+        if !speech.trim().is_empty() {
+            let _ = audio_tx.send(AudioMessage::SynthesizeAndPlay(speech));
+        }
+    } else {
+        let _ = audio_tx.send(AudioMessage::SynthesizeAndPlay(text.clone()));
+    }
     let _ = events.send(JarvisEvent::LlmDone { text });
 }
 

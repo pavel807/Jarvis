@@ -178,31 +178,30 @@ pub(crate) fn input() -> String {
 #[allow(dead_code)]
 pub(crate) fn spark_out(bin: &str, args: &[&str]) -> String {
     let tmp = std::env::temp_dir().join(format!("spark-out-{}", std::process::id()));
-    if let Ok(f) = fs::File::create(&tmp) {
-        if let Ok(mut child) = std::process::Command::new(bin)
+    if let Ok(f) = fs::File::create(&tmp)
+        && let Ok(mut child) = std::process::Command::new(bin)
             .args(args)
             .stdout(Stdio::from(f))
             .stderr(Stdio::null())
             .stdin(Stdio::null())
             .spawn()
-        {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-            while std::time::Instant::now() < deadline {
-                match child.try_wait() {
-                    Ok(Some(_)) => {
-                        let out = fs::read_to_string(&tmp).unwrap_or_default();
-                        let _ = fs::remove_file(&tmp);
-                        return out.trim().to_string();
-                    }
-                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
-                    Err(_) => break,
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    let out = fs::read_to_string(&tmp).unwrap_or_default();
+                    let _ = fs::remove_file(&tmp);
+                    return out.trim().to_string();
                 }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
+                Err(_) => break,
             }
-            // curl завис / зависла сеть — убиваем, это не GUI-процесс.
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = fs::remove_file(&tmp);
         }
+        // curl завис / зависла сеть — убиваем, это не GUI-процесс.
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = fs::remove_file(&tmp);
     }
     String::new()
 }
@@ -295,7 +294,7 @@ pub(crate) fn spark_send_hotkey(keys: impl AsRef<str>) -> String {
             )
         };
         spark_out("osascript", &["-e", &script]);
-        return "ok".to_string();
+        "ok".to_string()
     }
     #[cfg(target_os = "windows")]
     {
@@ -343,7 +342,7 @@ pub(crate) fn spark_type_text(text: impl AsRef<str>) -> String {
                 &format!("tell application \"System Events\" to keystroke \"{t}\""),
             ],
         );
-        return "ok".to_string();
+        "ok".to_string()
     }
     #[cfg(target_os = "windows")]
     {
@@ -393,7 +392,7 @@ pub(crate) fn spark_mouse_scroll(direction: impl AsRef<str>, amount: i64) -> Str
     #[cfg(target_os = "macos")]
     {
         let _ = (direction, amount);
-        return "прокрутка на macOS — жесты трекпада".to_string();
+        "прокрутка на macOS — жесты трекпада".to_string()
     }
     #[cfg(target_os = "windows")]
     {
@@ -430,7 +429,7 @@ pub(crate) fn spark_mouse_action(kind: &str, x: i64, y: i64) -> String {
             _ => format!("c:{x},{y}"),
         };
         spark_out("cliclick", &[&arg]);
-        return "ok".to_string();
+        "ok".to_string()
     }
     #[cfg(target_os = "windows")]
     {
@@ -576,7 +575,7 @@ pub(crate) fn spark_window_focus(name: impl AsRef<str>) -> String {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = name;
-        return "фокус окон поддержан пока на Linux".to_string();
+        "фокус окон поддержан пока на Linux".to_string()
     }
 }
 /// Закрыть окно: spark_window_close("firefox").
@@ -601,7 +600,7 @@ pub(crate) fn spark_window_close(name: impl AsRef<str>) -> String {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = name;
-        return "поддержано пока на Linux".to_string();
+        "поддержано пока на Linux".to_string()
     }
 }
 /// Свернуть окно: spark_window_minimize("zed").
@@ -628,7 +627,7 @@ pub(crate) fn spark_window_minimize(name: impl AsRef<str>) -> String {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = name;
-        return "поддержано пока на Linux".to_string();
+        "поддержано пока на Linux".to_string()
     }
 }
 /// Развернуть окно: spark_window_maximize("zed").
@@ -655,7 +654,7 @@ pub(crate) fn spark_window_maximize(name: impl AsRef<str>) -> String {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = name;
-        return "поддержано пока на Linux".to_string();
+        "поддержано пока на Linux".to_string()
     }
 }
 /// Перенести окно на стол: spark_window_move_desktop("zed", 3).
@@ -682,7 +681,7 @@ pub(crate) fn spark_window_move_desktop(name: impl AsRef<str>, desktop: i64) -> 
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (name, desktop);
-        return "поддержано пока на Linux".to_string();
+        "поддержано пока на Linux".to_string()
     }
 }
 /// Переключиться на стол: spark_desktop_switch(3).
@@ -699,7 +698,7 @@ pub(crate) fn spark_desktop_switch(n: i64) -> String {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = n;
-        return "поддержано пока на Linux".to_string();
+        "поддержано пока на Linux".to_string()
     }
 }
 /// Следующий стол: spark_desktop_next().
@@ -715,7 +714,7 @@ pub(crate) fn spark_desktop_next() -> String {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        return "поддержано пока на Linux".to_string();
+        "поддержано пока на Linux".to_string()
     }
 }
 /// Предыдущий стол: spark_desktop_prev().
@@ -742,7 +741,7 @@ pub(crate) fn spark_desktop_prev() -> String {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        return "поддержано пока на Linux".to_string();
+        "поддержано пока на Linux".to_string()
     }
 }
 
@@ -766,7 +765,7 @@ pub(crate) fn spark_volume_set(percent: i64) -> String {
             "osascript",
             &["-e", &format!("set volume output volume {p}")],
         );
-        return "ok".to_string();
+        "ok".to_string()
     }
     #[cfg(target_os = "windows")]
     {
@@ -815,7 +814,7 @@ pub(crate) fn spark_volume_mute() -> String {
                 "set volume output muted (not (output muted of (get volume settings)))",
             ],
         );
-        return "ok".to_string();
+        "ok".to_string()
     }
     #[cfg(target_os = "windows")]
     {
@@ -836,7 +835,7 @@ pub(crate) fn spark_brightness_set(percent: i64) -> String {
     }
     #[cfg(target_os = "macos")]
     {
-        return "яркость на macOS — клавишами".to_string();
+        "яркость на macOS — клавишами".to_string()
     }
     #[cfg(target_os = "windows")]
     {
@@ -856,7 +855,7 @@ pub(crate) fn spark_screenshot(path: impl AsRef<str>) -> String {
     #[cfg(target_os = "macos")]
     {
         spark_out("screencapture", &["-x", path.as_ref()]);
-        return "ok".to_string();
+        "ok".to_string()
     }
     #[cfg(target_os = "windows")]
     {
@@ -874,7 +873,7 @@ pub(crate) fn spark_clip_set(text: impl AsRef<str>) -> String {
     #[cfg(target_os = "macos")]
     {
         spark_out("pbcopy", &[text.as_ref()]);
-        return "ok".to_string();
+        "ok".to_string()
     }
     #[cfg(target_os = "windows")]
     {
@@ -928,7 +927,7 @@ pub(crate) fn spark_app_open(name: impl AsRef<str>) -> String {
     #[cfg(target_os = "macos")]
     {
         spark_out("open", &["-a", name.as_ref()]);
-        return "ok".to_string();
+        "ok".to_string()
     }
     #[cfg(target_os = "windows")]
     {
@@ -953,7 +952,7 @@ pub(crate) fn spark_app_quit(name: impl AsRef<str>) -> String {
                 &format!("tell application \"{n}\" to quit", n = name.as_ref()),
             ],
         );
-        return "ok".to_string();
+        "ok".to_string()
     }
     #[cfg(target_os = "windows")]
     {

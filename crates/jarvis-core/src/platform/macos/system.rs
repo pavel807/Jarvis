@@ -26,11 +26,20 @@ pub fn get_volume() -> Option<u8> {
         .map(|v| v.round().clamp(0.0, 100.0) as u8)
 }
 
+// Finder-launched applications may not inherit the user's shell PATH.
+fn utility(name: &str) -> Option<std::path::PathBuf> {
+    ["/opt/homebrew/bin", "/usr/local/bin"]
+        .into_iter()
+        .map(|dir| std::path::Path::new(dir).join(name))
+        .find(|p| p.is_file())
+        .or_else(|| crate::platform::command_exists(name).then(|| name.into()))
+}
 pub fn set_brightness(percent: u8) -> bool {
     let v = (percent as f32 / 100.0).clamp(0.0, 1.0);
-    // Утилита brightness из Homebrew — единственный скриптуемый путь
-    // к яркости дисплея на macOS.
-    Command::new("brightness")
+    let Some(program) = utility("brightness") else {
+        return false;
+    };
+    Command::new(program)
         .arg(format!("{v}"))
         .status()
         .map(|s| s.success())
@@ -266,13 +275,10 @@ pub fn wifi_enabled() -> Option<bool> {
 /// Управление питанием Bluetooth живёт в утилите blueutil из Homebrew:
 /// brew install blueutil. Без неё честно говорим, что установить.
 pub fn set_bluetooth(enabled: bool) -> Result<String, String> {
-    if !crate::platform::command_exists("blueutil") {
-        return Err(
-            "Для управления Bluetooth нужна утилита blueutil: brew install blueutil".to_string(),
-        );
-    }
+    let program = utility("blueutil")
+        .ok_or("Для управления Bluetooth нужна утилита blueutil из Homebrew.")?;
     let power = if enabled { "1" } else { "0" };
-    let out = Command::new("blueutil")
+    let out = Command::new(program)
         .args(["--power", power])
         .output()
         .map_err(|e| e.to_string())?;
@@ -289,10 +295,10 @@ pub fn set_bluetooth(enabled: bool) -> Result<String, String> {
 
 /// Включён ли Bluetooth сейчас — постусловие set_bluetooth.
 pub fn bluetooth_enabled() -> Option<bool> {
-    if !crate::platform::command_exists("blueutil") {
-        return None;
-    }
-    let out = Command::new("blueutil").args(["--power"]).output().ok()?;
+    let out = Command::new(utility("blueutil")?)
+        .args(["--power"])
+        .output()
+        .ok()?;
     match String::from_utf8_lossy(&out.stdout).trim() {
         "1" => Some(true),
         "0" => Some(false),
@@ -384,8 +390,11 @@ pub fn screenshot() -> Option<String> {
 }
 pub(crate) fn capture_screen(path: String, primary: bool) -> Option<String> {
     let mut capture = Command::new("screencapture");
-    if primary { capture.arg("-m"); }
-    let ok = capture.args(["-x", &path])
+    if primary {
+        capture.arg("-m");
+    }
+    let ok = capture
+        .args(["-x", &path])
         .status()
         .map(|s| s.success())
         .unwrap_or(false);

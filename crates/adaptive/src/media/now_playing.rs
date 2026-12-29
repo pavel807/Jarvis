@@ -5,7 +5,7 @@ use super::{
     routing::{self, Output, Selection},
     spectrum::{BANDS, Meter, Spectrum},
 };
-use crate::{island::animations::Crossfade, theme::ThemeColors};
+use crate::{animations::Crossfade, bridge::Transport, theme::ThemeColors};
 #[cfg(target_os = "windows")]
 use island_macos::remote::SystemStream;
 #[cfg(target_os = "macos")]
@@ -30,6 +30,13 @@ enum Command {
     Seek(f64),
 }
 
+pub enum Scrub {
+    Begin(Option<f32>),
+    Drag(Option<f32>),
+    Finish(Option<f32>),
+    Cancel,
+}
+
 pub struct MediaState {
     stream: Arc<SystemStream>,
     commands: mpsc::Sender<Command>,
@@ -45,9 +52,9 @@ pub struct MediaState {
     album: Option<String>,
     playback: Playback,
     sleep: SleepTimer,
-    pub preview: Option<f32>,
+    preview: Option<f32>,
     sampled_at: Instant,
-    pub artwork: Crossfade<Option<Artwork>>,
+    artwork: Crossfade<Option<Artwork>>,
     processor: Processor,
     cover_key: Option<(u32, u32, u64)>,
     fallback: Option<color::Colors>,
@@ -78,47 +85,53 @@ impl MediaState {
         });
         let (commands, rx) = mpsc::channel();
         let remote = stream.clone();
-        std::thread::Builder::new().name("Jarvis Island".into()).spawn(move || {
-            for cmd in rx {
-                match cmd {
-                    Command::Play => {
-                        remote.play();
+        std::thread::Builder::new()
+            .name("Jarvis Island".into())
+            .spawn(move || {
+                for cmd in rx {
+                    match cmd {
+                        Command::Play => {
+                            remote.play();
+                        }
+                        Command::Pause => {
+                            remote.pause();
+                        }
+                        Command::Toggle => {
+                            remote.toggle();
+                        }
+                        Command::Previous => {
+                            remote.previous();
+                        }
+                        Command::Next => {
+                            remote.next();
+                        }
+                        Command::Seek(pos) => remote.set_elapsed_time(pos),
                     }
-                    Command::Pause => {
-                        remote.pause();
-                    }
-                    Command::Toggle => {
-                        remote.toggle();
-                    }
-                    Command::Previous => {
-                        remote.previous();
-                    }
-                    Command::Next => {
-                        remote.next();
-                    }
-                    Command::Seek(pos) => remote.set_elapsed_time(pos),
                 }
-            }
-        }).expect("Jarvis Island worker");
+            })
+            .expect("Jarvis Island worker");
         // HAL discovery does not record audio. Two matching samples avoid
         // switching sources for a single notification sound.
         let detected = Arc::new(Mutex::new(Vec::new()));
         let shared = detected.clone();
-        std::thread::Builder::new().name("Jarvis Player".into()).spawn(move || {
-            let mut last = Vec::new();
-            while !tx.is_closed() {
-                let found = island_macos::outputs();
-                if found == last {
-                    let mut visible = shared.lock().unwrap_or_else(|e| e.into_inner());
-                    if *visible != found {
-                        *visible = found.clone();
-                        let _ = tx.try_send(());
+        std::thread::Builder::new()
+            .name("Jarvis Player".into())
+            .spawn(move || {
+                let mut last = Vec::new();
+                while !tx.is_closed() {
+                    let found = island_macos::outputs();
+                    if found == last {
+                        let mut visible = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        if *visible != found {
+                            *visible = found.clone();
+                            let _ = tx.try_send(());
+                        }
                     }
+                    last = found;
+                    std::thread::sleep(Duration::from_millis(450));
                 }
-                last = found;
-                std::thread::sleep(Duration::from_millis(450));
-            }
-        }).expect("Jarvis Player worker");
+            })
+            .expect("Jarvis Player worker");
         (
             Self {
                 stream,
@@ -327,7 +340,18 @@ impl MediaState {
             }
         }
     }
-    pub fn skip(&self, seconds: f64) {
+    pub fn transport(&self, action: Transport) {
+        match action {
+            Transport::Play => self.play(),
+            Transport::Pause => self.pause(),
+            Transport::Skip(delta) => self.skip(f64::from(delta)),
+            Transport::Toggle => self.toggle(),
+            Transport::Next => self.next(),
+            Transport::Previous => self.previous(),
+        }
+    }
+
+    fn skip(&self, seconds: f64) {
         if self.has_info()
             && let Some(pos) = shifted(self.elapsed(), seconds, self.duration())
         {
@@ -437,10 +461,10 @@ impl MediaState {
             self.note("Не удалось отключить звук".into());
         }
     }
-    pub fn play(&self) {
+    fn play(&self) {
         let _ = self.commands.send(Command::Play);
     }
-    pub fn pause(&self) {
+    fn pause(&self) {
         let _ = self.commands.send(Command::Pause);
     }
     fn note(&mut self, text: String) {
@@ -473,6 +497,39 @@ impl MediaState {
     pub fn update_bands(&mut self) -> bool {
         self.spectrum.as_mut().is_some_and(Spectrum::update)
     }
+    pub fn art_layers(&self) -> (Option<&Artwork>, Option<&Artwork>, f32) {
+        let (old, new, mix) = self.artwork.layers(Option::as_ref);
+        (old.flatten(), new, mix)
+    }
+
+    pub fn cover_image(&self) -> Option<Arc<gpui_kit::Image>> {
+        self.art_layers().1.map(|art| art.cover.clone())
+    }
+
+    pub fn animate_artwork(&mut self, now: Instant, reduce: bool) -> bool {
+        self.artwork.frame(now, reduce)
+    }
+
+    pub fn preview(&self) -> Option<f32> {
+        self.preview
+    }
+
+    pub fn scrub(&mut self, action: Scrub) -> bool {
+        match action {
+            Scrub::Begin(value) => self.preview = value,
+            Scrub::Drag(value) if self.preview.is_some() => self.preview = value,
+            Scrub::Finish(value) => {
+                let Some(last) = self.preview.take() else {
+                    return false;
+                };
+                self.seek(value.unwrap_or(last));
+            }
+            Scrub::Cancel => return self.preview.take().is_some(),
+            Scrub::Drag(_) => return false,
+        }
+        true
+    }
+
     pub fn animate_bands(&mut self, now: Instant, reduce: bool) -> bool {
         let target = self
             .spectrum
@@ -485,7 +542,7 @@ impl MediaState {
         self.meter.levels
     }
     pub fn theme(&self, mut theme: ThemeColors) -> ThemeColors {
-        let colors = self.artwork.current.as_ref().and_then(|a| a.colors);
+        let colors = self.art_layers().1.and_then(|a| a.colors);
         // Prefer track-specific colors over a generic player icon.
         let resolved = if self.cover_key.is_some() {
             colors.or(self.fallback)
@@ -551,22 +608,22 @@ impl MediaState {
         }));
         true
     }
-    pub fn toggle(&self) {
+    fn toggle(&self) {
         if self.has_info() {
             let _ = self.commands.send(Command::Toggle);
         }
     }
-    pub fn next(&self) {
+    fn next(&self) {
         if self.has_info() {
             let _ = self.commands.send(Command::Next);
         }
     }
-    pub fn previous(&self) {
+    fn previous(&self) {
         if self.has_info() {
             let _ = self.commands.send(Command::Previous);
         }
     }
-    pub fn seek(&self, fraction: f32) {
+    fn seek(&self, fraction: f32) {
         if self.has_info() && self.duration() > 0.0 && fraction.is_finite() {
             let _ = self.commands.send(Command::Seek(
                 self.duration() * fraction.clamp(0.0, 1.0) as f64,

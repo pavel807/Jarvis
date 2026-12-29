@@ -20,10 +20,14 @@
 //! в собственном потоке-воркере, а аудио-цикл движка никогда не блокируется
 //! вычислениями. Пайплайн загружается один раз и обслуживает оба запроса.
 
+#[path = "focus.rs"]
+mod focus;
 use crate::audio::tts;
 use crate::store::events::{EventTx, JarvisEvent};
 use crate::voice::wake;
 use anyhow::{Context as _, Result};
+pub(crate) use focus::check_command;
+pub use focus::check_focus;
 use speakrs::{ExecutionMode, OwnedDiarizationPipeline};
 use std::path::Path;
 use std::sync::Arc;
@@ -53,21 +57,40 @@ pub enum Verdict {
     Owner,
     /// Чужой — фраза отбрасывается.
     Stranger,
-    /// Профиля нет (образцы не записаны): фильтр не активен. Фраза проходит,
-    /// движок один раз за сессию сообщает пользователю о нерабочем фильтре.
+    /// Нет образцов владельца — команда не подтверждена.
     NoProfile,
     /// Проверить не удалось: при включённом фильтре фраза не проходит
     /// (fail-closed), движок просит повторить.
     Unverified(&'static str),
     /// Проверять нечем: пайплайн не загрузился (нет модели, нет прав).
-    /// Фраза ПРОХОДИТ — иначе ассистент становится глухим навсегда и
-    /// выйти из этого состояния можно только выключив фильтр в настройках.
-    /// Движок один раз за сессию сообщает, что фильтр не работает.
     Unavailable(&'static str),
+}
+
+/// Only activation and explicit push-to-talk can establish a reference.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FocusPurpose {
+    Activation,
+    Command,
+    PushToTalk,
 }
 
 /// Запрос к воркеру speakrs.
 pub enum SpeakerQuery {
+    ResetFocus,
+    HoldFocus,
+    Focus {
+        samples: Vec<f32>,
+        threshold: f32,
+        require_owner: bool,
+        purpose: FocusPurpose,
+        reply: SyncSender<Verdict>,
+        started: std::time::Instant,
+    },
+    ProbeFocus {
+        id: u64,
+        samples: Vec<f32>,
+        threshold: f32,
+    },
     /// Пересобрать профиль из образцов владельца.
     Rebuild,
     /// Верифицировать сегмент; f32-порог косинусного сходства. `id` —
@@ -90,40 +113,28 @@ pub enum SpeakerReply {
 pub struct SpeakerGate {
     pipeline: OwnedDiarizationPipeline,
     /// Усреднённый нормализованный эмбеддинг владельца.
-    profile: Option<Vec<f32>>,
+    profile: Option<std::sync::Arc<[f32]>>,
     /// Сколько образцов использовано в профиле (для логов).
     profile_records: usize,
 }
 
 impl SpeakerGate {
-    /// Загрузка пайплайна. Предпочтение — CPU: вся наша нагрузка после
-    /// оконной верификации — короткие 3-с прогоны, а замер
-    /// (`examples/speaker_bench.rs`) на этой длине даёт CPU ~98 мс против
-    /// CoreML ~229 мс (диспетч-оверхед CoreML на коротком входе, тот же
-    /// эффект, что у GigaAM). CoreML остаётся запасным.
+    /// Jarvis Voice ships native CPU weights. Never fetch a second snapshot implicitly.
     pub fn load(events: &crate::store::events::EventTx) -> Option<Self> {
-        // Обе фичи (cpu/coreml) включены для macOS в Cargo.toml; остальные ОС
-        // компилируют чистый CPU-путь и не тянут Apple-фреймворки.
-        #[cfg(target_os = "macos")]
-        let modes: &[(&str, ExecutionMode)] = &[
-            ("CPU", ExecutionMode::Cpu),
-            ("CoreML", ExecutionMode::CoreMl),
-        ];
-        #[cfg(not(target_os = "macos"))]
-        let modes: &[(&str, ExecutionMode)] = &[("CPU", ExecutionMode::Cpu)];
-        for &(label, mode) in modes {
-            match OwnedDiarizationPipeline::from_pretrained(mode) {
-                Ok(pipeline) => {
-                    println!("🎙️ speakrs: фильтр говорящего загружен ({label})");
-                    return Some(Self {
-                        pipeline,
-                        profile: None,
-                        profile_records: 0,
-                    });
-                }
-                Err(e) => {
-                    println!("🎙️ speakrs: {label} недоступен: {e}");
-                }
+        let dir = crate::paths::models_dir().join("speakrs");
+        let label = "CPU";
+        let pipeline = OwnedDiarizationPipeline::from_dir(dir, ExecutionMode::Cpu);
+        match pipeline {
+            Ok(pipeline) => {
+                println!("🎙️ speakrs: фильтр говорящего загружен ({label})");
+                return Some(Self {
+                    pipeline,
+                    profile: None,
+                    profile_records: 0,
+                });
+            }
+            Err(e) => {
+                println!("🎙️ speakrs: {label} недоступен: {e}");
             }
         }
         let _ = events.send(JarvisEvent::Log {
@@ -162,7 +173,8 @@ impl SpeakerGate {
 
         if records.is_empty() {
             let _ = events.send(JarvisEvent::Log {
-                message: "Профиль голоса: образцов владельца нет — фильтр пропускает всё".into(),
+                message: "Профиль голоса: образцов владельца нет — голосовые команды недоступны"
+                    .into(),
             });
             return 0;
         }
@@ -202,11 +214,11 @@ impl SpeakerGate {
             // Каждое окно — изолированный запуск пайплайна одной длины.
             let mut record_windows = 0usize;
             for window in windows_of(voiced) {
-                if let Some(mean) = self.segment_embedding(&window) {
-                    if mean.iter().all(|v| v.is_finite()) {
-                        vectors.push(mean);
-                        record_windows += 1;
-                    }
+                if let Some(mean) = self.segment_embedding(&window)
+                    && mean.iter().all(|v| v.is_finite())
+                {
+                    vectors.push(mean);
+                    record_windows += 1;
                 }
             }
             if record_windows > 0 {
@@ -235,7 +247,7 @@ impl SpeakerGate {
             });
             return 0;
         }
-        self.profile = Some(profile);
+        self.profile = Some(profile.into());
         self.profile_records = used_records;
         self.save_profile_cache(&fingerprint, &vectors);
         let _ = events.send(JarvisEvent::Log {
@@ -252,56 +264,17 @@ impl SpeakerGate {
     /// [`Verdict::Stranger`] — чужой, [`Verdict::Unverified`] — проверить
     /// не удалось (fail-closed), [`Verdict::NoProfile`] — профиля нет.
     ///
-    /// Фраза режется на канонические окна [`WINDOW_SECS`] — те же, из которых
-    /// собран профиль; вердикт — лучшее сходство окна (короткая фраза даёт
-    /// одно окно, и оно само по себе показательно).
+    /// Каждое окно должно совпасть с профилем, в том числе конец длинной фразы.
     pub fn verify(&mut self, samples: &[f32], threshold: f32) -> Verdict {
         let Some(profile) = self.profile.clone() else {
             return Verdict::NoProfile;
         };
-        if samples.len() < (MIN_SEGMENT_SECS * TARGET_RATE as f32) as usize {
-            return Verdict::Unverified("сегмент короче порога верификации");
-        }
-        let voiced = trim_silence(samples, TARGET_RATE);
-        let mut best: Option<f32> = None;
-        let mut usable_windows = 0usize;
-        for window in windows_of(voiced) {
-            let Some(mean) = self.segment_embedding(&window) else {
-                continue;
-            };
-            let normalized = normalize(&mean);
-            if !normalized.iter().all(|v| v.is_finite()) {
-                continue;
-            }
-            usable_windows += 1;
-            let cosine = dot(&profile, &normalized);
-            if best.is_none_or(|b| cosine > b) {
-                best = Some(cosine);
-            }
-        }
-        let Some(cosine) = best else {
-            // Ни одно окно не дало сравнимого эмбеддинга — не «чужой», а
-            // честная невозможность сравнить.
-            return Verdict::Unverified("ни одно окно не дало эмбеддинга");
-        };
-        // Сходство в лог: без числа «Посторонний голос» не отличить битый
-        // профиль от чуть-чуть не дотянувшего до порога.
-        println!(
-            "🎙️ Сходство голоса: {:.3} (порог {:.2}, окон {}) — {}",
-            cosine,
+        focus::Focus::owner(profile).verify(
+            |frame| self.segment_embedding(frame),
+            samples,
             threshold,
-            usable_windows,
-            if cosine >= threshold {
-                "владелец"
-            } else {
-                "чужой"
-            }
-        );
-        if cosine >= threshold {
-            Verdict::Owner
-        } else {
-            Verdict::Stranger
-        }
+            false,
+        )
     }
 
     /// Усреднённый эмбеддинг сегмента через пайплайн speakrs.
@@ -319,43 +292,31 @@ impl SpeakerGate {
         // среднее NaN, а NaN-сходство означало «чужой» для ЛЮБОГО голоса,
         // включая владельца.
         let embeddings = &result.embeddings;
-        let mut pool: Vec<f32> = Vec::new();
-        let mut dim = 0usize;
-        let mut bad_frames = 0usize;
+        // Accumulate in one embedding-sized buffer instead of retaining every frame.
+        let mut mean = Vec::new();
+        let mut count = 0.0_f32;
         for chunk in embeddings.rows() {
             for frame in chunk.rows() {
-                if dim == 0 {
-                    dim = frame.len();
+                if frame.is_empty() || !frame.iter().all(|v| v.is_finite()) {
+                    continue;
                 }
-                if frame.len() == dim {
-                    if frame.iter().all(|v| v.is_finite()) {
-                        pool.extend(frame.iter().copied());
-                    } else {
-                        bad_frames += 1;
-                    }
+                if mean.is_empty() {
+                    mean.resize(frame.len(), 0.0);
                 }
+                if frame.len() != mean.len() {
+                    return None;
+                }
+                for (sum, value) in mean.iter_mut().zip(frame.iter()) {
+                    *sum += value;
+                }
+                count += 1.0;
             }
         }
-        if bad_frames > 4 {
-            // 1–2 битых фрейма на окно — норма (паддинг/граница окна); шум
-            // в лог не пишем, аномалии видны.
-            eprintln!(
-                "🎙️ speakrs: {} нечисловых фреймов эмбеддинга отброшено",
-                bad_frames
-            );
-        }
-        if pool.is_empty() || dim == 0 {
+        if mean.is_empty() {
             return None;
         }
-        let count = pool.len() / dim;
-        let mut mean = vec![0.0f32; dim];
-        for chunk in pool.chunks(dim) {
-            for (m, v) in mean.iter_mut().zip(chunk) {
-                *m += v;
-            }
-        }
-        for m in &mut mean {
-            *m /= count as f32;
+        for x in &mut mean {
+            *x /= count;
         }
         Some(mean)
     }
@@ -381,15 +342,98 @@ pub fn spawn_speaker_worker(
     let (out_tx, out_rx) = std::sync::mpsc::channel::<SpeakerReply>();
 
     std::thread::spawn(move || {
-        // gate может отсутствовать (пайплайн не загрузился): верификация
-        // невозможна. Раньше это был fail-closed, и ассистент становился
-        // глухим навсегда: любая фраза отклонялась, а выйти из этого можно
-        // было только выключив фильтр в настройках. Теперь фильтр просто
-        // не работает (fail-open) — фразы проходят, движок один раз
-        // сообщает об этом.
         let mut gate = gate;
-        while let Ok(query) = rx.recv() {
+        let mut focus = focus::Focus::default();
+        loop {
+            use std::sync::mpsc::RecvTimeoutError;
+            let query = match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(query) => query,
+                Err(RecvTimeoutError::Timeout) => {
+                    focus.expire(std::time::Instant::now());
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            if matches!(query, SpeakerQuery::Focus { .. }) && gate.is_none() {
+                gate = SpeakerGate::load(&dummy_events());
+            }
             let answer = match (&mut gate, query) {
+                (_, SpeakerQuery::HoldFocus) => {
+                    focus.hold(std::time::Instant::now());
+                    continue;
+                }
+                (_, SpeakerQuery::ResetFocus) => {
+                    focus = focus::Focus::default();
+                    continue;
+                }
+                (
+                    maybe,
+                    SpeakerQuery::Focus {
+                        samples,
+                        threshold,
+                        require_owner,
+                        purpose,
+                        reply,
+                        started,
+                    },
+                ) => {
+                    if focus::timed_out(started) {
+                        continue;
+                    }
+                    let mut candidate = focus.clone();
+                    let enroll = purpose != FocusPurpose::Command;
+                    let verdict = match maybe {
+                        None => Verdict::Unavailable("модель speakrs не загружена"),
+                        Some(g) if require_owner => {
+                            if invalidate.swap(false, Ordering::SeqCst) || !g.has_profile() {
+                                g.rebuild_profile(&dummy_events());
+                            }
+                            match g.profile.clone() {
+                                Some(profile) => candidate.verify_voice(
+                                    |frame| g.segment_embedding(frame),
+                                    &samples,
+                                    threshold,
+                                    enroll,
+                                    purpose,
+                                    Some(&profile),
+                                ),
+                                None => Verdict::NoProfile,
+                            }
+                        }
+                        Some(g) => candidate.verify_voice(
+                            |frame| g.segment_embedding(frame),
+                            &samples,
+                            threshold,
+                            enroll,
+                            purpose,
+                            None,
+                        ),
+                    };
+                    let enroll = enroll && verdict == Verdict::Owner;
+                    if !focus::timed_out(started) && reply.send(verdict).is_ok() && enroll {
+                        focus = candidate;
+                    }
+                    continue;
+                }
+                (
+                    maybe,
+                    SpeakerQuery::ProbeFocus {
+                        id,
+                        samples,
+                        threshold,
+                    },
+                ) => {
+                    let verdict = match maybe {
+                        Some(g) => focus.verify(
+                            |frame| g.segment_embedding(frame),
+                            &samples,
+                            threshold,
+                            false,
+                        ),
+                        None => Verdict::NoProfile,
+                    };
+                    SpeakerReply::Verified { id, verdict }
+                }
                 (None, SpeakerQuery::Rebuild) => SpeakerReply::Verified {
                     id: 0,
                     verdict: Verdict::Unavailable("пайплайн проверки голоса не загрузился"),
@@ -496,7 +540,7 @@ fn mean_of(vectors: &[Vec<f32>]) -> Vec<f32> {
 fn normalize(v: &[f32]) -> Vec<f32> {
     // Нечисловые компоненты зануляются: NaN-норма проходила сравнение
     // `norm < 1e-9` как false и делила вектор на NaN.
-    let clean: Vec<f32> = v
+    let mut clean: Vec<f32> = v
         .iter()
         .map(|x| if x.is_finite() { *x } else { 0.0 })
         .collect();
@@ -504,7 +548,10 @@ fn normalize(v: &[f32]) -> Vec<f32> {
     if !norm.is_finite() || norm < 1e-9 {
         return clean;
     }
-    clean.iter().map(|x| x / norm).collect()
+    for x in &mut clean {
+        *x /= norm;
+    }
+    clean
 }
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {
@@ -579,7 +626,7 @@ impl SpeakerGate {
         if !profile.iter().all(|v| v.is_finite()) {
             return false;
         }
-        self.profile = Some(profile);
+        self.profile = Some(profile.into());
         self.profile_records = cache.records;
         true
     }
@@ -611,26 +658,22 @@ impl SpeakerGate {
 /// хвост включается, если он не короче половины окна; всё добивается
 /// нулями до [`WINDOW_SAMPLES`] — длина каждого прогона пайплайна
 /// одинаковая, иначе эмбеддинги несравнимы.
-fn windows_of(voiced: &[f32]) -> Vec<Vec<f32>> {
-    let min_tail = WINDOW_SAMPLES / 2;
-    if voiced.len() <= WINDOW_SAMPLES {
-        let mut only = voiced.to_vec();
-        only.resize(WINDOW_SAMPLES, 0.0);
-        return vec![only];
-    }
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    while start + WINDOW_SAMPLES <= voiced.len() {
-        out.push(voiced[start..start + WINDOW_SAMPLES].to_vec());
-        start += WINDOW_SAMPLES;
-    }
-    let tail = voiced.len() - start;
-    if tail >= min_tail {
-        let mut last = voiced[start..].to_vec();
-        last.resize(WINDOW_SAMPLES, 0.0);
-        out.push(last);
-    }
-    out
+fn windows_of(voiced: &[f32]) -> impl Iterator<Item = std::borrow::Cow<'_, [f32]>> {
+    use std::borrow::Cow;
+    voiced
+        .chunks(WINDOW_SAMPLES)
+        .enumerate()
+        .filter_map(|(i, frame)| {
+            if frame.len() == WINDOW_SAMPLES {
+                return Some(Cow::Borrowed(frame));
+            }
+            if i != 0 && frame.len() < WINDOW_SAMPLES / 2 {
+                return None;
+            }
+            let mut padded = frame.to_vec();
+            padded.resize(WINDOW_SAMPLES, 0.0);
+            Some(Cow::Owned(padded))
+        })
 }
 
 /// Запас по краям после обрезки тишины, секунд.
@@ -811,7 +854,7 @@ mod tests {
         // Короткая фраза: одно окно канонической длины (добивка нулями) —
         // домен сравнения единый с профилем.
         let voiced = vec![0.5f32; TARGET_RATE / 2]; // 0.5 с
-        let windows = windows_of(&voiced);
+        let windows: Vec<_> = windows_of(&voiced).collect();
         assert_eq!(windows.len(), 1);
         assert_eq!(windows[0].len(), WINDOW_SAMPLES);
         assert_eq!(windows[0][0], 0.5);
@@ -822,13 +865,13 @@ mod tests {
     fn windows_of_splits_long_input_and_keeps_big_tail() {
         // 7 с: два полных окна + хвост 1 с (< половины окна) отбрасывается.
         let seven = vec![0.1f32; TARGET_RATE * 7];
-        let windows = windows_of(&seven);
+        let windows: Vec<_> = windows_of(&seven).collect();
         assert_eq!(windows.len(), 2);
         assert!(windows.iter().all(|w| w.len() == WINDOW_SAMPLES));
 
         // Хвост ≥ половины окна включается с добивкой (4.5 с = 3 с + 1.5 с).
         let four_and_half = vec![0.1f32; TARGET_RATE * 4 + TARGET_RATE / 2];
-        let windows = windows_of(&four_and_half);
+        let windows: Vec<_> = windows_of(&four_and_half).collect();
         assert_eq!(windows.len(), 2);
         assert_eq!(windows[1].len(), WINDOW_SAMPLES);
         assert_eq!(windows[1][WINDOW_SAMPLES - 1], 0.0);

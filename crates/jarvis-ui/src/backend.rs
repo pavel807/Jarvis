@@ -5,7 +5,6 @@
 //! действия, которые экраны вызывают по нажатию.
 
 use crate::activity::{self, ActivityEntry};
-use crate::ptt::PttState;
 use jarvis_core::commands::CommandsConfig;
 use jarvis_core::engine::{EngineHandles, run_engine};
 use jarvis_core::events::{JarvisEvent, TimerKind};
@@ -29,6 +28,8 @@ pub type SettingsHandle = Arc<RwLock<Settings>>;
 /// Доступ к списку команд.
 pub type CommandsHandle = Arc<RwLock<CommandsConfig>>;
 
+type SpeakerSender = std::sync::mpsc::SyncSender<jarvis_core::speaker::SpeakerQuery>;
+
 /// Общее состояние движка и интерфейса.
 pub struct Shared {
     commands: CommandsHandle,
@@ -44,6 +45,7 @@ pub struct Shared {
     chat_history: Arc<Mutex<Vec<ChatTurn>>>,
     engine_running: Arc<AtomicBool>,
     speaker_invalidate: Arc<AtomicBool>,
+    speaker_tx: std::sync::OnceLock<SpeakerSender>,
     audio_tx: Sender<AudioMessage>,
     events_tx: Sender<JarvisEvent>,
     events_rx: Mutex<Receiver<JarvisEvent>>,
@@ -83,6 +85,7 @@ impl Shared {
             chat_history: Arc::new(Mutex::new(Vec::new())),
             engine_running: Arc::new(AtomicBool::new(false)),
             speaker_invalidate: Arc::new(AtomicBool::new(false)),
+            speaker_tx: std::sync::OnceLock::new(),
             audio_tx,
             events_tx,
             events_rx: Mutex::new(events_rx),
@@ -109,16 +112,51 @@ impl Shared {
         self.engine_running.load(Ordering::SeqCst)
     }
 
-    pub fn set_engine_running(&self, running: bool) {
-        self.engine_running.store(running, Ordering::SeqCst);
+    fn engine_failed(&self, message: String) {
+        self.engine_running.store(false, Ordering::SeqCst);
+        self.send_event(JarvisEvent::Error { message });
+    }
+
+    fn run_voice_loop(&self, model: Stt, handles: EngineHandles) {
+        self.engine_running.store(true, Ordering::SeqCst);
+        if let Err(e) = run_engine(model, handles) {
+            eprintln!("❌ Движок остановился: {e:#}");
+            self.engine_failed(format!("Движок остановился: {e:#}"));
+        }
+    }
+
+    fn shutdown(&self) {
+        self.engine_running.store(false, Ordering::SeqCst);
+        self.stop_speech();
+    }
+
+    fn register_speaker(&self, sender: &SpeakerSender) -> Result<(), String> {
+        self.speaker_tx
+            .set(sender.clone())
+            .map_err(|_| "Проверка голоса уже запущена".into())
+    }
+
+    pub fn speaker_queries(&self) -> Result<SpeakerSender, String> {
+        self.speaker_tx
+            .get()
+            .cloned()
+            .ok_or_else(|| "Проверка голоса ещё не готова".into())
     }
 
     pub fn paused(&self) -> bool {
         self.paused.load(Ordering::SeqCst)
     }
 
-    pub fn set_paused(&self, paused: bool) {
-        self.paused.store(paused, Ordering::SeqCst);
+    pub fn resume(&self) {
+        self.paused.store(false, Ordering::SeqCst);
+    }
+
+    pub fn toggle_pause(&self) -> bool {
+        !self.paused.fetch_xor(true, Ordering::SeqCst)
+    }
+
+    pub fn speaking(&self) -> bool {
+        self.is_speaking.load(Ordering::SeqCst)
     }
 
     pub fn stop_audio(&self) {
@@ -284,7 +322,8 @@ pub enum UiMessage {
         seq: u64,
         result: Result<Vec<String>, String>,
     },
-    SettingsSaved(Result<UiSettings, String>),
+    VoiceChecked,
+    SettingsSaved(Result<Box<UiSettings>, String>),
     ActivityCleared,
     PluginsLoaded(Vec<PluginDto>),
 }
@@ -322,7 +361,7 @@ pub use jarvis_core::settings::UiSettings as SettingsDto;
 pub struct ModelCardDto {
     pub name: String,
     pub title: String,
-    /// "llm" | "asr" | "tts".
+    /// "llm".
     pub role: String,
     pub installed: bool,
     pub size_mb: u64,
@@ -389,6 +428,7 @@ pub struct PluginDto {
 }
 
 /// Разрешение системы.
+#[cfg(not(target_os = "macos"))]
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PermissionDto {
@@ -400,11 +440,10 @@ pub struct PermissionDto {
     pub settings_url: Option<String>,
 }
 
-/// Приложение целиком: общее состояние ядра, PTT и канал обновлений.
+/// Состояние ядра и канал обновлений интерфейса.
 pub struct Backend {
-    pub catalog_seq: std::sync::atomic::AtomicU64,
-    pub shared: Arc<Shared>,
-    pub ptt: Arc<PttState>,
+    catalog_seq: std::sync::atomic::AtomicU64,
+    shared: Arc<Shared>,
     tx: Sender<UiMessage>,
     rx: Mutex<Receiver<UiMessage>>,
 }
@@ -433,6 +472,7 @@ impl Backend {
         }));
 
         let shared_tts = Arc::new(jarvis_core::tts::SharedTtsState::new());
+        shared_tts.defer_speech();
         let tts_failed = Arc::new(AtomicBool::new(false));
         let is_speaking = Arc::new(AtomicBool::new(false));
         let stop_audio_flag = Arc::new(AtomicBool::new(false));
@@ -473,17 +513,64 @@ impl Backend {
 
         if std::env::var_os("JARVIS_NO_ENGINE").is_none() {
             eprintln!("[Jarvis] voice engine");
-            spawn_engine(&shared);
+            spawn_engine(&shared, tx.clone());
+        } else {
+            if tx.send(UiMessage::VoiceChecked).is_err() {
+                eprintln!("Интерфейс закрыт");
+            }
         }
 
         eprintln!("[Jarvis] backend ready");
         Self {
             shared,
             catalog_seq: Default::default(),
-            ptt: Arc::new(PttState::default()),
             tx,
             rx: Mutex::new(rx),
         }
+    }
+
+    pub fn speaking(&self) -> bool {
+        self.shared.speaking()
+    }
+    pub fn stop_speech(&self) {
+        self.shared.stop_speech();
+    }
+    pub fn cancel_llm(&self) {
+        self.shared.cancel_llm();
+    }
+    pub fn llm_reload(&self) {
+        self.shared.llm_reload();
+    }
+    pub fn resume(&self) {
+        self.shared.resume();
+    }
+    pub fn paused(&self) -> bool {
+        self.shared.paused()
+    }
+    pub fn toggle_pause(&self) -> bool {
+        self.shared.toggle_pause()
+    }
+
+    pub fn shared_handle(&self) -> Arc<Shared> {
+        Arc::clone(&self.shared)
+    }
+
+    pub fn is_current_catalog(&self, seq: u64) -> bool {
+        self.catalog_seq.load(Ordering::Relaxed) == seq
+    }
+
+    pub fn refresh_models(&self) {
+        let tx = self.sender();
+        let seq = self
+            .catalog_seq
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        std::thread::spawn(move || {
+            let _ = tx.send(UiMessage::ModelsLoaded {
+                seq,
+                models: models_status(),
+            });
+        });
     }
 
     pub fn sender(&self) -> Sender<UiMessage> {
@@ -537,7 +624,7 @@ pub fn read_status(shared: &Shared) -> StatusDto {
             .wake_word
             .clone(),
         mic_granted: mic,
-        push_to_talk: mic,
+        push_to_talk: mic && shared.tts_ready(),
     }
 }
 
@@ -580,7 +667,7 @@ pub fn spawn_pump(shared: Arc<Shared>, tx: Sender<UiMessage>) {
 }
 
 /// Запустить движок: микрофон, wake-слово, модели и голосовой цикл.
-pub fn spawn_engine(shared: &Arc<Shared>) {
+fn spawn_engine(shared: &Arc<Shared>, tx: Sender<UiMessage>) {
     let shared_engine = Arc::clone(shared);
 
     jarvis_core::commands::spawn_config_watcher(paths::commands_file(), shared_engine.commands());
@@ -606,6 +693,30 @@ pub fn spawn_engine(shared: &Arc<Shared>) {
                 shared_engine.replace_settings(s);
             }
 
+            paths::migrate_models();
+            jarvis_core::llm::spawn_llm_loader(&shared_engine.llm_state(), &shared_engine.events());
+            match jarvis_core::model_fetch::voice_verified() {
+                Ok(true) => {
+                    if let Err(message) = start_voice(&shared_engine) {
+                        shared_engine.engine_failed(message);
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    shared_engine.engine_failed(format!("Не удалось проверить Jarvis Voice: {e:#}"))
+                }
+            }
+            if tx.send(UiMessage::VoiceChecked).is_err() {
+                return;
+            }
+            // Installation publishes the engine and wakes this worker. No polling or auto-download.
+            let tts = shared_engine.tts_state();
+            let slot = tts.tts.lock().unwrap_or_else(|e| e.into_inner());
+            drop(
+                tts.condvar
+                    .wait_while(slot, |v| v.is_none())
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
             let settings_handle = shared_engine.settings();
             let speaker_filter_on = settings_handle
                 .read()
@@ -620,24 +731,14 @@ pub fn spawn_engine(shared: &Arc<Shared>) {
                 speaker_gate,
                 shared_engine.speaker_flag(),
             );
+            if let Err(message) = shared_engine.register_speaker(&speaker_tx) {
+                shared_engine.send_event(JarvisEvent::Error { message });
+                return;
+            }
             if speaker_filter_on {
                 let _ = speaker_tx.send(jarvis_core::speaker::SpeakerQuery::Rebuild);
             }
 
-            let tts_voice = {
-                let handle = shared_engine.settings();
-                let s = handle.read().unwrap_or_else(|e| e.into_inner());
-                s.apply();
-                s.tts_voice.clone()
-            };
-            jarvis_core::tts::spawn_tts_loader(
-                &shared_engine.tts_state(),
-                &shared_engine.tts_failed(),
-                &tts_voice,
-            );
-            jarvis_core::llm::spawn_llm_loader(&shared_engine.llm_state(), &shared_engine.events());
-
-            paths::migrate_models();
             let models_dir = paths::models_dir();
 
             let model = loop {
@@ -647,23 +748,19 @@ pub fn spawn_engine(shared: &Arc<Shared>) {
                         let gguf = jarvis_core::asr::audiocpp::gguf_path(&models_dir);
                         if !gguf.exists() {
                             shared_engine.send_event(JarvisEvent::Log {
-                                message: "Жду модель распознавания — скачай её в разделе «Модели»"
-                                    .into(),
+                                message: "Проверьте Jarvis Voice в настройках".into(),
                             });
                             std::thread::sleep(Duration::from_secs(3));
                             continue;
                         }
-                        shared_engine.set_engine_running(false);
-                        shared_engine.send_event(JarvisEvent::Error {
-                            message: format!("Распознавание не работает: {e:#}"),
-                        });
+                        shared_engine.engine_failed(format!("Распознавание не работает: {e:#}"));
                         std::thread::sleep(Duration::from_secs(5));
                     }
                 }
             };
 
-            let error_tx = shared_engine.events();
             let handles = EngineHandles {
+                shared_tts: shared_engine.tts_state(),
                 commands: shared_engine.commands(),
                 settings: shared_engine.settings(),
                 audio_tx: shared_engine.audio(),
@@ -673,21 +770,13 @@ pub fn spawn_engine(shared: &Arc<Shared>) {
                 wakeword_reload: shared_engine.wakeword_flag(),
                 llm_cancel: shared_engine.llm_cancel_flag(),
                 llm_history: shared_engine.chat_history(),
-                voice_history: Arc::new(Mutex::new(Vec::new())),
                 llm: shared_engine.llm_state(),
                 events: shared_engine.events(),
                 speaker_tx,
                 speaker_rx,
             };
 
-            shared_engine.set_engine_running(true);
-            if let Err(e) = run_engine(model, handles) {
-                eprintln!("❌ Движок остановился: {e:#}");
-                shared_engine.set_engine_running(false);
-                let _ = error_tx.send(JarvisEvent::Error {
-                    message: format!("Движок остановился: {e:#}"),
-                });
-            }
+            shared_engine.run_voice_loop(model, handles);
         })
         .expect("Jarvis Voice worker");
 }
@@ -737,6 +826,16 @@ pub fn save_settings(shared: &Shared, dto: SettingsDto) -> Result<SettingsDto, S
 
     next.save(&paths::settings_file())
         .map_err(|e| format!("Не сохранил настройки: {e:#}"))?;
+    if current.llm_backend != next.llm_backend
+        || current.api_base_url != next.api_base_url
+        || current.api_model != next.api_model
+        || current.api_preset != next.api_preset
+        || current.api_key != next.api_key
+        || current.api_scope != next.api_scope
+        || current.api_folder_id != next.api_folder_id
+    {
+        jarvis_core::dive::disconnect_cloud()?;
+    }
     next.apply();
     let snapshot = next.to_ui();
     shared.replace_settings(next);
@@ -752,11 +851,11 @@ pub fn save_settings(shared: &Shared, dto: SettingsDto) -> Result<SettingsDto, S
 
 /// Сохранить настройки в фоне (проверка облачной модели ходит в сеть).
 pub fn save_settings_async(backend: &Backend, dto: SettingsDto) {
-    let shared = Arc::clone(&backend.shared);
+    let shared = backend.shared_handle();
     let tx = backend.sender();
     std::thread::spawn(move || {
         let result = save_settings(&shared, dto);
-        let _ = tx.send(UiMessage::SettingsSaved(result));
+        let _ = tx.send(UiMessage::SettingsSaved(result.map(Box::new)));
     });
 }
 
@@ -791,27 +890,31 @@ pub fn list_cloud_models_async(
     });
 }
 
-/// Текстовая реплика в тот же конвейер, что и голосовой транскрипт.
-pub fn local_answer(shared: &Shared, text: String, speak: bool) {
-    if speak {
-        shared.send_audio(AudioMessage::SynthesizeAndPlay(text.clone()));
+impl Backend {
+    /// Текстовая реплика в тот же конвейер, что и голосовой транскрипт.
+    pub fn local_answer(&self, text: String, speak: bool) {
+        if speak {
+            self.shared
+                .send_audio(AudioMessage::SynthesizeAndPlay(text.clone()));
+        }
+        self.shared.send_event(JarvisEvent::LlmDone { text });
     }
-    shared.send_event(JarvisEvent::LlmDone { text });
-}
 
-pub fn send_chat(backend: &Backend, text: &str) {
-    let prompt = text.trim().to_string();
-    if prompt.is_empty() {
-        return;
+    pub fn send_chat(&self, text: &str) {
+        let prompt = text.trim().to_string();
+        if prompt.is_empty() {
+            return;
+        }
+        let entry = activity::entry("user", Some("Команда".into()), prompt.clone(), None, None);
+        activity::append(&entry);
+        let _ = self.sender().send(UiMessage::Activity(entry));
+        ask_llm(&self.shared, prompt);
     }
-    let entry = activity::entry("user", Some("Команда".into()), prompt.clone(), None, None);
-    activity::append(&entry);
-    let _ = backend.sender().send(UiMessage::Activity(entry));
-    ask_llm(&backend.shared, prompt);
 }
 
 /// Отдать фразу в конвейер ядра. У каждого запроса свой токен отмены.
 pub fn ask_llm(shared: &Shared, prompt: String) {
+    jarvis_core::dive::begin_local_turn(&prompt);
     shared.cancel_llm();
     jarvis_core::llm::new_request();
     jarvis_core::llm::cancel_all();
@@ -821,7 +924,7 @@ pub fn ask_llm(shared: &Shared, prompt: String) {
         shared.chat_history(),
         shared.audio(),
         shared.events(),
-        shared.stop_audio_flag.clone(),
+        shared.stop_flag(),
     )
     .is_some()
     {
@@ -834,6 +937,14 @@ pub fn ask_llm(shared: &Shared, prompt: String) {
     }
 
     let cancel = Arc::new(AtomicBool::new(false));
+    if let Some(_worker) = jarvis_core::dive::start_screen_dialog(
+        &prompt,
+        shared.audio(),
+        shared.events(),
+        shared.llm_state(),
+    ) {
+        return;
+    }
     let cancel_id = jarvis_core::llm::register_cancel(Arc::clone(&cancel));
 
     let llm = shared.llm_state();
@@ -857,35 +968,37 @@ pub fn ask_llm(shared: &Shared, prompt: String) {
     });
 }
 
-/// Разрешить или отменить ожидающий выбор.
-pub fn resolve_choice(shared: &Shared, choice_id: u64, index: Option<u64>) -> Result<(), String> {
-    let events = shared.events();
-    match index {
-        Some(index) => {
-            std::thread::spawn(move || {
-                match jarvis_core::choice::resolve_index(choice_id, index as usize) {
-                    Ok(speech) => {
-                        let _ = events.send(JarvisEvent::ActionResult {
-                            ok: true,
-                            summary: speech,
-                        });
+impl Backend {
+    /// Разрешить или отменить ожидающий выбор.
+    pub fn resolve_choice(&self, choice_id: u64, index: Option<u64>) -> Result<(), String> {
+        let events = self.shared.events();
+        match index {
+            Some(index) => {
+                std::thread::spawn(move || {
+                    match jarvis_core::choice::resolve_index(choice_id, index as usize) {
+                        Ok(speech) => {
+                            let _ = events.send(JarvisEvent::ActionResult {
+                                ok: true,
+                                summary: speech,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = events.send(JarvisEvent::Error { message: e });
+                        }
                     }
-                    Err(e) => {
-                        let _ = events.send(JarvisEvent::Error { message: e });
-                    }
-                }
-            });
+                });
+            }
+            None => {
+                jarvis_core::choice::expire();
+                let _ = events.send(JarvisEvent::ChoiceResolved {
+                    choice_id,
+                    index: None,
+                    label: None,
+                });
+            }
         }
-        None => {
-            jarvis_core::choice::expire();
-            let _ = events.send(JarvisEvent::ChoiceResolved {
-                choice_id,
-                index: None,
-                label: None,
-            });
-        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Чаты, которые писали боту, и их положение в списках.
@@ -956,7 +1069,13 @@ pub fn models_status() -> Vec<ModelCardDto> {
             };
             if matches!(
                 name,
-                "qwen3.5-0.8b" | "omnivoice" | "audiocpp" | "gigaam" | "uzu"
+                "qwen3.5-0.8b"
+                    | "gigaedge-tts"
+                    | "giga-embeddings"
+                    | "speakrs"
+                    | "audiocpp"
+                    | "gigaam"
+                    | "uzu"
             ) {
                 continue;
             }
@@ -978,59 +1097,24 @@ pub fn models_status() -> Vec<ModelCardDto> {
         }
     }
 
-    let gigaam = jarvis_core::model_fetch::gigaam_status();
-    out.push(ModelCardDto {
-        name: "gigaam".into(),
-        title: "GigaAM-v4 RNN-T".into(),
-        role: "asr".into(),
-        installed: gigaam.is_some(),
-        size_mb: gigaam.map(|b| b / 1_048_576).unwrap_or(0),
-        path: Some(models_dir.join("gigaam").display().to_string()),
-        note: Some("Русская речь".into()),
-    });
-
-    let omni_dir = jarvis_core::model_fetch::omnivoice_dir();
-    let omni = jarvis_core::model_fetch::omnivoice_ready();
-    out.push(ModelCardDto {
-        name: "omnivoice".into(),
-        title: "OmniVoice · голос Джарвиса".into(),
-        role: "tts".into(),
-        installed: omni,
-        size_mb: if omni { dir_size_mb(&omni_dir) } else { 0 },
-        path: Some(omni_dir.display().to_string()),
-        note: Some("Синтез речи".into()),
-    });
-
     out
 }
 
-pub fn models_status_async(backend: &Backend) {
-    let tx = backend.sender();
-    let seq = backend.catalog_seq.fetch_add(1, Ordering::Relaxed) + 1;
-    std::thread::spawn(move || {
-        let _ = tx.send(UiMessage::ModelsLoaded {
-            seq,
-            models: models_status(),
-        });
-    });
+pub const VOICE: &str = "jarvis-voice";
+
+fn start_voice(shared: &Shared) -> Result<(), String> {
+    jarvis_core::tts::ensure_tts_loaded(&shared.tts_state(), &shared.tts_failed())
+        .map_err(|e| format!("Не удалось запустить Jarvis Voice: {e:#}"))
 }
 
 fn fetch_model(name: &str, progress: &mut dyn FnMut(u8)) -> Result<(), String> {
     use jarvis_core::{llm, model_fetch as fetch};
-    let result = match name {
-        "gigaam" => fetch::ensure_gigaam_with_progress(progress),
-        "omnivoice" => fetch::ensure_omnivoice_with_progress(progress),
-        other => {
-            let m = llm::catalog::model_by_name(other).ok_or("Модель отсутствует в каталоге")?;
-            match m.runtime {
-                Runtime::Burn => fetch::ensure_burn_model_with_progress(
-                    &paths::models_dir().join(other),
-                    other,
-                    progress,
-                ),
-                Runtime::Uzu => llm::uzu_backend::download_mirai_model(other, progress),
-            }
+    let m = llm::catalog::model_by_name(name).ok_or("Модель отсутствует в каталоге")?;
+    let result = match m.runtime {
+        Runtime::Burn => {
+            fetch::ensure_burn_model_with_progress(&paths::models_dir().join(name), name, progress)
         }
+        Runtime::Uzu => llm::uzu_backend::download_mirai_model(name, progress),
     };
     result.map_err(|e| format!("{e:#}"))?;
     if !models_status()
@@ -1044,7 +1128,7 @@ fn fetch_model(name: &str, progress: &mut dyn FnMut(u8)) -> Result<(), String> {
 
 pub fn download_model(backend: &Backend, name: &str) -> Result<(), String> {
     let name = name.to_owned();
-    let shared = backend.shared.clone();
+    let shared = backend.shared_handle();
     let tx = backend.sender();
     let original = backend.settings_dto();
     let original = (original.llm_source, original.llm_local_model);
@@ -1064,6 +1148,11 @@ pub fn download_model(backend: &Backend, name: &str) -> Result<(), String> {
                             });
                         }
                     };
+                    if name == VOICE {
+                        jarvis_core::model_fetch::ensure_voice(&mut report)
+                            .map_err(|e| format!("{e:#}"))?;
+                        return start_voice(&shared);
+                    }
                     fetch_model(&name, &mut report)?;
                     if let Some(model) = jarvis_core::llm::catalog::model_by_name(&name) {
                         let handle = shared.settings();
@@ -1091,84 +1180,69 @@ pub fn download_model(backend: &Backend, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Удалить модель: LLM-каталог, распознавание или озвучка.
+/// Only optional language models can be removed from the catalog.
 pub fn remove_model(name: &str) -> Result<(), String> {
     let name = name.trim();
-    match name {
-        "gigaam" => remove_dir(&paths::models_dir().join("gigaam")),
-        "omnivoice" => remove_dir(&jarvis_core::model_fetch::omnivoice_dir()),
-        other => {
-            let Some(model) = jarvis_core::llm::catalog::model_by_name(other) else {
-                return Err(format!(
-                    "Модель «{other}» не удаляется из приложения: каталог пользовательский"
-                ));
-            };
-            match model.runtime {
-                Runtime::Burn => {
-                    jarvis_core::model_fetch::qwen35_remove(&paths::models_dir().join(other))
-                        .map_err(|e| format!("Не удалил модель: {e:#}"))
-                }
-                Runtime::Uzu => jarvis_core::llm::model_dir_remove(other)
-                    .map_err(|e| format!("Не удалил модель: {e:#}")),
-            }
+    let model =
+        jarvis_core::llm::catalog::model_by_name(name).ok_or("Нет такой языковой модели")?;
+    match model.runtime {
+        Runtime::Burn => jarvis_core::model_fetch::qwen35_remove(&paths::models_dir().join(name)),
+        Runtime::Uzu => jarvis_core::llm::model_dir_remove(name),
+    }
+    .map_err(|e| format!("Не удалил модель: {e:#}"))
+}
+
+impl Backend {
+    /// Активные таймеры для интерфейса.
+    pub fn timers_list(&self) -> Vec<TimerDto> {
+        jarvis_core::timers::active()
+            .into_iter()
+            .map(|timer| TimerDto {
+                id: timer.id,
+                label: timer.label,
+                remaining_secs: timer.remaining_secs,
+                total_secs: self.shared.timer_total(timer.id),
+                kind: match timer.kind {
+                    TimerKind::Timer => "timer".into(),
+                    TimerKind::Alarm => "alarm".into(),
+                },
+                ringing: timer.ringing,
+            })
+            .collect()
+    }
+
+    /// Поставить таймер из интерфейса.
+    pub fn timer_start(&self, label: &str, seconds: u64) -> Result<(), String> {
+        if seconds == 0 {
+            return Err("Длительность должна быть больше нуля".into());
         }
+        let label = if label.trim().is_empty() {
+            "Таймер"
+        } else {
+            label.trim()
+        };
+        jarvis_core::timers::start(
+            &self.shared.events(),
+            &self.shared.audio(),
+            label,
+            seconds,
+            TimerKind::Timer,
+        );
+        Ok(())
     }
-}
 
-fn remove_dir(dir: &Path) -> Result<(), String> {
-    if !dir.exists() {
-        return Err(format!(
-            "Модель не скачана — удалять нечего ({})",
-            dir.display()
-        ));
-    }
-    std::fs::remove_dir_all(dir).map_err(|e| format!("Не удалил модель: {e}"))
-}
-
-/// Активные таймеры для интерфейса.
-pub fn timers_list(shared: &Shared) -> Vec<TimerDto> {
-    jarvis_core::timers::active()
-        .into_iter()
-        .map(|timer| TimerDto {
-            id: timer.id,
-            label: timer.label,
-            remaining_secs: timer.remaining_secs,
-            total_secs: shared.timer_total(timer.id),
-            kind: match timer.kind {
-                TimerKind::Timer => "timer".into(),
-                TimerKind::Alarm => "alarm".into(),
-            },
-            ringing: timer.ringing,
-        })
-        .collect()
-}
-
-/// Поставить таймер из интерфейса.
-pub fn timer_start(shared: &Shared, label: &str, seconds: u64) -> Result<(), String> {
-    if seconds == 0 {
-        return Err("Длительность должна быть больше нуля".into());
-    }
-    let label = if label.trim().is_empty() {
-        "Таймер"
-    } else {
-        label.trim()
-    };
-    jarvis_core::timers::start(
-        &shared.events(),
-        &shared.audio(),
-        label,
-        seconds,
-        TimerKind::Timer,
-    );
-    Ok(())
-}
-
-/// Отменить таймер по id.
-pub fn timer_cancel(shared: &Shared, id: u64) -> Result<(), String> {
-    let stopped = jarvis_core::timers::cancel(&shared.events(), &shared.audio(), None, Some(id));
-    match stopped {
-        Some(_) => Ok(()),
-        None => Err("Таймер не найден: он уже сработал или был отменён".into()),
+    /// Отменить таймер по id.
+    pub fn timer_cancel(&self, id: u64) -> Result<(), String> {
+        let stopped = jarvis_core::timers::cancel(
+            &self.shared.events(),
+            &self.shared.audio(),
+            None,
+            Some(id),
+        );
+        match stopped {
+            Some(_) => Ok(()),
+            None => Err("Таймер не найден: он уже сработал или был отменён".into()),
+        }
     }
 }
 
@@ -1293,8 +1367,7 @@ fn spawn_opener(args: &[&str]) -> bool {
 pub fn quit_now(shared: Option<&Arc<Shared>>) -> ! {
     use std::io::Write as _;
     if let Some(shared) = shared {
-        shared.set_engine_running(false);
-        shared.stop_speech();
+        shared.shutdown();
     }
     activity::flush();
     let _ = std::io::stdout().flush();

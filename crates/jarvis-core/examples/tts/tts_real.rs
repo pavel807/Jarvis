@@ -8,13 +8,13 @@
 
 use anyhow::Result;
 use jarvis_core::tts::SpeechEngine;
-use jarvis_core::tts::open_omnivoice_voice;
+use jarvis_core::tts::open_gigaedge_voice;
 use std::sync::Arc;
 
 fn main() -> Result<()> {
     jarvis_core::init_tuning();
     let voice_name = std::env::var("JARVIS_SMOKE_VOICE").unwrap_or_else(|_| "jarvis".into());
-    let engine: Arc<dyn SpeechEngine> = open_omnivoice_voice(&voice_name)?;
+    let engine: Arc<dyn SpeechEngine> = open_gigaedge_voice(&voice_name)?;
 
     let default_text = "Сэр, все системы работают в штатном режиме. Курс установлен, скорость \
 максимальная. Обнаружено входящее сообщение от полковника Флэнегана, содержащее семнадцать \

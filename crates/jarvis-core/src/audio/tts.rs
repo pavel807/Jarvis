@@ -1,13 +1,9 @@
-//! TTS: OmniVoice 0.6B (Q8_0) через готовые бинарники audio.cpp —
-//! единственный движок синтеза (клон голоса по voice-ref WAV, 24 кГц).
+//! GigaEdge TTS · voice_2 · 24 кГц.
 //! Воспроизведение любых WAV, эмиссия `AudioLevel` для анимации UI-сферы.
 
 use crate::audio::OutputPlayer;
 pub use crate::audio::tts_engine::SpeechEngine;
-pub use crate::audio::tts_state::{
-    VOICE, current_inference_steps, current_speed, read_wav_file, set_current_speed,
-    set_current_voice, set_inference_steps,
-};
+pub use crate::audio::tts_state::{VOICE, current_speed, read_wav_file, set_current_speed};
 use crate::io::paths;
 use crate::net::logging;
 use crate::store::events::{EventTx, JarvisEvent};
@@ -22,68 +18,12 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-/// v11: единственный движок синтеза — OmniVoice через audio.cpp
-/// (voice-ref клонирование, 24 кГц); ZONOS3/candle удалён.
-/// Кэш v10 не совместим ни по звуку, ни по частоте.
-const TTS_ENGINE_VERSION: &str = "jarvis-tts-v11-omnivoice";
+const TTS_ENGINE_VERSION: &str = "jarvis-tts-v12-gigaedge-voice2";
 const TTS_CACHE_MAX_CHARS: usize = 200;
 const TTS_WAIT_TIMEOUT_SECS: u64 = 600;
 pub const TTS_CACHE_MAX_BYTES: u64 = 300 * 1024 * 1024;
 const LEVEL_WINDOW_MS: u64 = 40;
 
-/// Клонировать голос из записи: аудиофайл (wav/mp3) → voice-ref WAV
-/// (моно, 24 кГц, ≤30 с) в `voices/`. Запись — 5–30 секунд чистой речи
-/// одного диктора; длиннее обрезаем.
-pub fn clone_voice_from_file(path: &Path, name: &str) -> Result<()> {
-    if name.is_empty()
-        || !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-    {
-        bail!("Имя голоса — латиница, цифры, «_» и «-»");
-    }
-    let samples = decode_audio(path)?;
-    let secs = samples.len() as f64 / 24_000.0;
-    if secs < 3.0 {
-        bail!("Запись слишком короткая ({secs:.1} с) — нужно 5–30 секунд речи");
-    }
-    let trimmed = &samples[..samples.len().min(30 * 24_000)];
-    crate::audio::tts_omnivoice::write_voice_ref(name, trimmed)?;
-
-    // OmniVoice клонирует голос только с reference_text — транскриптом
-    // референса. Пробуем GigaAM (если скачан); без транскрипта
-    // голос останется на полке до появления STT: движок откатится на
-    // дефолтный и подскажет в логе.
-    match transcribe_reference(trimmed) {
-        Ok(transcript) if !transcript.is_empty() => {
-            let dir = crate::voice::model_fetch::omnivoice_voices_dir();
-            fs::write(dir.join(format!("{name}.txt")), transcript)?;
-        }
-        Ok(_) => logging::warn(
-            "⚠️ GigaAM не вернул транскрипт записи — голос без reference_text              пока не озвучивается (скачай модель распознавания и переклонируй)",
-        ),
-        Err(e) => logging::warn(format!(
-            "⚠️ Транскрипт референса не сделан: {e:#} — голос без reference_text              пока не озвучивается"
-        )),
-    }
-    Ok(())
-}
-
-/// Транскрипт референса боевым GigaAM'ом (16 кГц).
-fn transcribe_reference(samples: &[f32]) -> Result<String> {
-    let mut stt = crate::asr::stt::Stt::load(&crate::io::paths::models_dir())
-        .context("Модель распознавания не скачана")?;
-    let mono16 = crate::audio::resample_audio(
-        samples,
-        crate::audio::tts_omnivoice::SAMPLE_RATE as usize,
-        16_000,
-    );
-    stt.transcribe(&mono16)
-        .context("Распознавание референса не удалось")
-}
-
-/// Декод аудиофайла в моно f32 24 кГц (voice-ref): wav — hound, mp3 —
-/// minimp3, ресемпл rubato.
 pub fn decode_audio(path: &Path) -> Result<Vec<f32>> {
     match path
         .extension()
@@ -134,7 +74,7 @@ fn decode_mp3(path: &Path) -> Result<Vec<f32>> {
         match decoder.next_frame() {
             Ok(frame) => {
                 rate = frame.sample_rate.max(1) as u32;
-                channels = frame.channels as usize;
+                channels = frame.channels;
                 raw.extend_from_slice(&frame.data);
             }
             Err(minimp3::Error::Eof) => break,
@@ -153,40 +93,18 @@ fn decode_mp3(path: &Path) -> Result<Vec<f32>> {
 }
 
 fn resample_if_needed(samples: Vec<f32>, rate: u32) -> Result<Vec<f32>> {
-    if rate == crate::audio::tts_omnivoice::SAMPLE_RATE {
+    if rate == crate::audio::tts_gigaedge::SAMPLE_RATE {
         return Ok(samples);
     }
     Ok(crate::audio::resample_audio(
         &samples,
         rate as usize,
-        crate::audio::tts_omnivoice::SAMPLE_RATE as usize,
+        crate::audio::tts_gigaedge::SAMPLE_RATE as usize,
     ))
 }
 
-/// Голоса: `voices/<имя>.wav` в каталоге модели
-/// (голос «jarvis» — основной, первым).
 pub fn voices() -> Vec<(String, String)> {
-    let dir = crate::voice::model_fetch::omnivoice_voices_dir();
-    let mut out = Vec::new();
-    if let Ok(entries) = fs::read_dir(dir) {
-        for e in entries.flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            if let Some(base) = name.strip_suffix(".wav") {
-                let desc = if base == "jarvis" {
-                    "основной мужской"
-                } else {
-                    "загруженный тобой"
-                };
-                out.push((base.to_string(), desc.to_string()));
-            }
-        }
-    }
-    out.sort_by(|a, b| {
-        let ja = a.0 == "jarvis";
-        let jb = b.0 == "jarvis";
-        jb.cmp(&ja).then(a.0.cmp(&b.0))
-    });
-    out
+    vec![(VOICE.into(), "GigaEdge · мужской".into())]
 }
 
 pub fn current_voice() -> String {
@@ -194,6 +112,9 @@ pub fn current_voice() -> String {
 }
 
 pub struct SharedTtsState {
+    deferred: AtomicBool,
+    loader: Mutex<()>,
+    pub(crate) history: Arc<Mutex<crate::engine::echo::Echo>>,
     pub tts: Mutex<Option<Arc<dyn SpeechEngine>>>,
     pub condvar: Condvar,
 }
@@ -201,8 +122,31 @@ pub struct SharedTtsState {
 pub type SharedTts = Arc<SharedTtsState>;
 
 impl SharedTtsState {
+    /// Text-only sessions must not queue speech or time out waiting for an optional installation.
+    pub fn defer_speech(&self) {
+        self.deferred.store(true, Ordering::Release);
+    }
+
+    /// Filter a completed push-to-talk transcript before it can interrupt playback.
+    pub fn filter_transcript(&self, text: &str) -> Option<String> {
+        let mut snapshot = self
+            .history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        crate::engine::echo::Semantic::default().filter(&mut snapshot, text, Instant::now())
+    }
+    pub(crate) fn record_playback(&self, text: &str) {
+        self.history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(text, Instant::now());
+    }
     pub fn new() -> Self {
         Self {
+            deferred: AtomicBool::new(false),
+            loader: Mutex::new(()),
+            history: Arc::default(),
             tts: Mutex::new(None),
             condvar: Condvar::new(),
         }
@@ -215,59 +159,59 @@ impl Default for SharedTtsState {
     }
 }
 
-/// Загрузить движок синтеза OmniVoice в фоне (единственный движок).
+/// Загрузить движок синтеза GigaEdge в фоне (единственный движок).
 pub fn spawn_tts_loader(shared: &SharedTts, tts_failed: &Arc<AtomicBool>, _voice: &str) {
     let shared = Arc::clone(shared);
     let tts_failed = Arc::clone(tts_failed);
-    // Голос всегда «jarvis»: переключать нечего.
-    let voice = VOICE.to_string();
-    set_current_voice(voice.clone());
-
     std::thread::spawn(move || {
-        logging::info(format!(
-            "🧠 Загрузка TTS (OmniVoice/audio.cpp, голос «{voice}») в фоне..."
-        ));
-        match load_omnivoice_voice(&voice) {
-            Ok(engine) => {
-                // Прогрев в фоне: первый синтез компилирует пайплайны Metal
-                // и делает первые аллокации — пусть это будет сейчас, а не
-                // в момент, когда пользователь ждёт первый звук.
-                engine.warm_up();
-                let mut guard = shared.tts.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = Some(engine);
-                shared.condvar.notify_all();
-                logging::info("✅ TTS готов к озвучке");
-            }
-            Err(e) => {
-                // Нет модели — не поломка: приложение показывает блок
-                // «НАДО СКАЧАТЬ» с кнопкой. Ошибкой в журнале такое называть
-                // нельзя — пугаем пользователя на ровном месте.
-                if crate::voice::model_fetch::omnivoice_ready() {
-                    logging::error(format!("❌ Ошибка загрузки TTS: {e:#}"));
-                } else {
-                    logging::warn(format!("⏳ Озвучка ждёт модель OmniVoice: {e:#}"));
-                }
-                // Единственный движок: без модели и бинарника голос замолчит
-                // до скачивания (кнопка «Скачать» или смена голоса
-                // перезапустит загрузку).
-                tts_failed.store(true, Ordering::SeqCst);
-                shared.condvar.notify_all();
+        if let Err(e) = ensure_tts_loaded(&shared, &tts_failed) {
+            if crate::voice::model_fetch::gigaedge_ready() {
+                logging::error(format!("❌ Ошибка загрузки TTS: {e:#}"));
+            } else {
+                logging::warn(format!("⏳ Озвучка ждёт модель GigaEdge: {e:#}"));
             }
         }
     });
 }
 
-/// Поднять голос OmniVoice: скачать модель и бинарник, собрать движок.
-fn load_omnivoice_voice(voice: &str) -> Result<Arc<dyn SpeechEngine>> {
-    Ok(Arc::new(
-        crate::audio::tts_omnivoice::OmnivoiceEngine::load(voice)?,
-    ))
+/// Run on a worker, not the UI thread. Startup and installation may overlap.
+pub fn ensure_tts_loaded(shared: &SharedTtsState, failed: &AtomicBool) -> Result<()> {
+    let _loader = shared.loader.lock().unwrap_or_else(|e| e.into_inner());
+    failed.store(false, Ordering::Release);
+    if shared
+        .tts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+    {
+        return Ok(());
+    }
+    logging::info("Загрузка GigaEdge TTS…");
+    let result = load_gigaedge_voice(VOICE).inspect(|engine| engine.warm_up());
+    // Publish success or failure under the same lock used by wait_for_tts.
+    let mut slot = shared.tts.lock().unwrap_or_else(|e| e.into_inner());
+    failed.store(result.is_err(), Ordering::Release);
+    let status = result.map(|engine| {
+        *slot = Some(engine);
+        shared.deferred.store(false, Ordering::Release);
+    });
+    shared.condvar.notify_all();
+    drop(slot);
+    status?;
+    logging::info("✅ TTS готов к озвучке");
+    Ok(())
+}
+
+fn load_gigaedge_voice(voice: &str) -> Result<Arc<dyn SpeechEngine>> {
+    Ok(Arc::new(crate::audio::tts_gigaedge::GigaEdgeEngine::load(
+        voice,
+    )?))
 }
 
 /// Разовый синтез для утилит (wake-эталоны, негативы, диагностика):
 /// движок поднимается на один набор фраз и закрывается.
-pub fn open_omnivoice_voice(voice: &str) -> Result<Arc<dyn SpeechEngine>> {
-    load_omnivoice_voice(voice)
+pub fn open_gigaedge_voice(voice: &str) -> Result<Arc<dyn SpeechEngine>> {
+    load_gigaedge_voice(voice)
 }
 
 pub fn set_voice(shared: &SharedTts, tts_failed: &Arc<AtomicBool>, _voice: &str) {
@@ -318,7 +262,7 @@ fn tts_cache_path(text: &str, voice: &str, speed: f32) -> PathBuf {
     let mut hasher = DefaultHasher::new();
     TTS_ENGINE_VERSION.hash(&mut hasher);
     // Движок в ключе: кэш zonos v10 не совместим ни по звуку, ни по частоте.
-    "omnivoice".hash(&mut hasher);
+    "gigaedge".hash(&mut hasher);
     voice.hash(&mut hasher);
     ((speed * 100.0).round() as i64).hash(&mut hasher);
     text.trim().hash(&mut hasher);
@@ -379,7 +323,13 @@ fn wait_for_tts(
 
     while guard.is_none() {
         if tts_failed.load(Ordering::SeqCst) {
-            logging::error("❌ Загрузка TTS завершилась ошибкой.");
+            if crate::voice::model_fetch::gigaedge_ready() {
+                logging::error(
+                    "Не удалось открыть GigaEdge TTS. Проверьте журнал загрузки модели.",
+                );
+            } else {
+                logging::warn("Установите GigaEdge TTS в разделе «Модели» для озвучки ответов.");
+            }
             return None;
         }
 
@@ -458,8 +408,7 @@ impl LevelPacer {
                     play_window(&slice);
                     consumed += window;
                     let target = Duration::from_millis(
-                        (consumed as u64 * 1000 / device_rate.max(1) as u64)
-                            .max(LEVEL_WINDOW_MS as u64),
+                        (consumed as u64 * 1000 / device_rate.max(1) as u64).max(LEVEL_WINDOW_MS),
                     );
                     let elapsed = start.elapsed();
                     if target > elapsed {
@@ -550,6 +499,7 @@ fn play_wav_with_level(
     output: &Option<OutputPlayer>,
     path: &str,
     stop_flag: &Arc<AtomicBool>,
+    speech: Option<(&SharedTtsState, &str)>,
 ) {
     let Ok((mono, src_rate)) = read_wav_mono(Path::new(path)) else {
         if let Err(e) = play_via(output, path, stop_flag) {
@@ -569,13 +519,14 @@ fn play_wav_with_level(
         mono
     };
 
-    spawn_playback_level_emitter(
-        events.clone(),
-        out.clone(),
-        device_rate,
-        Arc::clone(stop_flag),
-    );
+    if stop_flag.load(Ordering::Acquire) {
+        return;
+    }
+    if let Some((state, text)) = speech {
+        state.record_playback(text);
+    }
     player.enqueue(&out);
+    spawn_playback_level_emitter(events.clone(), out, device_rate, Arc::clone(stop_flag));
     player.wait_drain(stop_flag);
 }
 
@@ -590,7 +541,6 @@ fn enqueue_playback(
     stop_flag: &Arc<AtomicBool>,
     device_rate: usize,
     mut samples: Vec<f32>,
-    speed: f32,
     text: &str,
     sample_rate: u32,
     drain: bool,
@@ -604,21 +554,15 @@ fn enqueue_playback(
         }
     }
 
-    let src_rate = (sample_rate as f32 * speed).round() as usize;
+    let src_rate = sample_rate as usize;
     let out = if src_rate != device_rate {
         crate::audio::resample_audio(&samples, src_rate, device_rate)
     } else {
         samples
     };
 
-    spawn_playback_level_emitter(
-        events.clone(),
-        out.clone(),
-        device_rate,
-        Arc::clone(stop_flag),
-    );
     player.enqueue(&out);
-
+    spawn_playback_level_emitter(events.clone(), out, device_rate, Arc::clone(stop_flag));
     let pause_ms = if text.ends_with(['.', '!', '?']) {
         140
     } else if text.ends_with([',', ';', ':']) {
@@ -682,7 +626,7 @@ pub fn split_speech(text: &str, max: usize) -> Vec<String> {
                 current.clear();
             }
             let mut part = String::new();
-            for word in s.split_inclusive(|c| matches!(c, ',' | ';' | ':' | ' ')) {
+            for word in s.split_inclusive([',', ';', ':', ' ']) {
                 if part.chars().count() + word.trim_end().chars().count() > max && !part.is_empty()
                 {
                     pieces.push(part.trim().to_string());
@@ -739,14 +683,14 @@ pub fn first_piece_short(pieces: Vec<String>, first_max: usize) -> Vec<String> {
 }
 
 /// Сохранить синтез в кэш: тот же текст в следующий раз не синтезируется заново.
-fn cache_speech(cache_path: &Path, engine: &dyn SpeechEngine, speed: f32, samples: &[f32]) {
+fn cache_speech(cache_path: &Path, engine: &dyn SpeechEngine, samples: &[f32]) {
     if let Err(e) = fs::create_dir_all(paths::tts_cache_dir()) {
         logging::warn(format!("⚠️ Не удалось создать папку кэша речи: {e}"));
         return;
     }
     let spec = WavSpec {
         channels: 1,
-        sample_rate: (engine.sample_rate() as f32 * speed).round() as u32,
+        sample_rate: engine.sample_rate(),
         bits_per_sample: 16,
         sample_format: SampleFormat::Int,
     };
@@ -776,7 +720,13 @@ fn synthesize_chunk(
 
     if can_cache && cache_path.exists() {
         let cache_path_str = cache_path.to_string_lossy().to_string();
-        play_wav_with_level(events, output, &cache_path_str, stop_audio_flag);
+        play_wav_with_level(
+            events,
+            output,
+            &cache_path_str,
+            stop_audio_flag,
+            Some((tts_shared, text)),
+        );
         if let Some(player) = output {
             let device_rate = player.device_sample_rate();
             // Запас тишины — только на последнем куске фразы.
@@ -810,12 +760,6 @@ fn synthesize_chunk(
     };
     let device_rate = player.device_sample_rate();
 
-    // Потоковый режим — всегда: audio.cpp 0.9.7 сам режет текст на куски
-    // и отдаёт их по мере генерации, речь начинается через ~0.6 с вместо
-    // всей фразы. ASR-самопроверки здесь нет намеренно: расшифровка
-    // короткой фразы ошибается на именах и числах, а повторный синтез
-    // того же текста даёт тот же звук — проверка только задерживала речь
-    // и запускала бессмысленные повторы.
     let mut accepted: Vec<f32> = Vec::new();
     let pacer = LevelPacer::new(events.clone(), device_rate, Arc::clone(stop_audio_flag));
     // Ресемплер держит состояние между блоками: без этого каждый блок
@@ -824,11 +768,19 @@ fn synthesize_chunk(
     let stream_resampler = std::cell::RefCell::new(
         crate::audio::resample::Resampler::new(engine.sample_rate() as usize, device_rate).ok(),
     );
+    let mut started = false;
     let result = engine.speak_streaming(text, speed, stop_audio_flag, &mut |block, last| {
+        if stop_audio_flag.load(Ordering::Acquire) {
+            return;
+        }
+        if !started && !block.is_empty() {
+            tts_shared.record_playback(text);
+            started = true;
+        }
         if can_cache {
             accepted.extend_from_slice(&block);
         }
-        let src_rate = (engine.sample_rate() as f32 * speed).round() as usize;
+        let src_rate = engine.sample_rate() as usize;
         let out = if src_rate != device_rate {
             let mut r = stream_resampler.borrow_mut();
             let mut buf = Vec::with_capacity(block.len() * device_rate / src_rate + 64);
@@ -863,8 +815,8 @@ fn synthesize_chunk(
     pacer.finish();
     match result {
         Ok(()) => {
-            if can_cache && !accepted.is_empty() {
-                cache_speech(&cache_path, &*engine, speed, &accepted);
+            if can_cache && !stop_audio_flag.load(Ordering::Acquire) && !accepted.is_empty() {
+                cache_speech(&cache_path, &*engine, &accepted);
             }
         }
         Err(e) => {
@@ -892,7 +844,7 @@ pub fn spawn_audio_player(
     let (tx, rx) = channel::<AudioMessage>();
 
     std::thread::spawn(move || {
-        let output = match OutputPlayer::new() {
+        let output = match OutputPlayer::with_stop(Arc::clone(&stop_audio_flag)) {
             Ok(o) => Some(o),
             Err(e) => {
                 logging::error(format!("❌ Не удалось открыть выходной аудиопоток: {e}"));
@@ -904,7 +856,7 @@ pub fn spawn_audio_player(
             match msg {
                 AudioMessage::Stop => {
                     stop_audio_flag.store(true, Ordering::SeqCst);
-                    while rx.try_recv().is_ok() {}
+                    // Stop is a FIFO barrier: messages after it belong to the next turn.
                     if let Some(o) = &output {
                         o.clear();
                     }
@@ -921,11 +873,14 @@ pub fn spawn_audio_player(
                         continue;
                     }
                     is_speaking.store(true, Ordering::SeqCst);
-                    play_wav_with_level(&events, &output, &path, &stop_audio_flag);
+                    play_wav_with_level(&events, &output, &path, &stop_audio_flag, None);
                     is_speaking.store(false, Ordering::SeqCst);
                 }
 
                 AudioMessage::SynthesizeAndPlay(first) => {
+                    if tts_shared.deferred.load(Ordering::Acquire) {
+                        continue;
+                    }
                     if stop_audio_flag.load(Ordering::SeqCst) {
                         continue;
                     }
@@ -933,13 +888,17 @@ pub fn spawn_audio_player(
                         continue;
                     }
 
-                    let mut raws: Vec<String> = vec![first.trim().to_string()];
+                    let mut raw_text = first.trim().to_owned();
                     let mut deferred_wav: Option<String> = None;
-                    while raws.iter().map(|t| t.chars().count()).sum::<usize>() < 350 {
+                    while raw_text.chars().count() < 350 {
                         match rx.try_recv() {
                             Ok(AudioMessage::SynthesizeAndPlay(more)) => {
                                 if !more.trim().is_empty() {
-                                    raws.push(more.trim().to_string());
+                                    if !raw_text.ends_with(['.', '!', '?', ',', ';', ':']) {
+                                        raw_text.push('.');
+                                    }
+                                    raw_text.push(' ');
+                                    raw_text.push_str(more.trim());
                                 }
                             }
                             Ok(AudioMessage::PlayWav(path)) => {
@@ -951,7 +910,7 @@ pub fn spawn_audio_player(
                             Ok(AudioMessage::PreviewVoice { .. }) => break,
                             Ok(AudioMessage::Stop) => {
                                 stop_audio_flag.store(true, Ordering::SeqCst);
-                                while rx.try_recv().is_ok() {}
+                                // Stop is a FIFO barrier: messages after it belong to the next turn.
                                 if let Some(o) = &output {
                                     o.clear();
                                 }
@@ -967,22 +926,7 @@ pub fn spawn_audio_player(
                         }
                     }
 
-                    let raw_text = raws
-                        .iter()
-                        .enumerate()
-                        .map(|(i, s)| {
-                            let needs_dot =
-                                i + 1 < raws.len() && !s.ends_with(['.', '!', '?', ',', ';', ':']);
-                            if needs_dot {
-                                format!("{s}.")
-                            } else {
-                                s.clone()
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" ");
-
-                    // Никакой произносительной нормализации: OmniVoice сам
+                    // Никакой произносительной нормализации: GigaEdge сам
                     // читает числа, даты, «45-й», латиницу и смешанный текст.
                     // Нормализатор снимает только Markdown-разметку, чтобы
                     // звёздочки и решётки не попадали в синтез.
@@ -992,13 +936,9 @@ pub fn spawn_audio_player(
                         continue;
                     }
 
-                    // Длинный текст режем на куски ≤180 симв: AR-генерация
-                    // на 300+ кадрах деградирует — вторая половина превращается
-                    // в кашу (ASR-сходство 0.4), ретраи бьются впустую, звук
-                    // через 14 с. Короткий промпт = качественная генерация и
-                    // быстрый первый звук; ретрай стоит только битому куску.
+                    // Bound how far synthesis can run ahead of playback.
                     let chunks = split_speech(&text, 180);
-                    let voice = current_voice();
+                    let voice = VOICE;
                     let speed = current_speed();
                     let last = chunks.len().saturating_sub(1);
                     is_speaking.store(true, Ordering::SeqCst);
@@ -1013,7 +953,7 @@ pub fn spawn_audio_player(
                             tts_failed.as_ref(),
                             &stop_audio_flag,
                             chunk,
-                            &voice,
+                            voice,
                             speed,
                             i == last,
                             i == last,
@@ -1022,7 +962,7 @@ pub fn spawn_audio_player(
                     is_speaking.store(false, Ordering::SeqCst);
 
                     if let Some(p) = deferred_wav {
-                        play_wav_with_level(&events, &output, &p, &stop_audio_flag);
+                        play_wav_with_level(&events, &output, &p, &stop_audio_flag, None);
                     }
                 }
 
@@ -1052,14 +992,16 @@ pub fn spawn_audio_player(
                     let speed = current_speed();
                     is_speaking.store(true, Ordering::SeqCst);
                     match engine.speak_with(&voice, &text, speed) {
-                        Ok(samples) if !samples.is_empty() => {
+                        Ok(samples)
+                            if !samples.is_empty() && !stop_audio_flag.load(Ordering::Acquire) =>
+                        {
+                            tts_shared.record_playback(&text);
                             enqueue_playback(
                                 &events,
                                 player,
                                 &stop_audio_flag,
                                 device_rate,
                                 samples,
-                                speed,
                                 &text,
                                 engine.sample_rate(),
                                 true,

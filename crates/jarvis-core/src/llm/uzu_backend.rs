@@ -64,7 +64,7 @@ fn home_dir() -> Option<std::path::PathBuf> {
 fn mirai_cache_model_dir(uz_id: &str) -> Option<std::path::PathBuf> {
     let home = home_dir()?;
     let dash_id = uz_id.replace([':', '/'], "-");
-    let root = std::path::PathBuf::from(home)
+    let root = home
         .join(".cache")
         .join("mirai")
         .join("models")
@@ -152,7 +152,7 @@ pub fn mirai_model_remove(name: &str) -> anyhow::Result<bool> {
     let dash = uz_id.replace(':', "-");
     let mut removed = false;
     if let Some(home) = home_dir() {
-        let root = std::path::PathBuf::from(home)
+        let root = home
             .join(".cache")
             .join("mirai")
             .join("models")
@@ -336,44 +336,33 @@ impl UzuEngine {
         let mut model = None;
 
         let mut source = String::new();
-        if let Some(uz_id) = registry_id_opt {
-            if let Some(dir) = mirai_cache_model_dir(uz_id) {
-                match rt
-                    .block_on(async {
-                        tokio::time::timeout(
-                            Duration::from_secs(15),
-                            engine.model(dir.to_string_lossy().into_owned()),
-                        )
-                        .await
-                    })
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .flatten()
-                {
-                    Some(m) => {
-                        model = Some(m);
-                        source = format!("кэш Mirai ({})", dir.display());
-                    }
-                    None => {}
-                }
-            }
+        if let Some(uz_id) = registry_id_opt
+            && let Some(dir) = mirai_cache_model_dir(uz_id)
+            && let Some(m) = rt
+                .block_on(async {
+                    tokio::time::timeout(
+                        Duration::from_secs(15),
+                        engine.model(dir.to_string_lossy().into_owned()),
+                    )
+                    .await
+                })
+                .ok()
+                .and_then(|r| r.ok())
+                .flatten()
+        {
+            model = Some(m);
+            source = format!("кэш Mirai ({})", dir.display());
         }
 
         let model = match model {
             Some(m) => Some(m),
-            None => {
-                let resolved = rt
-                    .block_on(async {
-                        tokio::time::timeout(
-                            Duration::from_secs(60),
-                            engine.model(model_name.clone()),
-                        )
+            None => rt
+                .block_on(async {
+                    tokio::time::timeout(Duration::from_secs(60), engine.model(model_name.clone()))
                         .await
-                    })
-                    .map_err(|_| anyhow!("Uzu: каталог не ответил за 60 c"))?
-                    .context("Uzu: ошибка запроса каталога")?;
-                resolved
-            }
+                })
+                .map_err(|_| anyhow!("Uzu: каталог не ответил за 60 c"))?
+                .context("Uzu: ошибка запроса каталога")?,
         };
 
         let model = match model {

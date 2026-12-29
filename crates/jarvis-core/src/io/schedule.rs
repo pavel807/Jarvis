@@ -219,8 +219,7 @@ fn is_due(task: &Task, now: chrono::DateTime<chrono::Local>) -> bool {
             today_run
                 && !task
                     .last_run
-                    .map(|r| chrono::DateTime::from_timestamp(r as i64, 0))
-                    .flatten()
+                    .and_then(|r| chrono::DateTime::from_timestamp(r as i64, 0))
                     .map(|r| r.with_timezone(&now.timezone()).date_naive() == now.date_naive())
                     .unwrap_or(false)
         }

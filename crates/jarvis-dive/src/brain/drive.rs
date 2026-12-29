@@ -68,8 +68,6 @@ impl<'a> Drive<'a> {
         }
     }
 
-    /// Set the accessibility element table for the next turn.
-
     /// Attach a decider for risk scoring.
     pub fn with_decider(mut self, decider: &'a dyn Decider) -> Self {
         self.decider = Some(decider);

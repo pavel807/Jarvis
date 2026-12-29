@@ -7,11 +7,7 @@ use crate::tools::tool_call::ToolOutcome;
 /// Канонические действия интерфейса. Модель и быстрый путь могут прислать
 /// английское имя, русское слово или слитный вариант — приводим к одному.
 pub fn canonical_ui_action(raw: &str) -> Option<&'static str> {
-    let t = raw
-        .trim()
-        .to_lowercase()
-        .replace(' ', "_")
-        .replace('-', "_");
+    let t = raw.trim().to_lowercase().replace([' ', '-'], "_");
     Some(match t.as_str() {
         "open_view"
         | "view"
@@ -579,7 +575,7 @@ pub fn window_half_from_prompt(
         .split_whitespace()
         .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
         .filter(|w| !w.is_empty() && !STOP.contains(w))
-        .find_map(|w| lookup(w));
+        .find_map(lookup);
     Some(ToolCall::Window {
         action: if left { "half_left" } else { "half_right" }.to_string(),
         app: Some(app.unwrap_or_else(|| "активное".to_string())),
@@ -795,9 +791,7 @@ pub fn window_request_from_prompt(prompt: &str) -> Option<(String, Option<String
     } else if has(&["восстанови", "восстановить", "верни", "верните", "вернуть"])
     {
         "restore"
-    } else if focus_verb {
-        "focus"
-    } else if has(&["покажи", "показать"]) && target.is_some() {
+    } else if focus_verb || (has(&["покажи", "показать"]) && target.is_some()) {
         "focus"
     } else {
         return None;

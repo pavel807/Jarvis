@@ -123,7 +123,7 @@ pub fn remember_seen_chat(chat_id: i64, name: Option<&str>, username: Option<&st
     let mut chats = load_seen_chats();
     remember_seen_chat_in(&mut chats, chat_id, name, username, unix_now());
     // Свежие сверху: список открывают именно из-за последнего.
-    chats.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
+    chats.sort_by_key(|c| std::cmp::Reverse(c.last_seen));
     chats.truncate(200);
     save_seen_chats(&chats);
 }
@@ -165,7 +165,7 @@ pub fn remember_seen_chat_in(
 pub fn remember_seen_channel(chat_id: i64, name: Option<&str>, username: Option<&str>) {
     let mut chats = load_seen_chats();
     remember_seen_channel_in(&mut chats, chat_id, name, username, unix_now());
-    chats.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
+    chats.sort_by_key(|c| std::cmp::Reverse(c.last_seen));
     chats.truncate(200);
     save_seen_chats(&chats);
 }
@@ -534,19 +534,19 @@ pub fn lookup_in(contacts: &[Contact], name: &str) -> Lookup {
     }
     if chat_ids.is_empty() {
         // Может, назвали прямо chat_id.
-        if let Some(id) = explicit_id {
-            if let Some(contact) = contacts.iter().find(|c| c.chat_id == id) {
-                return confirmed(contact);
-            }
+        if let Some(id) = explicit_id
+            && let Some(contact) = contacts.iter().find(|c| c.chat_id == id)
+        {
+            return confirmed(contact);
         }
         return Lookup::Unknown;
     }
     if chat_ids.len() > 1 {
         // Уточнение чатом снимает неоднозначность: «Мама 42».
-        if let Some(id) = explicit_id {
-            if let Some(contact) = matched.iter().find(|c| c.chat_id == id) {
-                return confirmed(contact);
-            }
+        if let Some(id) = explicit_id
+            && let Some(contact) = matched.iter().find(|c| c.chat_id == id)
+        {
+            return confirmed(contact);
         }
         let mut variants: Vec<(String, i64)> = Vec::new();
         for contact in &matched {
@@ -577,10 +577,10 @@ pub fn confirmed(contact: &Contact) -> Lookup {
 /// Отделить уточнение по chat_id: «Мама 42» — имя и чат.
 pub fn split_chat_id(name: &str) -> (String, Option<i64>) {
     let trimmed = name.trim();
-    if let Some((head, tail)) = trimmed.rsplit_once(' ') {
-        if let Ok(id) = tail.trim().parse::<i64>() {
-            return (head.trim().to_string(), Some(id));
-        }
+    if let Some((head, tail)) = trimmed.rsplit_once(' ')
+        && let Ok(id) = tail.trim().parse::<i64>()
+    {
+        return (head.trim().to_string(), Some(id));
     }
     (trimmed.to_string(), None)
 }

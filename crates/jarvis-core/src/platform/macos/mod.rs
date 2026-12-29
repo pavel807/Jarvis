@@ -43,6 +43,7 @@ pub use browser::read_browser_page;
 pub use messaging::known_contacts;
 pub use messaging::messages_buddies;
 pub use messaging::send_message;
+pub(crate) use messaging::unique_contact_number;
 pub use notes::add_note;
 pub use notes::create_event;
 pub use system::bluetooth_enabled;

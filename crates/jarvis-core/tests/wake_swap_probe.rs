@@ -36,8 +36,10 @@ fn swap_phrase() {
         return;
     };
     let stt = Arc::new(Mutex::new(model));
-    let mut cfg = CtcConfig::default();
-    cfg.threshold = -0.13;
+    let cfg = CtcConfig {
+        threshold: -0.13,
+        ..Default::default()
+    };
 
     // Горячая замена, как в приложении: новый детектор + предзаполнение
     // окна хвостом pre-roll (1 с истории).
