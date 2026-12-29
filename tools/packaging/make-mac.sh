@@ -12,7 +12,7 @@ pkgbuild --component "$PWD/Jarvis.app" --install-location /Applications --identi
 pkgutil --expand "$out/Jarvis-macOS-arm64.pkg" "$work/package"
 python3 -m venv "$work/venv"
 "$work/venv/bin/python" -m pip install --disable-pip-version-check 'dmgbuild==1.6.6'
-export JARVIS_DMG_BACKGROUND="$work/background.png"
+export JARVIS_DMG_BACKGROUND="$work/background.tiff"
 xcrun swift tools/packaging/Backdrop.swift "$JARVIS_DMG_BACKGROUND"
 dmg="$out/Jarvis-macOS-arm64.dmg"
 "$work/venv/bin/dmgbuild" -s tools/packaging/dmg-settings.py Jarvis "$work/Jarvis.dmg"
