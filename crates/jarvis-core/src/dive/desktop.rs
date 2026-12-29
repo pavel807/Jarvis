@@ -26,10 +26,22 @@ pub(super) fn run(
             line,
         })
     };
+    let bound = select(req.app.as_deref(), &stop, report)?;
+    if req.launch_only() {
+        return Ok(format!("Окно {} на экране.", bound.process_name()));
+    }
+    run_bound(bound, req, stop, show, report)
+}
+
+pub(super) fn select(
+    app: Option<&str>,
+    stop: &impl Fn() -> bool,
+    report: impl Fn(String),
+) -> Result<Bound, String> {
     if stop() {
         return Err("Управление остановлено.".into());
     }
-    if let Some(name) = req.app.as_deref() {
+    if let Some(name) = app {
         if !policy::app_name(name) || !drive::application_allowed(name) || policy::browser(name) {
             return Err("Для этой команды выберите обычное приложение.".into());
         }
@@ -54,29 +66,22 @@ pub(super) fn run(
                 }
                 platform::app_open(exact)?;
             }
-        } else if req.launch_only() {
-            return Ok(format!("{name} уже на экране."));
         }
     }
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut warned = false;
     let mut tick = 0usize;
-    let mut bound = loop {
+    loop {
         if stop() {
             return Err("Управление остановлено.".into());
         }
         let message = match Bound::select() {
-            Ok(b)
-                if req
-                    .app
-                    .as_deref()
-                    .is_none_or(|name| controls::matches_process(name, b.process_name())) =>
-            {
-                break b;
+            Ok(b) if app.is_none_or(|name| controls::matches_process(name, b.process_name())) => {
+                return Ok(b);
             }
             Ok(_) => format!(
                 "Выберите окно «{}». В другом окне ничего не нажимаю.",
-                req.app.as_deref().unwrap_or("приложение")
+                app.unwrap_or("приложение")
             ),
             Err(msg) => msg,
         };
@@ -84,7 +89,7 @@ pub(super) fn run(
             return Err(message);
         }
         if !warned {
-            report(match &req.app {
+            report(match app {
                 Some(name) => format!("Выберите окно {name}"),
                 None => "Выберите окно приложения".into(),
             });
@@ -93,11 +98,17 @@ pub(super) fn run(
         std::thread::sleep(Duration::from_millis(
             [18, 30, 50, 80].get(tick).copied().unwrap_or(100),
         ));
-        tick += 1;
-    };
-    if req.launch_only() {
-        return Ok(format!("Окно {} на экране.", bound.process_name()));
+        tick = tick.saturating_add(1);
     }
+}
+
+fn run_bound(
+    mut bound: Bound,
+    req: &controls::Request,
+    stop: impl Fn() -> bool,
+    show: impl Fn(Cue),
+    report: impl Fn(String),
+) -> Result<String, String> {
     if req.app.is_none() && Native::browser().is_some() {
         let (page, _) = bound.observe()?;
         if page.window.app == App::Browser {

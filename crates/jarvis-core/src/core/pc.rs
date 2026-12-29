@@ -59,8 +59,8 @@ fn ui(events: &EventTx, action: &str) -> Option<ToolOutcome> {
         Err(_) => Some(ToolOutcome::fail("Окно Jarvis недоступно.")),
     }
 }
-fn player(action: &str, events: &EventTx) -> Option<ToolOutcome> {
-    let key = match action {
+pub(crate) fn player_key(action: &str) -> Option<&'static str> {
+    Some(match action {
         "identify" => "identify",
         "play" => "player_play",
         "pause" => "player_pause",
@@ -68,7 +68,12 @@ fn player(action: &str, events: &EventTx) -> Option<ToolOutcome> {
         "previous" => "player_previous",
         "forward" => "player_forward",
         "back" => "player_back",
-        _ => return Some(ToolOutcome::fail("Неизвестная команда плеера.")),
+        _ => return None,
+    })
+}
+fn player(action: &str, events: &EventTx) -> Option<ToolOutcome> {
+    let Some(key) = player_key(action) else {
+        return Some(ToolOutcome::fail("Неизвестная команда плеера."));
     };
     if crate::desktop_intent::enabled() {
         return ui(events, key);

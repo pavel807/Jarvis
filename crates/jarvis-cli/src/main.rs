@@ -225,24 +225,6 @@ fn main() -> Result<()> {
         }
     };
 
-    // Фильтр говорящего: пайплайн speakrs грузится только когда фильтр
-    // включён (в Tauri-приложении так же) — в выключенном состоянии он
-    // не нужен, а модель грузить — лишние секунды и мегабайты.
-    let speaker_filter_on = settings
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .speaker_filter;
-    let speaker_gate = if speaker_filter_on {
-        jarvis_core::speaker::load_gate(&events_tx)
-    } else {
-        None
-    };
-    let (speaker_tx, speaker_rx) =
-        jarvis_core::speaker::spawn_speaker_worker(speaker_gate, Arc::new(AtomicBool::new(false)));
-    if speaker_filter_on {
-        let _ = speaker_tx.send(jarvis_core::speaker::SpeakerQuery::Rebuild);
-    }
-
     println!("🚀 Джарвис готов к работе!");
 
     let handles = EngineHandles {
@@ -258,8 +240,6 @@ fn main() -> Result<()> {
         llm_history: Arc::new(Mutex::new(Vec::new())),
         llm: shared_llm,
         events: events_tx,
-        speaker_tx,
-        speaker_rx,
     };
 
     match (say_phrase, model) {

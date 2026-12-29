@@ -72,6 +72,11 @@ mod tests {
 // Restrict the fast path to complete commands. In particular, "пауза"
 // without a player noun is already reserved for the assistant.
 fn media(text: &str) -> Option<(&'static str, Option<String>)> {
+    if let Some(crate::core::pc_intent::Intent::Player(action)) =
+        crate::core::pc_intent::parse(text)
+    {
+        return crate::core::pc::player_key(action).map(|key| (key, None));
+    }
     let s = text
         .trim()
         .trim_end_matches(['.', '!', '?', ','])
@@ -83,39 +88,6 @@ fn media(text: &str) -> Option<(&'static str, Option<String>)> {
         .or_else(|| command.strip_prefix("джарвис "))
         .unwrap_or(&command);
     let action = match command {
-        "поставь трек на паузу"
-        | "поставь на паузу музыку"
-        | "приостанови музыку"
-        | "поставь музыку на паузу"
-        | "останови музыку"
-        | "пауза музыки"
-        | "пауза плеера" => "player_pause",
-        "продолжи музыку"
-        | "продолжай музыку"
-        | "возобнови музыку"
-        | "сними музыку с паузы"
-        | "включи музыку"
-        | "запусти музыку" => "player_play",
-        "следующий трек"
-        | "включи следующий трек"
-        | "следующая песня"
-        | "переключи трек"
-        | "переключи музыку" => "player_next",
-        "предыдущий трек" | "включи предыдущий трек" | "предыдущая песня" => {
-            "player_previous"
-        }
-        "перемотай на 10 секунд вперед"
-        | "на 10 секунд вперед"
-        | "на десять секунд вперед"
-        | "перемотай на десять секунд вперед"
-        | "перемотай вперед на 10 секунд"
-        | "перемотай вперед на десять секунд" => "player_forward",
-        "перемотай на 10 секунд назад"
-        | "на 10 секунд назад"
-        | "на десять секунд назад"
-        | "перемотай на десять секунд назад"
-        | "перемотай назад на 10 секунд"
-        | "перемотай назад на десять секунд" => "player_back",
         "сделай громче"
         | "добавь громкость"
         | "увеличь громкость"

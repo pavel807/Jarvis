@@ -3,7 +3,7 @@
 //! Состав:
 //! - этот файл — захват микрофона, даунмикс и проигрывание WAV;
 //! - [`resample`] — потоковый ресемплинг;
-//! - [`speaker`] — фильтр говорящего (speakrs, десктоп);
+//! - [`echo_cancel`] — подавление акустического эха;
 //! - [`speech`] — сообщения аудио-конвейера;
 //! - [`tts`] — синтез речи и плеер;
 //! - [`tts_engine`] — контракт движка синтеза;
@@ -11,9 +11,8 @@
 //! - [`tts_state`] — состояние синтеза;
 //! - [`tts_gigaedge`] — движок GigaEdge через audio.cpp.
 
+pub mod echo_cancel;
 pub mod resample;
-#[cfg(not(target_os = "ios"))]
-pub mod speaker;
 pub mod speech;
 pub mod tts;
 pub mod tts_engine;
@@ -428,9 +427,12 @@ pub struct OutputPlayer {
 
 impl OutputPlayer {
     pub fn new() -> Result<Self> {
-        Self::with_stop(Arc::new(AtomicBool::new(false)))
+        Self::with_stop(Arc::new(AtomicBool::new(false)), Default::default())
     }
-    pub(super) fn with_stop(stop: Arc<AtomicBool>) -> Result<Self> {
+    pub(super) fn with_stop(
+        stop: Arc<AtomicBool>,
+        reference: echo_cancel::Playback,
+    ) -> Result<Self> {
         // iOS: без активной сессии выходной стрим не играет (маршрут не выдан).
         #[cfg(target_os = "ios")]
         crate::voice::mic_access::activate_session()
@@ -462,24 +464,33 @@ impl OutputPlayer {
         let stream = device.build_output_stream(
             config,
             move |data: &mut [f32], _| {
-                // Zero-copy: пишем прямо в буфер устройства, без
-                // промежуточного Vec на каждый вызов колбэка.
-                let mut q = cb_queue.lock().unwrap_or_else(|e| e.into_inner());
-                if stop.load(Ordering::Acquire) {
+                // Enqueue can grow the queue. Never wait for it on the device thread.
+                let mut q = match cb_queue.try_lock() {
+                    Ok(q) => q,
+                    Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        data.fill(0.0);
+                        reference.push(data, sample_rate, channels);
+                        return;
+                    }
+                };
+                let take = if stop.load(Ordering::Acquire) {
                     cb_consumed.fetch_add(q.len(), Ordering::Relaxed);
                     q.clear();
-                    data.fill(0.0);
-                    return;
-                }
-                let take = data.len().min(q.len());
-                for (dst, src) in data.iter_mut().zip(q.drain(..take)) {
-                    *dst = src;
-                }
-                cb_consumed.fetch_add(take, Ordering::Relaxed);
+                    0
+                } else {
+                    let take = data.len().min(q.len());
+                    for (dst, src) in data.iter_mut().zip(q.drain(..take)) {
+                        *dst = src;
+                    }
+                    cb_consumed.fetch_add(take, Ordering::Relaxed);
+                    take
+                };
                 drop(q);
                 for dst in data.iter_mut().skip(take) {
                     *dst = 0.0;
                 }
+                reference.push(data, sample_rate, channels);
             },
             move |err| eprintln!("Output stream error: {err}"),
             None,

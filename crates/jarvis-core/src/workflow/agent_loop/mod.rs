@@ -33,6 +33,41 @@ mod action;
 #[cfg(test)]
 mod tests;
 
+// Legacy UI tools return snapshots. Neither their arguments nor those snapshots
+// may bypass the window planner's permission and target checks.
+fn window_route(raw: &str, parsed: &tools::ToolParse) -> Option<crate::dive::WindowRoute> {
+    use crate::dive::WindowRoute;
+    use tools::ToolCall as T;
+    match parsed {
+        tools::ToolParse::Call(T::UiRead | T::ScreenRead) => Some(WindowRoute::Observe),
+        tools::ToolParse::Call(
+            T::UiClick { .. } | T::UiType { .. } | T::UiMenu { .. } | T::DesktopInput { .. },
+        ) => Some(WindowRoute::Act),
+        _ if window_proposal(raw) => Some(WindowRoute::Act),
+        _ => None,
+    }
+}
+
+/// Routing signal, not an executable tool. The model supplies no goal, command or coordinates.
+fn window_proposal(raw: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Proposal {
+        name: String,
+        args: serde_json::Value,
+    }
+    let canonical = tools::tool_guard::canon_tags(raw);
+    canonical
+        .trim()
+        .strip_prefix("<tool>")
+        .and_then(|s| s.strip_suffix("</tool>"))
+        .is_some_and(|s| {
+            serde_json::from_str::<Proposal>(s).is_ok_and(|p| {
+                p.name == "ui_task" && p.args.as_object().is_some_and(|args| args.is_empty())
+            })
+        })
+}
+
 /// Процент громкости/яркости из фразы: «поставь громкость на 30»,
 /// «громкость 30», «яркость 50 процентов». Числа словами STT пишет цифрами;
 /// для «громче/тише» есть дельта от текущего уровня, это не сюда.
@@ -742,9 +777,10 @@ pub(crate) fn ask_part(
             };
             format!(
                 "{chat}\nСегодняшняя дата: {}.\nКороткие уточнения и местоимения связывай с последним обсуждаемым предметом. Учитывай условия темы, не повторяй уже выполненные действия. Если непонятно, о чём речь, переспроси.\n{commands_block}{}\nЕсли просьба совпадает с командой пользователя, \
-                 вызови run_command с её именем; иначе просто ответь.",
+                 вызови run_command с её точным именем. Каталог — сокращения, а не предел возможностей. {}",
                 crate::core::text::today_russian(),
-                crate::core::memory::prompt_for(&prompt)
+                crate::core::memory::prompt_for(&prompt),
+                router::WINDOW_ROUTE
             )
         };
 
@@ -852,6 +888,7 @@ pub(crate) fn ask_part(
         // разбора), и только если модель решила, что это вопрос, — текст.
         let canon_text = crate::tools::tool_guard::canon_tags(&text);
         if !is_context_prompt(system)
+            && !window_proposal(&canon_text)
             && let tools::ToolParse::Failed(reason) = tools::parse_final(&canon_text)
             && canon_text.trim_start().starts_with("<tool>")
         {
@@ -889,6 +926,7 @@ pub(crate) fn ask_part(
             started.elapsed(),
             text.chars().count()
         );
+
         // В разговорном режиме модель тоже может вызвать инструмент —
         // пользовательские команды из каталога.
         let parsed = tools::parse_final(&text);
@@ -902,7 +940,40 @@ pub(crate) fn ask_part(
             );
             return;
         }
+        if let Some(route) = window_route(&text, &parsed) {
+            if system == CHAT_SYSTEM_PROMPT {
+                crate::dive::delegate_window(route, &prompt, &audio_tx, &events, &shared, &cancel);
+            } else {
+                speak_cancelable(
+                    &audio_tx,
+                    &events,
+                    "Запросите работу с окном отдельно.",
+                    &cancel,
+                );
+            }
+            return;
+        }
+        if matches!(
+            parsed,
+            tools::ToolParse::Call(tools::ToolCall::ClipboardRead)
+        ) {
+            speak_cancelable(
+                &audio_tx,
+                &events,
+                "Попросите прочитать буфер обмена отдельной командой.",
+                &cancel,
+            );
+            return;
+        }
         if let tools::ToolParse::Call(mut call) = parsed {
+            if system == CHAT_SYSTEM_PROMPT && crate::commands::missing_shortcut(&call) {
+                // No tool was executed. Replan the user's goal with the actual capabilities.
+                let system = router::action_prompt_for(&prompt);
+                action::run_action(
+                    &shared, &system, &prompt, 0.5, &audio_tx, &events, &cancel, &history,
+                );
+                return;
+            }
             // Как в run_action: web_search без запроса — запрос есть фраза.
             if let tools::ToolCall::WebSearch { query } = &mut call
                 && query.trim().is_empty()
@@ -950,7 +1021,10 @@ pub(crate) fn ask_part(
                             "Результат инструмента:\n{}\n\nВопрос пользователя: {prompt}. \
                              Ответь коротко по существу на его основе, без упоминаний \
                              «инструмент» и «результаты поиска».",
-                            outcome.detail.chars().take(2500).collect::<String>()
+                            untrusted_block(
+                                "результат",
+                                &outcome.detail.chars().take(2500).collect::<String>()
+                            )
                         );
                         let summary = guard
                             .as_mut()
@@ -1650,6 +1724,16 @@ fn untrusted_source(call: &tools::ToolCall) -> Option<&'static str> {
     match call {
         tools::ToolCall::ReadPage { .. } | tools::ToolCall::BrowserJs { .. } => Some("страница"),
         tools::ToolCall::WebSearch { .. } => Some("поиск"),
+        tools::ToolCall::UiRead
+        | tools::ToolCall::ScreenRead
+        | tools::ToolCall::UiClick { .. }
+        | tools::ToolCall::UiMenu { .. }
+        | tools::ToolCall::UiType { .. } => Some("окно"),
+        tools::ToolCall::FileRead { .. }
+        | tools::ToolCall::FileList { .. }
+        | tools::ToolCall::FileSearch { .. }
+        | tools::ToolCall::FileGlob { .. }
+        | tools::ToolCall::ClipboardRead => Some("локальные данные"),
         _ => None,
     }
 }

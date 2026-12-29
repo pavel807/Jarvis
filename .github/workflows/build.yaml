@@ -95,6 +95,12 @@ jobs:
           if (!(Test-Path $iscc)) { $iscc = (Get-Command ISCC.exe).Source }
           & $iscc tools\packaging\Jarvis.iss
           if ($LASTEXITCODE -ne 0 -or !(Test-Path 'release-files\Jarvis-Windows-x64-Setup.exe')) { throw 'No installer' }
+      - name: Verify install, update and uninstall with a temporary user profile
+        shell: pwsh
+        timeout-minutes: 8
+        env:
+          JARVIS_RUNNER_TYPE: ${{ runner.environment }}
+        run: ./tools/packaging/check-windows-installer.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-win

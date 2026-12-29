@@ -65,6 +65,16 @@ pub fn dispatch(
     stop_audio: Arc<AtomicBool>,
 ) -> Option<bool> {
     let original = text::prompt_for_llm(raw);
+    // One screen goal must keep its full wording, including dependent steps.
+    #[cfg(any(windows, target_os = "macos"))]
+    if (jarvis_dive::drive::pilot::window_goal(raw, false).is_some()
+        || jarvis_dive::drive::pilot::request(raw).is_some())
+        && !phrases::clauses(&original)
+            .iter()
+            .any(|p| phrases::quiet(p) || phrases::alarm_stop(p))
+    {
+        return None;
+    }
     let pieces = phrases::clauses(&original);
     let turn = llm::request_snapshot();
     let file_request = files::begin(

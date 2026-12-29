@@ -39,11 +39,6 @@ weather_city = "Москва"
 assistant_name = "Джарвис"
 user_name = ""
 barge_in = true
-# Постоянный профиль владельца: без образцов или модели голосовые команды отклоняются.
-speaker_filter = false
-# Первый голос на 90 секунд после последней принятой реплики. Нужны модели speakrs.
-speaker_focus = true
-speaker_threshold = 0.6
 
 # --- Telegram ---
 telegram_bot_token = ""

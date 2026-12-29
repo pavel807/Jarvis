@@ -212,7 +212,11 @@ impl CommandsConfig {
         words.remove(0);
 
         let target = words.join(" ");
-        if target.trim().is_empty() {
+        if target.trim().is_empty()
+            || words
+                .iter()
+                .any(|w| matches!(*w, "не" | "или" | "кроме" | "затем"))
+        {
             return None;
         }
 
@@ -223,9 +227,7 @@ impl CommandsConfig {
             None => self.find_command_in(&target).or_else(|| {
                 if !opening
                     || words.len() > 5
-                    || words
-                        .iter()
-                        .any(|w| matches!(*w, "не" | "или" | "и" | "затем" | "кроме"))
+                    || words.contains(&"и")
                     || crate::io::request::request_is_path(&target)
                     || crate::io::request::request_is_media(&target)
                 {
@@ -238,6 +240,14 @@ impl CommandsConfig {
                     .collect();
                 if apps.is_empty() {
                     return None;
+                }
+                // A unique full app name is stronger evidence than similarity to its aliases.
+                let mut exact = apps
+                    .iter()
+                    .copied()
+                    .filter(|c| c.name.trim().to_lowercase() == target);
+                if let Some(cmd) = exact.next() {
+                    return exact.next().is_none().then(|| (cmd.clone(), 0));
                 }
                 let scores = crate::embeddings::shared()?
                     .scores(
@@ -1034,6 +1044,18 @@ pub fn run_command_from(
             cmd.name
         )),
     }
+}
+
+/// Check only for an absent shortcut. A failed or blocked real action must never be retried by another route.
+pub(crate) fn missing_shortcut(call: &crate::tools::ToolCall) -> bool {
+    let crate::tools::ToolCall::RunCommand { name, args } = call else {
+        return false;
+    };
+    if args.is_empty() && crate::agent::sound::sound_action(name).is_some() {
+        return false;
+    }
+    CommandsConfig::load(&paths::commands_file())
+        .is_ok_and(|cfg| cfg.find_command_by_name(name).is_none())
 }
 
 /// [`run_command_from`] с чтением свежего commands.toml с диска — учитывает

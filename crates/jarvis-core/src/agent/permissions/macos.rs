@@ -63,6 +63,24 @@ pub fn microphone(ask: bool) -> State {
     }
 }
 
+pub(crate) const ACCESSIBILITY_HINT: &str = "Включите Jarvis в Системных настройках → Конфиденциальность и безопасность → Универсальный доступ. Если он уже включён, удалите его из списка и добавьте запущенную копию Jarvis.app заново";
+
+/// Prompt only on an explicit screen read in the desktop app, never during a status scan.
+pub(crate) fn require_screen_accessibility() -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static PROMPTED: AtomicBool = AtomicBool::new(false);
+    if accessibility(false) == State::Allowed {
+        return Ok(());
+    }
+    if crate::desktop_intent::enabled()
+        && !PROMPTED.swap(true, Ordering::Relaxed)
+        && accessibility(true) == State::Allowed
+    {
+        return Ok(());
+    }
+    anyhow::bail!("{ACCESSIBILITY_HINT}")
+}
+
 pub fn accessibility(ask: bool) -> State {
     if crate::agent::auto::ax_native::trusted() {
         return State::Allowed;

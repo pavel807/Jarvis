@@ -118,60 +118,6 @@ const VOICE_FILES: &[(&str, &str, u64, &str)] = &[
         10728166,
         "0870f9c0f06a677f7e939e7765ae3a5d9582f2a6d7e7258176ecd1a3eab96cef",
     ),
-    (
-        "speakrs/segmentation-3.0.safetensors",
-        "speakrs/segmentation-3.0.safetensors",
-        5897576,
-        "88e7883cf56f679170e162419efddf970f929915281ebce80e351c42b5a7115d",
-    ),
-    (
-        "speakrs/wespeaker-multimask-tail.safetensors",
-        "speakrs/wespeaker-multimask-tail.safetensors",
-        26527656,
-        "b97b090ceebcf10924732ad4552a2d867d76d38dcc1409a13687a6ba71ff1ef3",
-    ),
-    (
-        "speakrs/wespeaker-voxceleb-resnet34.min_num_samples.txt",
-        "speakrs/wespeaker-voxceleb-resnet34.min_num_samples.txt",
-        4,
-        "e4df891c484d7abb985dadf539fa1883a646dab6337af5cae4159c587b7050cc",
-    ),
-    (
-        "speakrs/plda_lda.npy",
-        "speakrs/plda_lda.npy",
-        131200,
-        "e20c9b012bebd1aabda5a38a127e63a43cf35debdc502715fc143e2fb6bc3c4b",
-    ),
-    (
-        "speakrs/plda_tr.npy",
-        "speakrs/plda_tr.npy",
-        131200,
-        "e700b68cb319de3fafb5fa093eb9222c23c447084741f8d3a533640d425510ee",
-    ),
-    (
-        "speakrs/plda_mu.npy",
-        "speakrs/plda_mu.npy",
-        1152,
-        "d286d48acf99bbc1ed1502fed0a3e361ae5626ce1870c8be9f7397c5e47886c6",
-    ),
-    (
-        "speakrs/plda_psi.npy",
-        "speakrs/plda_psi.npy",
-        1152,
-        "d7128c9ed2f28a9781971805131129f077c04f948e2df12e52dcdb99f2b4e5f5",
-    ),
-    (
-        "speakrs/plda_mean1.npy",
-        "speakrs/plda_mean1.npy",
-        2176,
-        "e424c0c352182aa8e0f555dec1f3b30e29a20b9ed6b25d339f112af92e51e36f",
-    ),
-    (
-        "speakrs/plda_mean2.npy",
-        "speakrs/plda_mean2.npy",
-        640,
-        "6f6fb708a2037197b5b84ffeaa8f140cb878088fbecd6ab042ad26a7691bd2cf",
-    ),
 ];
 
 fn verified(path: &Path, bytes: u64, hash: &str) -> Result<bool> {
@@ -233,7 +179,12 @@ fn install_voice_files(prefix: &str, progress: &mut dyn FnMut(u8)) -> Result<()>
                 }
             },
         )
-        .with_context(|| format!("Не удалось установить {remote}"))?;
+        .with_context(|| {
+            format!(
+                "Не удалось установить {}",
+                remote.rsplit('/').next().unwrap_or(remote)
+            )
+        })?;
         done += bytes;
     }
     progress(100);
@@ -427,6 +378,39 @@ pub fn ensure_gigaedge_with_progress(progress: &mut dyn FnMut(u8)) -> Result<()>
     install_voice_files("gigaedge-tts/", progress)
 }
 
+// Retry the original GET, not a short-lived signed CDN redirect. No file has
+// been opened yet, so retries cannot overwrite or mix partially received data.
+fn open_download(url: &str) -> Result<ureq::http::Response<ureq::Body>> {
+    use ureq::Error;
+    let mut delays = [10, 30].into_iter();
+    loop {
+        ensure_not_cancelled()?;
+        let error = match agent_download().get(url).call() {
+            Ok(response) => return Ok(response),
+            Err(error) => error,
+        };
+        if !matches!(
+            error,
+            Error::Timeout(_)
+                | Error::ConnectionFailed
+                | Error::HostNotFound
+                | Error::Io(_)
+                | Error::StatusCode(408 | 429 | 500 | 502 | 503 | 504)
+        ) {
+            return Err(error).context("Сервер не смог передать файл модели");
+        }
+        let Some(ticks) = delays.next() else {
+            return Err(error).context(
+                "Не удалось подключиться после трёх попыток. Проверьте сеть и повторите загрузку",
+            );
+        };
+        for _ in 0..ticks {
+            ensure_not_cancelled()?;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
 /// Качает `url` в `dest`, дёргая `progress(pct)` по мере роста файла.
 /// HTTP-загрузка в процессе: ureq проходит редиректы GitHub/HF, размер берём
 /// из Content-Length ответа. Внешние curl/tar не нужны ни на одной ОС —
@@ -441,12 +425,9 @@ fn download(
     hash: Option<&str>,
     progress: &mut dyn FnMut(u8),
 ) -> Result<()> {
-    let response = agent_download()
-        .get(url)
-        .call()
-        .with_context(|| format!("запрос {url} не удался"))?;
+    let response = open_download(url)?;
     if response.status().as_u16() != 200 {
-        bail!("{} вернул HTTP {}", url, response.status());
+        bail!("Сервер загрузки вернул HTTP {}", response.status());
     }
     let expected = if required_bytes > 0 {
         required_bytes
@@ -571,7 +552,7 @@ mod tests {
     #[test]
     #[ignore = "requires packaged Jarvis models"]
     fn voice_bundle_matches_runtime() {
-        assert_eq!(VOICE_FILES.len(), 13);
+        assert_eq!(VOICE_FILES.len(), 4);
         assert!(voice_verified_in(&crate::paths::models_dir()).unwrap());
     }
 
@@ -580,7 +561,7 @@ mod tests {
     fn voice_download_checks_before_replacement() {
         let temp = tempfile::tempdir().unwrap();
         let dest = temp.path().join("sample");
-        let &(remote, _, size, hash) = VOICE_FILES.iter().find(|file| file.2 == 4).unwrap();
+        let &(remote, _, size, hash) = VOICE_FILES.iter().min_by_key(|file| file.2).unwrap();
         let url = format!("{VOICE_URL}/{remote}");
         std::fs::write(&dest, b"old").unwrap();
         assert!(download(&url, &dest, size, Some("wrong"), &mut |_| {}).is_err());

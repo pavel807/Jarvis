@@ -64,8 +64,6 @@ block2 = "0.6"
 # самого Джарвиса — «Джарвис хочет управлять Музыкой» — и его можно выдать
 # один раз, вместо поиска нужного пункта в Системных настройках.
 [target.'cfg(target_os = "macos")'.dependencies]
-# CoreML для фильтра говорящего включается только на macOS.
-speakrs = { workspace = true, features = ["coreml", "cpu"] }
 # burn на macOS — нативный Metal (MSL), а не трансляция в WGSL:
 # заметно быстрее и ближе к точности fp32.
 burn = { workspace = true, features = ["metal"] }
@@ -99,7 +97,6 @@ uzu = { git = "https://github.com/trymirai/uzu", rev = "9b7528e964d1452fbe8a3f30
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-speakrs = { workspace = true, features = ["cpu"] }
 # Эмбеддинги wake word считаются этим же энкодером: на macOS Accelerate
 # уже включён, на Linux при желании добавь features = ["mkl"] (сборка
 # скачивает MKL) — без BLAS окно 1.2 с считается за ~2 с вместо ~0.1 с.
@@ -110,9 +107,6 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "time"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 jarvis-endpoint = { path = "../adaptive/endpoint" }
-# Windows считает на CPU, как Linux: без этого speakrs падает на сборке
-# с «needs an inference backend».
-speakrs = { workspace = true, features = ["cpu"] }
 # UI Automation — Windows-эквивалент macOS Accessibility: чтение дерева
 # элементов UI, клики и ввод по именам элементов (ui_read/ui_click/ui_type/
 # ui_menu). xa11y уже в дереве зависимостей (autocore), провайдер
@@ -197,10 +191,6 @@ path = "examples/probes/request_probe.rs"
 [[example]]
 name = "resample_check"
 path = "examples/probes/resample_check.rs"
-
-[[example]]
-name = "speaker_probe"
-path = "examples/probes/speaker_probe.rs"
 
 [[example]]
 name = "stt_smoke"

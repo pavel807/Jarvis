@@ -246,7 +246,7 @@ pub fn start_screen_dialog(
         {
             return None;
         }
-        start_inner(text, audio, events, model, None, true)
+        start_inner(text, audio, events, model, None, Entry::Dialog)
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -371,7 +371,10 @@ pub fn active() -> bool {
 }
 pub fn recognizes(text: &str) -> bool {
     #[cfg(any(windows, target_os = "macos"))]
-    if screen_question(text) || live::sight::has_answer(text) {
+    if screen_question(text)
+        || live::sight::has_answer(text)
+        || pilot::window_goal(text, false).is_some()
+    {
         return true;
     }
     #[cfg(target_os = "macos")]
@@ -452,6 +455,12 @@ fn local(text: &str) -> Option<Result<Job, String>> {
     if let Some(req) = calls::parse(text) {
         return Some(Ok(Job::Call(req)));
     }
+    if let Some(task) = pilot::window_goal(text, false)
+        && !crate::store::commands::matches_user_command(text)
+        && controls::parse(text, false).is_none()
+    {
+        return Some(automatic(task));
+    }
     #[cfg(any(windows, target_os = "macos"))]
     if screen_question(text) && !crate::store::commands::matches_user_command(text) {
         if !live::sight::enabled() {
@@ -525,7 +534,7 @@ pub fn start(
     events: EventTx,
     model: llm::SharedLlm,
 ) -> Option<JoinHandle<()>> {
-    start_inner(text, audio, events, model, None, false)
+    start_inner(text, audio, events, model, None, Entry::Local)
 }
 pub(crate) fn start_in_sequence(
     text: &str,
@@ -534,28 +543,103 @@ pub(crate) fn start_in_sequence(
     model: llm::SharedLlm,
     token: Arc<AtomicBool>,
 ) -> Option<JoinHandle<()>> {
-    start_inner(text, audio, events, model, Some(token), false)
+    start_inner(text, audio, events, model, Some(token), Entry::Local)
 }
+enum Entry {
+    Local,
+    #[cfg(any(windows, target_os = "macos"))]
+    Dialog,
+    Goal(pilot::Task),
+}
+
+pub(crate) enum WindowRoute {
+    Observe,
+    Act,
+}
+
+/// A model selects the planner, never the target or a replacement goal.
+/// Do not route generated text through `local`, which also accepts calls and macros.
+pub(crate) fn delegate_window(
+    route: WindowRoute,
+    text: &str,
+    audio: &Sender<AudioMessage>,
+    events: &EventTx,
+    model: &llm::SharedLlm,
+    cancel: &Arc<AtomicBool>,
+) {
+    if cancel.load(Ordering::Acquire) {
+        return;
+    }
+    let entry = match route {
+        #[cfg(any(windows, target_os = "macos"))]
+        WindowRoute::Observe => Entry::Dialog,
+        #[cfg(not(any(windows, target_os = "macos")))]
+        WindowRoute::Observe => {
+            llm::speak(audio, events, "Просмотр окна недоступен.");
+            return;
+        }
+        WindowRoute::Act => {
+            let Some(task) = pilot::window_goal(text, true) else {
+                llm::speak(
+                    audio,
+                    events,
+                    "Уточните, что нужно сделать в выбранном окне. Ничего не нажимал.",
+                );
+                return;
+            };
+            Entry::Goal(task)
+        }
+    };
+    if let Some(job) = start_inner(
+        text,
+        audio.clone(),
+        events.clone(),
+        model.clone(),
+        Some(cancel.clone()),
+        entry,
+    ) && job.join().is_err()
+        && !cancel.load(Ordering::Acquire)
+    {
+        llm::speak(
+            audio,
+            events,
+            "Управление окном прервалось. Проверьте результат.",
+        );
+    }
+}
+
+fn automatic(task: pilot::Task) -> Result<Job, String> {
+    #[cfg(any(windows, target_os = "macos"))]
+    if !live::sight::enabled() {
+        return Err("В Dive включите «Всегда видеть экран», чтобы я мог выполнить задачу в окне. Для облачной модели отдельно разрешите доступ к окну.".into());
+    }
+    Ok(Job::Live(task))
+}
+
 fn start_inner(
     text: &str,
     audio: Sender<AudioMessage>,
     events: EventTx,
     model: llm::SharedLlm,
     parent: Option<Arc<AtomicBool>>,
-    _dialog: bool,
+    entry: Entry,
 ) -> Option<JoinHandle<()>> {
     #[cfg(target_os = "macos")]
     calls::before_turn(text);
     #[cfg(any(windows, target_os = "macos"))]
     menu::before(text);
-    #[cfg(any(windows, target_os = "macos"))]
-    let parsed = if _dialog {
-        Ok(Job::Screen(text.to_owned(), false))
-    } else {
-        local(text)?
+    let parsed = match entry {
+        #[cfg(any(windows, target_os = "macos"))]
+        Entry::Dialog => {
+            if live::sight::enabled() {
+                Ok(Job::Screen(text.to_owned(), false))
+            } else {
+                Err("Просмотр выключен. В Dive включите «Всегда видеть экран».".into())
+            }
+        }
+        Entry::Goal(task) => automatic(task),
+        Entry::Local => local(text)?,
     };
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let parsed = local(text)?;
     let parsed = if parent.is_some() && matches!(parsed, Ok(Job::Menu(_))) {
         #[cfg(any(windows, target_os = "macos"))]
         menu::clear();

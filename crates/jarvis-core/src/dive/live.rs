@@ -278,7 +278,12 @@ pub(super) fn run(
         mode: task.mode,
         point: None,
     };
-    let expected = if let Some(target) = pilot::opening(task)? {
+    #[cfg(target_os = "macos")]
+    crate::permissions::macos::require_screen_accessibility().map_err(|e| e.to_string())?;
+    let app = pilot::named_application(task)?;
+    let expected = if app.is_none()
+        && let Some(target) = pilot::opening(task)?
+    {
         cue.line = "Открываю указанное окно".into();
         update(&cue, 0, false);
         Some(pilot::open_window(
@@ -289,7 +294,27 @@ pub(super) fn run(
     } else {
         None
     };
-    let mut selection = Bound::select();
+    let mut selection = if let Some(name) = app.as_deref() {
+        let os = Native::default();
+        Ok(super::desktop::select(
+            Some(name),
+            &|| token.load(Ordering::Acquire) || os.escape(),
+            |line| {
+                update(
+                    &Cue {
+                        line,
+                        step: 0,
+                        mode: task.mode,
+                        point: None,
+                    },
+                    0,
+                    false,
+                );
+            },
+        )?)
+    } else {
+        Bound::select()
+    };
     if selection.is_err() && expected.is_none() {
         'choose: for i in (1..=4).rev() {
             cue.line = format!("Выберите окно · {i} с");

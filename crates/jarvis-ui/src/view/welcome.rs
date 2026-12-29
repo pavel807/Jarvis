@@ -147,7 +147,7 @@ impl JarvisView {
         let p = crate::theme::palette();
         let mut panel = div().flex().flex_col().gap_3().w_full().text_color(p.text)
             .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Jarvis Voice"))
-            .child(div().text_sm().text_color(p.text_soft).whitespace_normal().child("Распознавание и синтез речи, проверка голоса и поиск по смыслу. Все четыре модели работают на устройстве."));
+            .child(div().text_sm().text_color(p.text_soft).whitespace_normal().child("Распознавание и синтез речи, поиск по смыслу. Все три модели работают на устройстве."));
         match self.downloads.get(backend::VOICE) {
             Some(Transfer::Running { pct, .. }) => {
                 let value = pct.unwrap_or(0);
@@ -186,7 +186,7 @@ impl JarvisView {
                             .child(error.clone()),
                     );
                 }
-                panel = panel.child(div().text_sm().text_color(p.text_soft).whitespace_normal().child("Для голоса нужен весь пакет. С Hugging Face загрузятся только недостающие или повреждённые файлы — до 1,82 ГБ."))
+                panel = panel.child(div().text_sm().text_color(p.text_soft).whitespace_normal().child("Для голоса нужен весь пакет. С Hugging Face загрузятся только недостающие или повреждённые файлы — до 1,78 ГБ."))
                     .child(Button::new("install-voice").primary().label(if state.is_some() {"Повторить загрузку"} else {"Скачать Jarvis Voice"}).on_click(cx.listener(|v,_,_,cx| {
                         if v.downloads.begin(backend::VOICE) {
                             if let Err(error) = backend::download_model(&v.backend, backend::VOICE) { v.downloads.finish(backend::VOICE,Err(error)); }

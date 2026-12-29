@@ -221,6 +221,16 @@ pub fn clauses(input: &str) -> Vec<String> {
         } else if c == ' ' && (tail.len() > 120 || !quiet(tail)) {
             continue;
         }
+        // A bare title after a media noun (e.g. «включи песню Стоп») is payload.
+        if c == ' '
+            && join.is_none()
+            && matches!(
+                normal(left).split_whitespace().last(),
+                Some("песню" | "трек" | "композицию" | "альбом")
+            )
+        {
+            continue;
+        }
         if !action(tail) || !action(left) {
             continue;
         }
@@ -293,6 +303,7 @@ pub fn clauses(input: &str) -> Vec<String> {
             normal(left).split_whitespace().next(),
             Some(
                 "скажи"
+                    | "подскажи"
                     | "расскажи"
                     | "объясни"
                     | "прочитай"

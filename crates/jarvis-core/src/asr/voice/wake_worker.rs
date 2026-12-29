@@ -102,8 +102,6 @@ enum WakeCtl {
 pub struct WakeReply {
     /// Срабатывание активационной фразы (если было).
     pub hit: Option<WakeHit>,
-    /// Audio of the actual detection, not a later microphone ring snapshot.
-    pub(crate) activation: Arc<[f32]>,
     /// Счёт последнего окна — для диагностики порога.
     pub score: Option<f32>,
     /// Что услышала модель в последнем окне (дословный декод).
@@ -138,7 +136,6 @@ fn keep_pending_hit(slot: &Option<WakeReply>, reply: &mut WakeReply) {
     if let Some(prev) = slot.as_ref()
         && let Some(h) = prev.hit.as_ref()
     {
-        reply.activation = Arc::clone(&prev.activation);
         reply.hit = Some(WakeHit {
             name: h.name.clone(),
             score: h.score,
@@ -187,7 +184,13 @@ impl WakeWorker {
                     };
                 loop {
                     // Команды (сброс, смена модели) — приоритетнее звука.
-                    while let Ok(cmd) = ctl_rx.try_recv() {
+                    loop {
+                        let cmd = match ctl_rx.try_recv() {
+                            Ok(cmd) => cmd,
+                            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                            // Release the shared Metal model when the audio loop exits.
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                        };
                         match cmd {
                             WakeCtl::Reset => {
                                 det.reset();
@@ -246,11 +249,6 @@ impl WakeWorker {
                     let admissible = det.admissible();
                     let mut slot = r.lock().unwrap_or_else(|e| e.into_inner());
                     let mut reply = WakeReply {
-                        activation: if hit.is_some() {
-                            Arc::from(det.activation_window())
-                        } else {
-                            Arc::default()
-                        },
                         hit,
                         score,
                         decoded,
@@ -310,11 +308,6 @@ mod tests {
 
     fn reply(hit: Option<WakeHit>) -> WakeReply {
         WakeReply {
-            activation: if hit.is_some() {
-                Arc::from([0.4, 0.2])
-            } else {
-                Arc::default()
-            },
             hit,
             score: Some(-0.02),
             decoded: "жарвис".into(),
@@ -336,7 +329,6 @@ mod tests {
         })));
         let mut next = reply(None);
         keep_pending_hit(&pending, &mut next);
-        assert_eq!(&*next.activation, &[0.4, 0.2]);
         assert!(next.hit.is_some(), "срабатывание не должно затереться");
     }
 

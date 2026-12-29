@@ -207,24 +207,22 @@ fn tts_retry_after_install_clears_startup_failure() {
 }
 
 #[test]
-#[ignore = "requires local GigaEdge and speakrs CPU weights"]
-fn speaker_embedding_from_synthesized_audio() -> anyhow::Result<()> {
-    let mut pipeline = speakrs::OwnedDiarizationPipeline::from_dir(
-        models_dir().join("speakrs"),
-        speakrs::ExecutionMode::Cpu,
-    )?;
+#[ignore = "requires local GigaEdge"]
+fn synthetic_playback_is_suppressed() -> anyhow::Result<()> {
     let engine = GigaEdgeEngine::load("jarvis")?;
-    let audio = engine.speak(
-        "Добрый день, я готов к работе. Это проверка голосового профиля и распознавания речи.",
-        1.0,
-    )?;
-    let pcm = jarvis_core::resample::resample_buffer(&audio, 24_000, 16_000);
-    let result = pipeline.run(&pcm)?;
-    assert!(result.embeddings.rows().into_iter().any(|chunk| {
-        chunk
-            .rows()
-            .into_iter()
-            .any(|v| v.iter().all(|x| x.is_finite()) && v.iter().any(|x| x.abs() > 1e-6))
-    }));
+    let pcm = jarvis_core::resample::resample_buffer(
+        &engine.speak("Добрый день, я готов к работе.", 1.0)?,
+        24000,
+        16000,
+    );
+    let reference = jarvis_core::audio::echo_cancel::Playback::default();
+    let mut dsp = reference.filter();
+    let mut mic = pcm.clone();
+    for block in mic.chunks_mut(320) {
+        reference.push(block, 16000, 1);
+        dsp.process(block);
+    }
+    let energy = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>();
+    assert!(energy(&mic) < energy(&pcm) * 0.01);
     Ok(())
 }

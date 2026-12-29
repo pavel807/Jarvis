@@ -84,8 +84,11 @@ pub(crate) fn osascript(script: &str) -> Result<String, String> {
 /// сразу подсказываем, где включить.
 pub(crate) fn friendly_access_error(err: &str) -> String {
     let lower = err.to_lowercase();
-    if lower.contains("assistive access") || lower.contains("assistiveaccess") {
-        "macOS не разрешает управлять окнами. Системные настройки → Конфиденциальность и безопасность → Универсальный доступ — включи Jarvis".into()
+    if lower.contains("-25211")
+        || lower.contains("assistive access")
+        || lower.contains("assistiveaccess")
+    {
+        crate::permissions::macos::ACCESSIBILITY_HINT.into()
     } else if lower.contains("send keystrokes") || lower.contains("not allowed to send") {
         "macOS не разрешает нажимать клавиши. Системные настройки → Конфиденциальность и безопасность → Универсальный доступ — включи Jarvis".into()
     } else if lower.contains("not authorized") || lower.contains("-1743") {

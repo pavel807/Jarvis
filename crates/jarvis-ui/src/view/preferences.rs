@@ -367,7 +367,6 @@ impl JarvisView {
                             let mut next = v.settings.clone();
                             match id {
                                 "toggle-tts" => next.tts_speak_answers = !next.tts_speak_answers,
-                                "toggle-focus" => next.speaker_focus = !next.speaker_focus,
                                 "toggle-telegram" => next.telegram_execute = !next.telegram_execute,
                                 "toggle-llm-source" => {
                                     next.llm_source = if next.llm_source == "cloud" {
@@ -510,7 +509,6 @@ impl JarvisView {
                     .on_click(cx.listener(|this, _, _, cx| this.save_profile(cx)))))
             .child(card(p)
                 .child(section("Голос и модель"))
-                .child(toggle_row("toggle-focus", "Один собеседник", "Сравнивать реплики с первым голосом до паузы в 90 секунд.", self.settings.speaker_focus))
                 .child(toggle_row("toggle-tts","Озвучивать ответы","Читать ответы голосом Джарвиса",self.settings.tts_speak_answers))
                 .child(toggle_row("toggle-llm-source","Облачная модель",if self.settings.llm_source=="cloud"{"Запросы получает выбранный провайдер"}else{"Ответы генерируются на этом компьютере"},self.settings.llm_source=="cloud"))
                 .child(div().text_xs().text_color(p.text_muted).child(format!("Текущая модель: {}", self.status.llm_model.clone().unwrap_or_else(|| "не выбрана".into())))))

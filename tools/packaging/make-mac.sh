@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 test -x Jarvis.app/Contents/MacOS/Jarvis
-out="$PWD/release-files"
+out="${JARVIS_RELEASE_DIR:-$PWD/release-files}"
 mkdir -p "$out"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

@@ -112,6 +112,7 @@ pub fn current_voice() -> String {
 }
 
 pub struct SharedTtsState {
+    playback: super::echo_cancel::Playback,
     deferred: AtomicBool,
     loader: Mutex<()>,
     pub(crate) history: Arc<Mutex<crate::engine::echo::Echo>>,
@@ -122,6 +123,9 @@ pub struct SharedTtsState {
 pub type SharedTts = Arc<SharedTtsState>;
 
 impl SharedTtsState {
+    pub fn echo_filter(&self) -> super::echo_cancel::EchoFilter {
+        self.playback.filter()
+    }
     /// Text-only sessions must not queue speech or time out waiting for an optional installation.
     pub fn defer_speech(&self) {
         self.deferred.store(true, Ordering::Release);
@@ -144,6 +148,7 @@ impl SharedTtsState {
     }
     pub fn new() -> Self {
         Self {
+            playback: Default::default(),
             deferred: AtomicBool::new(false),
             loader: Mutex::new(()),
             history: Arc::default(),
@@ -844,7 +849,10 @@ pub fn spawn_audio_player(
     let (tx, rx) = channel::<AudioMessage>();
 
     std::thread::spawn(move || {
-        let output = match OutputPlayer::with_stop(Arc::clone(&stop_audio_flag)) {
+        let output = match OutputPlayer::with_stop(
+            Arc::clone(&stop_audio_flag),
+            tts_shared.playback.clone(),
+        ) {
             Ok(o) => Some(o),
             Err(e) => {
                 logging::error(format!("❌ Не удалось открыть выходной аудиопоток: {e}"));

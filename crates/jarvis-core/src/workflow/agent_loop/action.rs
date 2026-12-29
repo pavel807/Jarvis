@@ -26,23 +26,22 @@ pub(super) fn run_action(
     };
     let mut loop_history = loop_history;
     let mut files = crate::workflow::files::Catalog::new(history);
-    // Наблюдение до действия: агент видит окна, плеер, буфер и счётчики,
-    // а не угадывает состояние системы по названию просьбы.
-    let observe_now = || crate::net::observe::brief(&crate::net::observe::snapshot());
+    // History may survive a backend switch. Keep implicit desktop snapshots out of it.
     // Детали просьбы: что пользователь уже назвал. Модель видит их и не
     // переспрашивает то, что сказано, — правило работает для любой команды.
     let note = crate::io::request::details_of(prompt).note();
     let mut user_msg = if note.is_empty() {
-        format!("{}\n\n{}", prompt, observe_now())
+        prompt.to_owned()
     } else {
-        format!("{}\n{}\n\n{}", prompt, note, observe_now())
+        format!("{prompt}\n{note}")
     };
     // Промпт шага не постоянен: после веб-поиска переключаемся на веб-промпт
     // (ответ строго по результатам), иначе модель продолжает «задачу».
     let mut active_system: String = system.to_string();
     // Режим исследования: web_search возвращает сниппеты модели для новых
     // поисков, а не сразу в озвучку (см. ветку WebSearch ниже).
-    let research = system == RESEARCH_SYSTEM_PROMPT;
+    let research = system.starts_with(RESEARCH_SYSTEM_PROMPT);
+    let mut missing_shortcut = false;
     let mut active_task: Option<crate::io::tasks::Task> = None;
     let mut nudged = false;
     // Дожим отдельно: модель могла ответить текстом на первом шаге, а
@@ -147,14 +146,8 @@ pub(super) fn run_action(
         }
     }
 
-    // Фиксированного потолка шагов нет: задача заканчивается, когда модель
-    // подтвердила результат или сработал детектор застревания. Число шагов —
-    // плохой ограничитель: настоящая работа занимает десятки шагов (открыть
-    // сайт, прочитать страницу, найти элемент в DOM, нажать, проверить), и
-    // потолок обрывал её на полпути. От бесконечного цикла защищают
-    // содержательные проверки: три одинаковых вызова подряд, три пустых или
-    // одинаковых результата, серия провалов browser_js и отмена.
-    for step in 1usize.. {
+    // Alternating tool calls can evade the adjacent-repeat guard.
+    for step in 1usize..=24 {
         if cancel.load(Ordering::Acquire) {
             return;
         }
@@ -241,7 +234,29 @@ pub(super) fn run_action(
             None => text,
         };
         let parsed = tools::parse_final(&text);
+        if let Some(route) = window_route(&text, &parsed) {
+            if research || active_task.is_some() || !done_calls.is_empty() {
+                speak_cancelable(
+                    audio_tx,
+                    events,
+                    "Для управления выбранным окном сформулируйте задачу отдельно.",
+                    cancel,
+                );
+            } else {
+                crate::dive::delegate_window(route, prompt, audio_tx, events, shared, cancel);
+            }
+            return;
+        }
         match parsed {
+            tools::ToolParse::Call(tools::ToolCall::ClipboardRead) => {
+                speak_cancelable(
+                    audio_tx,
+                    events,
+                    "Попросите прочитать буфер обмена отдельной командой.",
+                    cancel,
+                );
+                return;
+            }
             tools::ToolParse::Call(tools::ToolCall::TaskRun { id }) => {
                 let task = id
                     .and_then(crate::io::tasks::find)
@@ -262,6 +277,26 @@ pub(super) fn run_action(
             }
 
             tools::ToolParse::Call(call) => {
+                if crate::commands::missing_shortcut(&call) {
+                    if missing_shortcut {
+                        speak_cancelable(
+                            audio_tx,
+                            events,
+                            "Не смог подобрать безопасное действие. Уточните приложение и нужный результат.",
+                            cancel,
+                        );
+                        return;
+                    }
+                    missing_shortcut = true;
+                    loop_history.push((
+                        user_msg,
+                        "Подходящего сокращения нет. Ничего не выполнено.".into(),
+                    ));
+                    user_msg = format!(
+                        "Цель: {prompt}. Не используй run_command. Выбери доступный инструмент или ui_task для работы в окне. Если цель неоднозначна, задай вопрос."
+                    );
+                    continue;
+                }
                 println!("🔧 Tool call (шаг {step}): {call:?}");
                 // Алиас сайта («мэш», «меш») → настоящий адрес из словаря.
                 // Разбор здесь, а не в инструменте: дальше по коду адрес идёт
@@ -673,18 +708,11 @@ pub(super) fn run_action(
                             ""
                         };
                     let done_list = done_calls.join("; ");
-                    // Перечитывание после шага — обязательная часть цикла:
-                    // модель сверяет цель с фактом, а не с памятью. Снимок
-                    // окружения на macOS снимается несколько секунд (доступ
-                    // к окнам медленный) — говорим об этом, иначе пауза
-                    // выглядит как зависание.
-                    println!("🔭 Шаг {step}: смотрю обстановку");
-                    let observation = observe_now();
+
                     user_msg = format!(
                         "Результат инструмента ({status_note}): {brief}{empty_note}{app_note}\n\
                          Уже выполнено: {done_list}. Не повторяй эти команды.\n\
-                         {observation}\n\
-                         Сверь обстановка с целью: если цель ещё не подтверждена — следующий шаг; \
+                         Сверь результат с целью: если цель ещё не подтверждена — следующий шаг; \
                          если подтверждена — ответь коротко, без tool."
                     );
                 }
@@ -700,7 +728,8 @@ pub(super) fn run_action(
                 // Invalid or competing proposals must never execute by alias.
                 // Роутер не был уверен, а модель выдумала инструмент. Второй
                 // раз требовать tool бессмысленно: отвечаем как на вопрос.
-                if !force_tool && step == 1 {
+                if !force_tool && step == 1 && !reason.starts_with("неизвестный инструмент")
+                {
                     println!("↩️ Неуверенный action + выдуманный tool — отвечаю текстом");
                     speak(
                         audio_tx,
@@ -720,7 +749,7 @@ pub(super) fn run_action(
                     // исправлять их по-разному.
                     let advice = if reason.starts_with("неизвестный инструмент")
                     {
-                        "Такого инструмента нет."
+                        "Такого инструмента нет. Для задачи в выбранном окне используй ui_task без аргументов."
                     } else {
                         "Инструмент есть, но аргументы разобраны неверно — повтори с недостающими полями."
                     };
@@ -803,6 +832,15 @@ pub(super) fn run_action(
                         .to_string();
                     continue;
                 }
+                if missing_shortcut && done_calls.is_empty() {
+                    speak_cancelable(
+                        audio_tx,
+                        events,
+                        "Ничего не выполнил. Уточните, в каком приложении и какой результат нужен.",
+                        cancel,
+                    );
+                    return;
+                }
                 // Модель закончила задачу текстом: заучиваем всю цепочку
                 // выполненных шагов, чтобы повтор запроса отработал так же.
                 remember_task(&learned_steps);
@@ -822,4 +860,10 @@ pub(super) fn run_action(
             }
         }
     }
+    speak_cancelable(
+        audio_tx,
+        events,
+        "Достигнут лимит шагов. Проверьте результат перед продолжением.",
+        cancel,
+    );
 }

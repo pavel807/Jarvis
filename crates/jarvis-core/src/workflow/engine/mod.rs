@@ -2,7 +2,6 @@
 
 use crate::asr::stream_worker::{StreamCmd, StreamOut, spawn_stream_worker};
 use crate::asr::stt::Stt;
-use crate::audio::speaker::{FocusPurpose, SpeakerQuery, SpeakerReply, Verdict};
 use crate::audio::speech::AudioMessage;
 use crate::audio::{calculate_rms, spawn_stream};
 use crate::core::router;
@@ -27,12 +26,20 @@ use std::time::{Duration, Instant};
 
 pub(crate) mod echo;
 mod run;
+pub use run::BargeTracker;
 
 use run::{
-    BargeTracker, QUIET_START_SECS, command_start_expired, command_start_window,
-    followup_deadline_after, followup_expired_or_none, handle_transcript, normalize_gain,
-    quiet_start_floor, reset_phrase_state, speech_floor, update_noise_floor, verify_slice,
+    QUIET_START_SECS, command_start_expired, command_start_window, followup_deadline_after,
+    followup_expired_or_none, handle_transcript, normalize_gain, quiet_start_floor,
+    reset_phrase_state, speech_floor, update_noise_floor,
 };
+
+fn play_wake_ack(h: &EngineHandles) -> Result<()> {
+    let ack = paths::resolve_data_path(&get_global_config(&h.commands).reply_ack);
+    h.audio_tx
+        .send(AudioMessage::PlayWav(ack.to_string_lossy().into_owned()))
+        .context("Аудиоплеер остановлен")
+}
 
 pub const HISTORY_BUFFER_SECS: usize = 1;
 pub const MIC_LEVEL_INTERVAL_MS: u64 = 40;
@@ -47,11 +54,6 @@ pub const POST_SPEAK_GUARD_MS: u64 = 250;
 /// Предел ожидания результата распознавания. Зависший STT-воркер не должен
 /// оставлять ассистента в состоянии «распознаю» навсегда.
 pub const STT_TIMEOUT: Duration = Duration::from_secs(45);
-
-/// Сколько секунд звука после конца ответа Джарвиса сохраняется как
-/// пре-ролл следующей фразы. Пользователь нередко начинает говорить сразу
-/// после ответа — раньше этот хвост выбрасывался, и начало фразы терялось.
-pub const POST_SPEAK_KEEP_SECS: f32 = 0.6;
 
 /// Пре-ролл фразы: начало слова из кольца истории микрофона.
 ///
@@ -120,9 +122,6 @@ pub struct EngineHandles {
     pub llm_history: Arc<Mutex<Vec<ChatTurn>>>,
     pub llm: SharedLlm,
     pub events: EventTx,
-    /// Голосовой воркер: запросы верификации и ответы.
-    pub speaker_tx: std::sync::mpsc::SyncSender<SpeakerQuery>,
-    pub speaker_rx: Receiver<SpeakerReply>,
 }
 
 /// Per-frame audio controls only: never clone credentials or model catalogs in the mic loop.
@@ -133,35 +132,6 @@ struct AudioControls {
     max_command_duration_secs: f32,
     followup_window_secs: u64,
     command_start_window_secs: f32,
-    speaker_filter: bool,
-    speaker_focus: bool,
-    speaker_threshold: f32,
-}
-
-impl AudioControls {
-    fn speaker_mode(&self, paused: bool) -> Option<(bool, bool, u32)> {
-        (!paused && (self.speaker_focus || self.speaker_filter)).then_some((
-            self.speaker_focus,
-            self.speaker_filter,
-            self.speaker_threshold.to_bits(),
-        ))
-    }
-}
-
-#[test]
-fn owner_and_threshold_changes_invalidate_focus() {
-    let mut ctrl = AudioControls::from(&Settings::default());
-    ctrl.speaker_filter = true;
-    assert!(ctrl.speaker_mode(false).is_some());
-    ctrl.speaker_filter = false;
-    ctrl.speaker_focus = true;
-    let initial = ctrl.speaker_mode(false);
-    ctrl.speaker_filter = true;
-    assert_ne!(initial, ctrl.speaker_mode(false));
-    ctrl.speaker_filter = false;
-    ctrl.speaker_threshold = 0.8;
-    assert_ne!(initial, ctrl.speaker_mode(false));
-    assert_eq!(ctrl.speaker_mode(true), None);
 }
 
 impl From<&Settings> for AudioControls {
@@ -173,24 +143,13 @@ impl From<&Settings> for AudioControls {
             max_command_duration_secs: s.max_command_duration_secs,
             followup_window_secs: s.followup_window_secs,
             command_start_window_secs: s.command_start_window_secs,
-            speaker_filter: s.speaker_filter,
-            speaker_focus: s.speaker_focus,
-            speaker_threshold: s.speaker_threshold,
         }
     }
 }
 
-struct FocusCheck {
-    tx: SyncSender<SpeakerQuery>,
-    threshold: f32,
-    owner: bool,
-    pad: usize,
-    preroll: usize,
-}
 struct SttJob {
     id: u64,
     samples: Vec<f32>,
-    focus: Option<FocusCheck>,
 }
 
 type Recognition = (u64, anyhow::Result<Option<String>>);
@@ -205,28 +164,6 @@ fn spawn_stt_worker(
     std::thread::spawn(move || {
         let semantic = echo::Semantic::default();
         while let Ok(job) = rx.recv() {
-            if let Some(check) = job.focus {
-                let samples = verify_slice(
-                    &job.samples,
-                    check.pad,
-                    check.preroll,
-                    wake::SAMPLE_RATE * 4 / 5,
-                );
-                if let Err(message) = crate::audio::speaker::check_command(
-                    &check.tx,
-                    samples,
-                    check.threshold,
-                    check.owner,
-                ) {
-                    if out_tx
-                        .send((job.id, Err(anyhow::Error::msg(message))))
-                        .is_err()
-                    {
-                        break;
-                    }
-                    continue;
-                }
-            }
             let mut stt = stt.lock().unwrap_or_else(|e| e.into_inner());
             let started = Instant::now();
             // Одна голова на все сценарии — e2e: пунктуация и регистр.
@@ -254,34 +191,162 @@ fn spawn_stt_worker(
     (tx, out_rx)
 }
 
+/// Local desktop sessions only: the profile name is not a speaker identity or an LLM prompt.
+pub fn answer_profile_question(
+    text: &str,
+    settings: &RwLock<Settings>,
+    audio: &Sender<AudioMessage>,
+    events: &EventTx,
+) -> bool {
+    let reply = {
+        let settings = settings.read().unwrap_or_else(|e| e.into_inner());
+        profile_reply(text, &settings)
+    };
+    let Some(reply) = reply else { return false };
+    llm::speak(audio, events, &reply);
+    llm::ask_done();
+    true
+}
+
+fn profile_reply(input: &str, settings: &Settings) -> Option<String> {
+    let assistant = match settings.assistant_name.trim() {
+        "" => "Джарвис",
+        name => name,
+    };
+    let name = text::clean_text(assistant);
+    let cleaned = clean_wakewords_and_prompt(input).replace('ё', "е");
+    let mut question = cleaned.as_str();
+    for prefix in [
+        name.as_str(),
+        "джервис",
+        "а",
+        "скажи",
+        "подскажи",
+        "напомни",
+        "мне",
+        "пожалуйста",
+        "ты помнишь",
+        "помнишь",
+        "ты знаешь",
+        "знаешь",
+    ] {
+        if let Some(rest) = question
+            .strip_prefix(prefix)
+            .and_then(|s| s.strip_prefix(' '))
+        {
+            question = rest;
+        }
+    }
+    for suffix in ["пожалуйста", name.as_str(), "джарвис", "джервис", "jarvis"]
+    {
+        if let Some(rest) = question
+            .strip_suffix(suffix)
+            .and_then(|s| s.strip_suffix(' '))
+        {
+            question = rest;
+        }
+    }
+    let user = settings.user_name.trim();
+    let user_reply = || {
+        if user.is_empty() {
+            "Имя пока не указано. Заполни поле «Ваше имя» в настройках.".to_string()
+        } else {
+            format!("Тебя зовут {user}.")
+        }
+    };
+    match question {
+        "кто ты" | "ты кто" => Some(format!(
+            "Я {assistant}, твой персональный голосовой ассистент."
+        )),
+        "как тебя зовут"
+        | "как зовут тебя"
+        | "как твое имя"
+        | "какое у тебя имя"
+        | "какое твое имя"
+        | "твое имя"
+        | "как тебя звать" => Some(format!("Меня зовут {assistant}.")),
+        "как меня зовут"
+        | "как зовут меня"
+        | "как мое имя"
+        | "какое мое имя"
+        | "какое у меня имя"
+        | "мое имя"
+        | "как меня звать"
+        | "кто я"
+        | "кто я такой"
+        | "кто я такая" => Some(user_reply()),
+        "как зовут твоего владельца"
+        | "как зовут владельца"
+        | "как зовут твоего хозяина"
+        | "кто твой владелец"
+        | "кто твой хозяин"
+        | "кто твой пользователь"
+        | "имя твоего владельца"
+        | "как зовут твоего пользователя" => Some(if user.is_empty() {
+            user_reply()
+        } else {
+            format!("Мой владелец — {user}.")
+        }),
+        "как зовут меня и тебя"
+        | "как зовут тебя и меня"
+        | "как меня зовут и как тебя зовут"
+        | "как тебя зовут и как меня зовут" => {
+            Some(format!("{} Меня зовут {assistant}.", user_reply()))
+        }
+        _ => None,
+    }
+}
+
 pub fn match_quick_social_response(text: &str, name: &str) -> Option<String> {
     use crate::core::text::clean_text;
 
     let cleaned = clean_text(text);
-    let words: Vec<&str> = cleaned.split_whitespace().collect();
-
-    if words
-        .iter()
-        .any(|&w| matches!(w, "спасибо" | "спасибочки" | "благодарю" | "спс" | "мерси"))
-    {
+    let name_key = clean_text(name);
+    let phrase = cleaned
+        .split_whitespace()
+        .filter(|w| {
+            !matches!(*w, "джарвис" | "jarvis" | "jarviz" | "джарвиз" | "эй") && *w != name_key
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let phrase = phrase.as_str();
+    if matches!(
+        phrase,
+        "спасибо"
+            | "спасибочки"
+            | "благодарю"
+            | "спс"
+            | "мерси"
+            | "спасибо тебе"
+            | "спасибо большое"
+            | "большое спасибо"
+            | "благодарю тебя"
+            | "спасибо за помощь"
+    ) {
         Some("Пожалуйста! Рад помочь.".into())
-    } else if words.iter().any(|&w| {
-        matches!(
-            w,
-            "привет" | "здравствуй" | "здорово" | "приветствую" | "хай"
-        )
-    }) {
+    } else if matches!(
+        phrase,
+        "привет"
+            | "здравствуй"
+            | "здравствуйте"
+            | "здорово"
+            | "приветствую"
+            | "хай"
+            | "доброе утро"
+            | "добрый день"
+            | "добрый вечер"
+    ) {
         Some("Привет! Чем могу помочь?".into())
-    } else if words
-        .iter()
-        .any(|&w| matches!(w, "пока" | "прощай" | "отключись"))
-        || cleaned.contains("до свидания")
-    {
+    } else if matches!(
+        phrase,
+        "пока" | "прощай" | "отключись" | "до свидания" | "спасибо пока" | "до встречи"
+    ) {
         Some("До связи!".into())
-    } else if cleaned.contains("как дела") || cleaned.contains("как ты") {
+    } else if matches!(
+        phrase.strip_prefix("привет ").unwrap_or(phrase),
+        "как дела" | "как ты" | "как у тебя дела" | "как твои дела"
+    ) {
         Some("Всё отлично, готов к работе!".into())
-    } else if cleaned.contains("кто ты") || cleaned.contains("как тебя зовут") {
-        Some(format!("Я {name}, твой персональный голосовой ассистент."))
     } else {
         None
     }
@@ -291,35 +356,6 @@ pub fn match_quick_social_response(text: &str, name: &str) -> Option<String> {
 pub enum Outcome {
     Wake,
     Followup,
-}
-
-/// Ждёт вердикт фильтра говорящего с ожидаемым `id`, пропуская устаревшие
-/// проверки (фоновые проверки перебивания). Таймаут — тоже
-/// [`Verdict::Unverified`]: при включённом фильтре фраза не проходит без
-/// проверки (fail-closed).
-pub fn wait_for_verdict(
-    rx: &Receiver<SpeakerReply>,
-    expected_id: u64,
-    timeout: Duration,
-) -> Verdict {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Verdict::Unverified("фильтр не ответил вовремя");
-        }
-        match rx.recv_timeout(left) {
-            Ok(SpeakerReply::Verified { id, verdict }) => {
-                if id == expected_id {
-                    return verdict;
-                }
-                // Ответ чужого запроса (например, фоновой проверки перебивания
-                // прошлой реплики): не наш вердикт, ждём свой.
-                continue;
-            }
-            Err(_) => return Verdict::Unverified("фильтр не ответил вовремя"),
-        }
-    }
 }
 
 /// Однократная обработка фразы без микрофона (CLI `--say`): тот же путь
@@ -524,11 +560,10 @@ pub fn run_engine(stt: Stt, mut h: EngineHandles) -> Result<()> {
     // Сколько сэмплов было именно речью (а не тишиной) в текущей фразе.
     let mut voiced_samples = 0usize;
     let mut stt_id = 0_u64;
-    let mut speaker_mode = None;
-    let mut reset_focus = false;
-    let mut activation: Option<(wake::WakeHit, Receiver<Verdict>, Instant)> = None;
+    let mut was_paused = false;
+    let mut dsp = h.shared_tts.echo_filter();
+    let mut guard_until = Instant::now();
     let mut response: Option<(std::thread::JoinHandle<()>, Instant)> = None;
-    let mut last_hold = Instant::now();
     // Оценка фонового шума комнаты: по ней поднимаем порог речи, чтобы
     // вентилятор/улица не запускали распознавание.
     let mut noise_floor = 0.0f32;
@@ -539,10 +574,10 @@ pub fn run_engine(stt: Stt, mut h: EngineHandles) -> Result<()> {
         s.barge_in
     };
     let mut barge = BargeTracker::new(barge_enabled);
-    // A candidate is not an interruption until both voice and text pass.
+    // A candidate is not an interruption until both DSP and text pass.
     // Restore this state on rejection; even an untrusted energy spike during a
     // notification must not open the command window or renew its deadline.
-    let mut candidate: Option<(AppState, usize)> = None;
+    let mut candidate: Option<AppState> = None;
     // Звук, дождавшийся своей очереди на обработку. Канал микрофона вмещает
     // 128 чанков по ~85 мс — это ~11 секунд звука. Раньше здесь дропались
     // старые чанки («свежесть важнее полноты»), но это ломало непрерывность:
@@ -574,12 +609,12 @@ pub fn run_engine(stt: Stt, mut h: EngineHandles) -> Result<()> {
         // поэтому текст в интерфейсе живой.
         let settings_snap =
             AudioControls::from(&*h.settings.read().unwrap_or_else(|e| e.into_inner()));
-        let focus = settings_snap.speaker_focus || settings_snap.speaker_filter;
         let paused = h.paused.load(Ordering::Acquire);
-        let next_mode = settings_snap.speaker_mode(paused);
-        if speaker_mode != next_mode {
-            reset_focus |= speaker_mode.is_some();
-            speaker_mode = next_mode;
+        if paused != was_paused {
+            was_paused = paused;
+            dsp = h.shared_tts.echo_filter();
+            was_speaking = false;
+            guard_until = Instant::now();
             stt_id = stt_id
                 .checked_add(1)
                 .ok_or_else(|| anyhow::anyhow!("Слишком много фраз"))?;
@@ -587,7 +622,6 @@ pub fn run_engine(stt: Stt, mut h: EngineHandles) -> Result<()> {
             processing_since = None;
             state = AppState::WaitingForWakeWord;
             stream_final = None;
-            activation = None;
             candidate = None;
             response = None;
             followup_deadline = None;
@@ -607,16 +641,6 @@ pub fn run_engine(stt: Stt, mut h: EngineHandles) -> Result<()> {
                 anyhow::bail!("Поток распознавания остановлен");
             }
         }
-        if reset_focus {
-            match h.speaker_tx.try_send(SpeakerQuery::ResetFocus) {
-                Ok(()) => reset_focus = false,
-                Err(std::sync::mpsc::TrySendError::Full(_)) => {
-                    std::thread::sleep(Duration::from_millis(10));
-                    continue;
-                }
-                Err(_) => anyhow::bail!("Проверка голоса остановлена"),
-            }
-        }
         let playing = h.is_speaking.load(Ordering::Acquire);
         history
             .lock()
@@ -628,26 +652,11 @@ pub fn run_engine(stt: Stt, mut h: EngineHandles) -> Result<()> {
         });
         if response.is_some() && !generating {
             response = None;
-            if focus && last_outcome_followup {
+            if last_outcome_followup {
                 followup_deadline = Some(Instant::now() + Duration::from_secs(listen_window_secs));
             }
         }
-        if focus
-            && !paused
-            && (playing || generating)
-            && last_hold.elapsed() >= Duration::from_secs(5)
-            && h.speaker_tx.try_send(SpeakerQuery::HoldFocus).is_ok()
-        {
-            last_hold = Instant::now();
-        }
-        if activation
-            .as_ref()
-            .is_some_and(|(_, _, started)| started.elapsed() >= Duration::from_secs(12))
-        {
-            activation = None;
-            wake_worker.reset();
-        }
-        let live = streaming && !focus && candidate.is_none();
+        let live = streaming && candidate.is_none();
         while let Ok(out) = stream_rx.try_recv() {
             if !live {
                 continue;
@@ -734,9 +743,7 @@ pub fn run_engine(stt: Stt, mut h: EngineHandles) -> Result<()> {
                 processing_since = None;
                 barge.reset_playback();
                 wake_pending = None;
-                state = candidate
-                    .take()
-                    .map_or(AppState::WaitingForCommand, |(prior, _)| prior);
+                state = candidate.take().unwrap_or(AppState::WaitingForCommand);
                 command_buffer.clear();
                 has_speech_started = false;
                 silence_samples = 0;
@@ -746,12 +753,9 @@ pub fn run_engine(stt: Stt, mut h: EngineHandles) -> Result<()> {
             match stt_rx.try_recv() {
                 Ok((id, _)) if id != stt_id => continue,
                 Ok((_, res)) => {
-                    state = candidate.map_or(AppState::WaitingForCommand, |(prior, _)| prior);
+                    state = candidate.unwrap_or(AppState::WaitingForCommand);
                     processing_since = None;
 
-                    // Пока шло распознавание, пользователь мог снова позвать
-                    // «Джарвис». Это не команда, а новый вызов: старую фразу
-                    // выбрасываем и открываем окно слушания заново.
                     // Пока шло распознавание, пользователь мог снова позвать
                     // «Джарвис». Текущую работу отменяем, но уже сказанную
                     // команду не выбрасываем: она распознана, и пользователь её
@@ -760,7 +764,7 @@ pub fn run_engine(stt: Stt, mut h: EngineHandles) -> Result<()> {
                     if interrupt {
                         barge.reset_playback();
                     }
-                    let wake_again = wake_pending.take().filter(|_| !focus && !interrupt);
+                    let wake_again = wake_pending.take().filter(|_| !interrupt);
                     let text = match res {
                         Ok(Some(t)) => t,
                         Ok(None) => {
@@ -774,19 +778,17 @@ pub fn run_engine(stt: Stt, mut h: EngineHandles) -> Result<()> {
                         }
                         Err(e) => {
                             eprintln!("⚠️ Ошибка распознавания: {e}");
-                            if focus {
-                                h.events
-                                    .send(JarvisEvent::Error {
-                                        message: e.to_string(),
-                                    })
-                                    .context("Не удалось сообщить о проверке голоса")?;
-                            }
+                            h.events
+                                .send(JarvisEvent::Error {
+                                    message: e.to_string(),
+                                })
+                                .context("Не удалось сообщить об ошибке распознавания")?;
                             command_buffer.clear();
                             has_speech_started = false;
                             silence_samples = 0;
                             voiced_samples = 0;
 
-                            if !interrupt && !focus && followup_expired_or_none(followup_deadline) {
+                            if !interrupt && followup_expired_or_none(followup_deadline) {
                                 let global_cfg = get_global_config(&h.commands);
                                 let _ = h
                                     .audio_tx
@@ -847,12 +849,7 @@ pub fn run_engine(stt: Stt, mut h: EngineHandles) -> Result<()> {
                             score,
                         });
                         // Отклик — как при обычном срабатывании.
-                        let global_cfg = get_global_config(&h.commands);
-                        let ack = paths::resolve_data_path(&global_cfg.reply_ack);
-                        let _ = h
-                            .audio_tx
-                            .send(AudioMessage::PlayWav(ack.to_string_lossy().to_string()));
-                        std::thread::sleep(Duration::from_millis(60));
+                        play_wake_ack(&h)?;
                         reset_phrase_state(
                             &mut command_buffer,
                             &mut has_speech_started,
@@ -860,7 +857,6 @@ pub fn run_engine(stt: Stt, mut h: EngineHandles) -> Result<()> {
                             &mut voiced_samples,
                         );
                         quiet_streak = 0;
-                        while h.speaker_rx.try_recv().is_ok() {}
                         wake_worker.reset();
                         audio_history.clear();
                         // Пустая фраза — просто ждём новую команду. Непустая
@@ -887,9 +883,6 @@ pub fn run_engine(stt: Stt, mut h: EngineHandles) -> Result<()> {
                         });
                     }
 
-                    // «Распознано» печатаем после вердикта фильтра: иначе в
-                    // консоли чужая фраза выглядела принятой, хотя она отброшена.
-
                     println!("📝 Распознано: {:?}", text);
 
                     let _ = h
@@ -903,16 +896,8 @@ pub fn run_engine(stt: Stt, mut h: EngineHandles) -> Result<()> {
                         let outcome = handle_transcript(&text, &h, &mut rng);
                         h.audio_tx = player;
                         response = Some((worker, Instant::now()));
-                        if focus {
-                            if matches!(outcome, Outcome::Wake) {
-                                // All non-noise Wake outcomes are explicit silence requests.
-                                reset_focus = true;
-                                response = None;
-                            } else {
-                                h.speaker_tx
-                                    .send(SpeakerQuery::HoldFocus)
-                                    .context("Проверка голоса остановлена")?;
-                            }
+                        if matches!(outcome, Outcome::Wake) {
+                            response = None;
                         }
                         outcome
                     } else {
@@ -1010,10 +995,14 @@ pub fn run_engine(stt: Stt, mut h: EngineHandles) -> Result<()> {
                     mic_resampler
                 });
             mic_resampler_rate = native_sr;
+            dsp = h.shared_tts.echo_filter();
         }
         let mut chunk_16k = Vec::with_capacity(chunk.len() * wake::SAMPLE_RATE / native_sr + 64);
         mic_resampler.process(&chunk, &mut chunk_16k);
-
+        if chunk_16k.is_empty() {
+            continue;
+        }
+        dsp.process(&mut chunk_16k);
         // Уровень микрофона летит в UI всегда, даже пока Джарвис говорит или
         // LLM обрабатывает запрос: звук принимается, просто не обрабатывается
         // как команда. Без этого спектрограмма замирала на всё время ответа.
@@ -1056,14 +1045,13 @@ pub fn run_engine(stt: Stt, mut h: EngineHandles) -> Result<()> {
         if speaking_now && candidate.is_none() {
             was_speaking = true;
             audio_history.clear();
-            activation = None;
-            if state == AppState::Processing || (focus && state == AppState::WaitingForWakeWord) {
+            if state != AppState::WaitingForCommand {
                 continue;
             }
             let floor = speech_floor(settings_snap.silence_rms_threshold, noise_floor);
             if barge.on_playback_chunk(&chunk_16k, now, floor) {
                 command_buffer = barge.take_preroll();
-                candidate = Some((state, command_buffer.len()));
+                candidate = Some(state);
                 has_speech_started = true;
                 stream_final = None;
                 voiced_samples = command_buffer.len();
@@ -1088,29 +1076,8 @@ pub fn run_engine(stt: Stt, mut h: EngineHandles) -> Result<()> {
             silence_samples = 0;
             voiced_samples = 0;
             command_buffer.clear();
-            // Хвост не выбрасываем: пользователь нередко начинает говорить
-            // сразу после ответа, и раньше начало его фразы просто
-            // исчезало. Последние POST_SPEAK_KEEP_SECS уходят в пре-ролл
-            // следующей фразы.
-            let mut tail: Vec<f32> = Vec::new();
-            while let Ok(c) = mic_rx.try_recv() {
-                tail.extend_from_slice(&c);
-            }
-            while let Some(c) = pending_audio.pop_back() {
-                tail.extend_from_slice(&c);
-            }
-            let keep = (wake::SAMPLE_RATE as f32 * POST_SPEAK_KEEP_SECS) as usize;
-            if tail.len() > keep {
-                tail.drain(..tail.len() - keep);
-            }
-            for &sample in &tail {
-                if audio_history.len() >= history_capacity {
-                    audio_history.pop_front();
-                }
-                audio_history.push_back(sample);
-            }
             // Ответ закончился: окно уточнения начинается заново, если
-            // предыдущая реплика была вопросом владельца (а не шумом).
+            // предыдущая реплика была вопросом пользователя (а не шумом).
             if last_outcome_followup
                 && (settings_snap.followup_window_secs > 0
                     || crate::core::choice::remaining().is_some())
@@ -1118,12 +1085,13 @@ pub fn run_engine(stt: Stt, mut h: EngineHandles) -> Result<()> {
                 listen_window_secs = settings_snap.followup_window_secs;
                 followup_deadline = followup_deadline_after(listen_window_secs);
             }
-            std::thread::sleep(Duration::from_millis(POST_SPEAK_GUARD_MS));
-            audio_history.clear();
+            guard_until = now + Duration::from_millis(POST_SPEAK_GUARD_MS);
+        }
+        // Continue collecting filtered pre-roll without blocking the microphone.
+        if !speaking_now && now < guard_until && candidate.is_none() {
             continue;
         }
-
-        // Окно начала команды: после фразы-активации ждём, пока владелец
+        // Окно начала команды: после фразы-активации ждём, пока пользователь
         // заговорит. Не заговорил — возвращаемся в режим активации: иначе
         // второе «Джарвис» подряд уходило в команду и терялось.
         if command_start_expired(command_start_deadline, Instant::now(), has_speech_started) {
@@ -1134,7 +1102,6 @@ pub fn run_engine(stt: Stt, mut h: EngineHandles) -> Result<()> {
                     settings_snap.command_start_window_secs
                 );
                 state = AppState::WaitingForWakeWord;
-                reset_focus |= focus && !generating;
                 followup_deadline = None;
                 command_buffer.clear();
                 wake_worker.reset();
@@ -1150,10 +1117,9 @@ pub fn run_engine(stt: Stt, mut h: EngineHandles) -> Result<()> {
         }
 
         if let Some(deadline) = followup_deadline
-            && !(focus && (generating || playing))
+            && !generating
+            && !playing
             && state != AppState::Processing
-            // A pending utterance may finish but cannot renew the lease until verified.
-            && !(focus && has_speech_started)
             && Instant::now() > deadline
         {
             if state == AppState::WaitingForCommand && has_speech_started {
@@ -1183,7 +1149,6 @@ pub fn run_engine(stt: Stt, mut h: EngineHandles) -> Result<()> {
                 );
 
                 state = AppState::WaitingForWakeWord;
-                reset_focus |= focus;
                 last_outcome_followup = false;
                 command_buffer.clear();
                 wake_worker.reset();
@@ -1208,7 +1173,6 @@ pub fn run_engine(stt: Stt, mut h: EngineHandles) -> Result<()> {
                 // потоком. Здесь мы только кладём звук и забираем готовый
                 // результат — цикл микрофона не ждёт GPU никогда.
                 wake_worker.push_audio(chunk_16k);
-
                 let reply = wake_worker.take_reply();
 
                 // Диагностика: что «слышит» детектор — в журнал. С совпадением
@@ -1248,42 +1212,7 @@ pub fn run_engine(stt: Stt, mut h: EngineHandles) -> Result<()> {
                     }
                 }
 
-                let hit = if let Some((hit, rx, started)) = activation.take() {
-                    match rx.try_recv() {
-                        Ok(Verdict::Owner) => Some(hit),
-                        Err(TryRecvError::Empty) => {
-                            activation = Some((hit, rx, started));
-                            continue;
-                        }
-                        _ => {
-                            wake_worker.reset();
-                            None
-                        }
-                    }
-                } else if let Some((hit, window)) =
-                    reply.and_then(|r| r.hit.map(|hit| (hit, r.activation)))
-                {
-                    if focus {
-                        let (reply, rx) = sync_channel(0);
-                        let started = Instant::now();
-                        let query = SpeakerQuery::Focus {
-                            samples: window.to_vec(),
-                            threshold: settings_snap.speaker_threshold,
-                            require_owner: settings_snap.speaker_filter,
-                            purpose: FocusPurpose::Activation,
-                            reply,
-                            started,
-                        };
-                        if h.speaker_tx.try_send(query).is_ok() {
-                            activation = Some((hit, rx, started));
-                        }
-                        continue;
-                    }
-                    Some(hit)
-                } else {
-                    None
-                };
-                if let Some(d) = hit {
+                if let Some(d) = reply.and_then(|r| r.hit) {
                     eprintln!("🎯 Wake word: {} ({:.3})", d.name, d.score);
                     last_wake_decoded.clear();
                     let _ = h.events.send(JarvisEvent::WakeWordDetected {
@@ -1291,15 +1220,7 @@ pub fn run_engine(stt: Stt, mut h: EngineHandles) -> Result<()> {
                         score: d.score,
                     });
 
-                    let global_cfg = get_global_config(&h.commands);
-                    let ack = paths::resolve_data_path(&global_cfg.reply_ack);
-                    let _ = h
-                        .audio_tx
-                        .send(AudioMessage::PlayWav(ack.to_string_lossy().to_string()));
-
-                    // Небольшая пауза, чтобы хвост подтверждающего звука
-                    // не попал в буфер команды.
-                    std::thread::sleep(Duration::from_millis(60));
+                    play_wake_ack(&h)?;
 
                     wake_worker.reset();
                     audio_history.clear();
@@ -1308,7 +1229,7 @@ pub fn run_engine(stt: Stt, mut h: EngineHandles) -> Result<()> {
                     listen_window_secs = settings_snap.followup_window_secs;
                     followup_deadline =
                         Some(Instant::now() + Duration::from_secs(listen_window_secs));
-                    // Окно начала команды: ждём, пока владелец заговорит.
+                    // Окно начала команды: ждём, пока пользователь заговорит.
                     // Не заговорил — возвращаемся в режим активации.
                     command_start_deadline =
                         command_start_window(settings_snap.command_start_window_secs)
@@ -1414,10 +1335,6 @@ pub fn run_engine(stt: Stt, mut h: EngineHandles) -> Result<()> {
                             .send(StreamCmd::Push(normalize_gain(&chunk_16k).into_owned()));
                     }
 
-                    // Вердикт фильтра от прошлой фразы: текущая его не ждёт —
-                    // ответ вычитываем и выбрасываем.
-                    while h.speaker_rx.try_recv().is_ok() {}
-
                     // Конец фразы — по тишине: сколько секунд подряд звук ниже
                     // порога речи (silence_timeout_secs), либо исчерпан лимит
                     // длины фразы.
@@ -1440,7 +1357,7 @@ pub fn run_engine(stt: Stt, mut h: EngineHandles) -> Result<()> {
                         // Мало и буфера, и собственно речи — это шум, а не фраза.
                         let too_quiet = voiced_samples < min_voiced_samples;
                         if command_buffer.len() < min_command_samples || too_quiet {
-                            if let Some((prior, _)) = candidate.take() {
+                            if let Some(prior) = candidate.take() {
                                 state = prior;
                             }
                             barge.reset_playback();
@@ -1472,18 +1389,10 @@ pub fn run_engine(stt: Stt, mut h: EngineHandles) -> Result<()> {
                         stt_id = stt_id
                             .checked_add(1)
                             .ok_or_else(|| anyhow::anyhow!("Слишком много фраз"))?;
-                        let focus = focus.then(|| FocusCheck {
-                            tx: h.speaker_tx.clone(),
-                            threshold: settings_snap.speaker_threshold,
-                            owner: settings_snap.speaker_filter,
-                            pad,
-                            preroll: candidate.map_or(0, |(_, len)| len),
-                        });
                         if stt_tx
                             .send(SttJob {
                                 samples: padded,
                                 id: stt_id,
-                                focus,
                             })
                             .is_err()
                         {
@@ -1516,7 +1425,6 @@ pub fn run_engine(stt: Stt, mut h: EngineHandles) -> Result<()> {
                 let reply = wake_worker.take_reply();
                 if let Some(d) = reply.and_then(|r| r.hit)
                     && candidate.is_none()
-                    && !focus
                     && (!h.is_speaking.load(Ordering::SeqCst) || crate::io::timers::alarm_ringing())
                 {
                     eprintln!(

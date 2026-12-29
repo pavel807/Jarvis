@@ -313,6 +313,7 @@ struct Tree {
     area: bool,
     secure: bool,
     calculator: bool,
+    telegram: bool,
 }
 impl Tree {
     fn visit(&mut self, el: &Obj, inside: bool, depth: usize) {
@@ -372,6 +373,7 @@ impl Tree {
             "AXStaticText" | "AXText" => Some(Role::Text),
             _ => None,
         };
+        let mut preview = None;
         if let Some(role) = role
             && !el.bool_is("AXEnabled", false)
             && let (Some(p), Some(size)) = (el.xy("AXPosition", 1), el.xy("AXSize", 2))
@@ -413,7 +415,9 @@ impl Tree {
                 name = el.text("AXIdentifier")
             }
             let section_container = container && super::phone::section(&name);
-            if field || (!name.is_empty() && (!container || section_container)) {
+            let message_row =
+                self.telegram && !web && matches!(raw.as_str(), "AXRow" | "AXListItem");
+            if field || message_row || (!name.is_empty() && (!container || section_container)) {
                 let n = Node {
                     role,
                     name,
@@ -437,6 +441,9 @@ impl Tree {
                 };
                 // SAFETY: keep this AX reference alive exactly as long as the snapshot.
                 if let Some(r) = Obj::owned(unsafe { CFRetain(el.0) }) {
+                    if message_row {
+                        preview = Some(self.screen.nodes.len());
+                    }
                     self.refs.push(r);
                     self.screen.nodes.push(n)
                 }
@@ -459,6 +466,28 @@ impl Tree {
             self.visit(child, web, depth + 1);
             self.seen < 1300 && Instant::now() <= self.until
         });
+        // Telegram can expose the channel, preview and date as separate AXStaticText
+        // descendants. Retain the row handle; never press a child action or an OCR point.
+        if let Some(index) = preview
+            && let Some((row, children)) = self
+                .screen
+                .nodes
+                .get_mut(index..)
+                .and_then(|nodes| nodes.split_first_mut())
+        {
+            for child in children
+                .iter()
+                .filter(|n| n.role == Role::Text && !n.web)
+                .take(8)
+            {
+                if !row.name.contains(&child.name) {
+                    if !row.name.is_empty() {
+                        row.name.push(' ');
+                    }
+                    row.name.push_str(&child.name);
+                }
+            }
+        }
     }
 }
 impl Obj {
@@ -877,6 +906,8 @@ impl Native {
             area: false,
             secure: false,
             calculator: bound_process == Some("Calculator"),
+            telegram: bound_process
+                .is_some_and(|name| super::pilot::controls::matches_process("Telegram", name)),
         };
         t.visit(win, false, 0);
         if bound_process.is_some() && t.secure {

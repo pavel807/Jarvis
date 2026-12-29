@@ -206,6 +206,12 @@ fn contact(s: &str) -> Result<Step, String> {
     Ok(Step::Contact(who))
 }
 pub(super) fn web_step(s: &str) -> Result<Step, String> {
+    try_step(s)?
+        .ok_or_else(|| "Уточните действие на сайте. Например, «найди …» или «нажми на …».".into())
+}
+
+// Unknown grammar is not a policy refusal. Only the former can be replanned.
+pub(super) fn try_step(s: &str) -> Result<Option<Step>, String> {
     if let Some(q) = after(
         s,
         &[
@@ -221,7 +227,7 @@ pub(super) fn web_step(s: &str) -> Result<Step, String> {
             "поищи там",
         ],
     ) {
-        return Ok(Step::Search(argument(
+        return Ok(Some(Step::Search(argument(
             after(
                 q,
                 &[
@@ -234,7 +240,7 @@ pub(super) fn web_step(s: &str) -> Result<Step, String> {
                 ],
             )
             .unwrap_or(q),
-        )?));
+        )?)));
     }
     if let Some(n) = after(
         s,
@@ -278,18 +284,18 @@ pub(super) fn web_step(s: &str) -> Result<Step, String> {
         if restricted(&n) {
             return Err("Завершите это действие вручную. Я остановился перед нажатием.".into());
         }
-        return Ok(Step::Click(n));
+        return Ok(Some(Step::Click(n)));
     }
-    match clean(s).as_str() {
+    Ok(match clean(s).as_str() {
         "прокрути вниз" | "пролистай вниз" | "листай вниз" => {
-            Ok(Step::Scroll(1))
+            Some(Step::Scroll(1))
         }
         "прокрути вверх" | "пролистай вверх" | "листай вверх" => {
-            Ok(Step::Scroll(-1))
+            Some(Step::Scroll(-1))
         }
-        "назад" | "вернись назад" => Ok(Step::Back),
-        _ => Err("Уточните действие на сайте. Например, «найди …» или «нажми на …».".into()),
-    }
+        "назад" | "вернись назад" => Some(Step::Back),
+        _ => None,
+    })
 }
 pub(super) fn split_actions(s: &str) -> Vec<&str> {
     let mut steps = vec![];

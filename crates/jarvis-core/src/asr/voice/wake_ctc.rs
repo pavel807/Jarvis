@@ -1047,11 +1047,6 @@ pub struct CtcWakeEngine {
 }
 
 impl CtcWakeEngine {
-    /// Last normalized window submitted to GigaAM. Read immediately on hit.
-    pub(super) fn activation_window(&self) -> &[f32] {
-        &self.window
-    }
-
     /// Создать детектор для фразы `word` (любая активационная фраза).
     pub fn new(stt: Arc<Mutex<Stt>>, word: &str, config: CtcConfig) -> Self {
         let samples_per_window = config.window_ms * 16_000 / 1000;

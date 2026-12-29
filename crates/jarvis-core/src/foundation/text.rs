@@ -117,6 +117,7 @@ const WAKE_VARIANTS: &[&str] = &[
     "жарвис",
     "ярвис",
     "jarvis",
+    "jarviz",
     "эй",
     "привет",
     "слушай",

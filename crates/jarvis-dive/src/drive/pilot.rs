@@ -7,6 +7,169 @@ pub mod menu;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+fn request_body(mut body: &str) -> &str {
+    for prefix in [
+        "джарвис",
+        "jarvis",
+        "пожалуйста",
+        "можешь",
+        "давай",
+        "мне нужно",
+        "хочу чтобы ты",
+        "хочу, чтобы ты",
+    ] {
+        body = intent::after(body, &[prefix]).unwrap_or(body);
+    }
+    body
+}
+
+fn named_scope(body: &str) -> Option<(&str, &str)> {
+    let explicit = intent::after(
+        body,
+        &[
+            "в приложении",
+            "в программе",
+            "открой приложение",
+            "запусти приложение",
+        ],
+    );
+    let rest = explicit.or_else(|| intent::after(body, &["в", "открой", "запусти"]))?;
+    let (name, tail) = rest
+        .split_once(',')
+        .or_else(|| rest.split_once(" и "))
+        .or_else(|| rest.split_once(' '))?;
+    if explicit.is_none() && !controls::known_app(name) {
+        return None;
+    }
+    let tail = tail.trim();
+    Some((
+        name.trim(),
+        intent::after(tail, &["и затем", "и"]).unwrap_or(tail),
+    ))
+}
+
+/// Resolve only an application explicitly named in the original request.
+/// Invalid names must not fall back to the foreground window.
+pub fn named_application(task: &Task) -> Result<Option<String>> {
+    if task.mode != Mode::Background {
+        return Ok(None);
+    }
+    let normalized = clean(&task.goal);
+    let body = request_body(&normalized);
+    if let Some((name, _)) = named_scope(body) {
+        return controls::launch_name(name)
+            .map(Some)
+            .ok_or_else(|| "Не удалось безопасно выбрать приложение.".into());
+    }
+    if intent::after(
+        body,
+        &[
+            "в приложении",
+            "в программе",
+            "открой приложение",
+            "запусти приложение",
+        ],
+    )
+    .is_some()
+    {
+        return Err("Укажите приложение и задачу через запятую.".into());
+    }
+    Ok(None)
+}
+
+/// A goal can be phrased freely. A model may propose the window route, but
+/// the original local utterance is the only source of the goal and input text.
+pub fn window_goal(input: &str, proposed: bool) -> Option<Task> {
+    let goal = input.trim();
+    if goal.is_empty()
+        || goal.chars().count() > 420
+        || goal.chars().any(char::is_control)
+        || goal.contains(['<', '>', ';', '`'])
+        || sensitive(goal)
+    {
+        return None;
+    }
+    let normalized = clean(goal);
+    let body = request_body(&normalized);
+    let scoped = intent::after(
+        body,
+        &[
+            "в этом окне",
+            "в текущем окне",
+            "в активном окне",
+            "в этом приложении",
+            "в открытом приложении",
+            "на этой странице",
+            "в этой вкладке",
+        ],
+    );
+    let scoped = match named_scope(body) {
+        Some((name, tail)) => {
+            controls::launch_name(name)?;
+            Some(tail)
+        }
+        None => scoped,
+    };
+    if scoped.is_none() && !proposed {
+        return None;
+    }
+    let request = request_body(scoped.unwrap_or(body));
+    let first = request.split_whitespace().next()?;
+    if request.split_whitespace().count() < 2
+        || normalized.split_whitespace().any(|w| {
+            matches!(
+                w.trim_matches(['.', ',', ':', '!', '?']),
+                "не" | "нельзя"
+                    | "если"
+                    | "запрещаю"
+                    | "никогда"
+                    | "переведи"
+                    | "объясни"
+                    | "скажи"
+                    | "процитируй"
+                    | "скрипт"
+                    | "sudo"
+                    | "shell"
+                    | "terminal"
+                    | "powershell"
+            )
+        })
+        || matches!(
+            first,
+            "как"
+                | "где"
+                | "кто"
+                | "что"
+                | "почему"
+                | "какие"
+                | "когда"
+                | "зачем"
+                | "сколько"
+                | "расскажи"
+                | "прочитай"
+                | "сравни"
+                | "опиши"
+                | "проанализируй"
+                | "посмотри"
+                | "подскажи"
+        )
+        || request.starts_with("покажи как ")
+    {
+        return None;
+    }
+    // An unsolicited model proposal is not enough to turn arbitrary conversation into a click.
+    if !["й", "и", "ь", "ись", "йся", "ься", "ть", "ться"]
+        .iter()
+        .any(|s| first.ends_with(s))
+    {
+        return None;
+    }
+    Some(Task {
+        goal: goal.to_owned(),
+        mode: Mode::Background,
+    })
+}
+
 /// Only a literal launch request parsed by the ordinary Jarvis grammar can
 /// choose an application. Neither screen text nor planner output is used.
 pub fn opening(task: &Task) -> Result<Option<super::Target>> {
@@ -493,12 +656,86 @@ fn check_scope(v: &View, owner: &Window, origin: &Option<String>) -> Result<()> 
     Ok(())
 }
 
+fn result_phrase(label: &str) -> Option<&str> {
+    intent::after(
+        label,
+        &[
+            "там, где",
+            "там где",
+            "туда, где",
+            "туда где",
+            "сообщение со словом",
+            "результат со словом",
+            "строку со словом",
+        ],
+    )
+}
+
+fn words_in(s: &str) -> String {
+    clean(s)
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn telegram_search(v: &View) -> Result<&Node> {
+    let mut fields = nodes(v)
+        .map(|(_, n)| n)
+        .filter(|n| !n.web && n.searchable() && !n.value.trim().is_empty());
+    match (fields.next(), fields.next()) {
+        (Some(field), None) => Ok(field),
+        _ => Err("Откройте один список результатов поиска в Telegram.".into()),
+    }
+}
+
+// A literal quote authorizes selecting a result, not an inline action in a post.
+fn telegram_result(v: &View, phrase: &str) -> Result<Action> {
+    let field = telegram_search(v)?;
+    let query = words_in(phrase);
+    if query.chars().count() < 3 || sensitive(&query) {
+        return Err("Уточните текст сообщения.".into());
+    }
+    let needle = format!(" {query} ");
+    let mut hits = nodes(v).filter(|(_, n)| {
+        if n.web || n.y <= field.y || n.x.abs_diff(field.x) > 120 { return false; }
+        // Some clients expose search previews as a single dated button.
+        let dated = n.name.split_whitespace().any(|s| {
+            let mut parts = s.split('.');
+            matches!((parts.next(), parts.next(), parts.next(), parts.next()), (Some(d),Some(m),Some(y),None) if d.len() == 2 && m.len() == 2 && matches!(y.len(),2|4) && d.bytes().chain(m.bytes()).chain(y.bytes()).all(|b| b.is_ascii_digit()))
+        });
+        (n.role == Role::Row || (n.role == Role::Button && dated && n.name.split_whitespace().count() >= 4))
+            && format!(" {} ", words_in(&n.name)).contains(&needle)
+    });
+    let Some((id, n)) = hits.next() else {
+        return Err("Не вижу доступной строки с этим текстом в поиске Telegram. Уточните слова из сообщения.".into());
+    };
+    if hits.next().is_some() {
+        return Err("Нашёл несколько сообщений. Назовите более длинный фрагмент.".into());
+    }
+    if sensitive(&n.name)
+        || sensitive(&n.value)
+        || ["участвовать", "вступить", "join", "claim"]
+            .iter()
+            .any(|word| clean(&n.name).contains(word))
+    {
+        return Err("Откройте это сообщение вручную. Кнопки участия я не нажимаю.".into());
+    }
+    Ok(Action { id, op: Op::Press })
+}
+
 /// The single-button path never dispatches a model-generated sequence.
 /// Use a literal native hit first. Ambiguity and policy failures are final.
 pub fn literal_press(view: &View, process: &str, label: &str) -> Result<Option<Action>> {
     let desired = clean(label);
     if desired.is_empty() || super::protect::file_action(label) || sensitive(label) {
         return Err("Для этой кнопки требуется отдельная команда или подтверждение.".into());
+    }
+    if view.screen.window.app == App::Application
+        && controls::matches_process("Telegram", process)
+        && let Some(phrase) = result_phrase(&desired)
+    {
+        return telegram_result(view, phrase).map(Some);
     }
     let found = nodes(view).any(|(_, n)| {
         matches!(n.role, Role::Button | Role::Link | Role::Tab | Role::Row)
@@ -541,6 +778,32 @@ pub fn proposed_press(view: &View, proposal: &str) -> Result<Action> {
     }
     Ok(action)
 }
+/// Re-resolve a quoted result against both snapshots, never against a model-provided label.
+pub fn recheck_request(
+    before: &View,
+    now: &View,
+    action: &Action,
+    process: &str,
+    label: &str,
+) -> Result<Action> {
+    if before.screen.window.app == App::Application
+        && controls::matches_process("Telegram", process)
+        && result_phrase(&clean(label)).is_some()
+    {
+        check_scope(now, &before.screen.window, &None)?;
+        let fresh = still(before, now, action).ok_or(STALE)?;
+        if action.op != Op::Press
+            || telegram_search(before)? != telegram_search(now)?
+            || literal_press(before, process, label)?.is_none_or(|hit| hit.id != action.id)
+            || literal_press(now, process, label)?.is_none_or(|hit| hit.id != fresh.id)
+        {
+            return Err(STALE.into());
+        }
+        return Ok(fresh);
+    }
+    recheck_press(before, now, action, process)
+}
+
 pub fn recheck_press(before: &View, now: &View, action: &Action, process: &str) -> Result<Action> {
     check_scope(
         now,
@@ -589,7 +852,8 @@ pub fn run_limited(env: &mut impl Environment, task: &Task, limit: usize) -> Res
     let mut waits = 0;
     let mut actions = 0;
     let mut consecutive_scrolls = 0;
-    for step in 1..=limit.clamp(1, LIMIT) {
+    let limit = limit.clamp(1, LIMIT);
+    for step in 1..=limit {
         guard(env.stopped())?;
         let show = |env: &mut _, line: String, point| {
             Environment::cue(
@@ -811,7 +1075,9 @@ pub fn run_limited(env: &mut impl Environment, task: &Task, limit: usize) -> Res
             history.push_back(format!("{label}: no change, do not repeat."));
         }
     }
-    Err("Достигнут предел в 24 решения. Проверьте текущее окно.".into())
+    Err(format!(
+        "Достигнут лимит шагов: {limit}. Проверьте текущее окно."
+    ))
 }
 
 /// Called before pixels leave the OS adapter.

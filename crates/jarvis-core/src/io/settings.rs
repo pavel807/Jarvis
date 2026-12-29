@@ -30,8 +30,7 @@ pub struct Settings {
     // --- Детекция фразы ---
     /// Порог RMS для отделения речи от тишины.
     pub silence_rms_threshold: f32,
-    /// Сколько секунд подтверждённой VAD тишины завершают фразу.
-    /// Пока speakrs слышит человеческую речь, пауза фразу не закрывает.
+    /// Сколько секунд тишины завершают фразу.
     pub silence_timeout_secs: f32,
     /// Минимальная длительность фразы (отсекает щелчки и шорохи).
     pub min_command_duration_secs: f32,
@@ -132,19 +131,6 @@ pub struct Settings {
     pub assistant_name: String,
     pub user_name: String,
 
-    // --- Память ---
-    /// Фильтр говорящего: в LLM-цепочку идёт только голос владельца.
-    ///
-    /// Выключен по умолчанию: проверка голоса отсекала фразы хозяина
-    /// (профиль строится из коротких образцов, сходство с ними нестабильно),
-    /// а VAD speakrs, который делит тот же пайплайн, работает независимо от
-    /// этого флага — конец фразы по-прежнему определяется по речи.
-    pub speaker_filter: bool,
-    /// Привязка к первому голосу без записи профиля на диск.
-    pub speaker_focus: bool,
-    /// Порог косинусного сходства с голосовым профилем владельца (0..1).
-    pub speaker_threshold: f32,
-
     // --- Каналы и внешние инструменты (по логике OpenJarvis) ---
     /// Токен Telegram-бота (BotFather). Пусто — канал не запускается.
     pub telegram_bot_token: String,
@@ -193,13 +179,12 @@ pub struct McpServerConfig {
 /// перенос настроек — дело ядра, оболочка только показывает окно.
 ///
 /// Список намеренно короткий: в нём только то, что нужно обычному
-/// пользователю. Тонкие параметры генерации (температура, лимит токенов), фильтр говорящего и сценарии живут в `settings.toml` —
+/// пользователю. Тонкие параметры генерации (температура, лимит токенов) и сценарии живут в `settings.toml` —
 /// их место в файле, а не в интерфейсе: подрубленный интерфейс ими
 /// пользуется незаметно, а лишние переключатели только мешают.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct UiSettings {
-    pub speaker_focus: bool,
     pub assistant_name: String,
     pub user_name: String,
     pub wake_word: String,
@@ -288,10 +273,6 @@ impl Default for Settings {
             barge_in: true,
             user_name: String::new(),
             assistant_name: "Джарвис".to_string(),
-            // Проверка голоса владельца выключена: фразы не отсекаются.
-            speaker_filter: false,
-            speaker_focus: true,
-            speaker_threshold: 0.6,
             telegram_bot_token: String::new(),
             telegram_chat_ids: String::new(),
             telegram_blocked_chats: String::new(),
@@ -496,7 +477,6 @@ impl Settings {
     pub fn to_ui(&self) -> UiSettings {
         let cloud = self.llm_backend == "api";
         UiSettings {
-            speaker_focus: self.speaker_focus,
             assistant_name: self.assistant_name.clone(),
             user_name: self.user_name.clone(),
             wake_word: self.wake_word.clone(),
@@ -534,7 +514,6 @@ impl Settings {
     /// начала команды, порог wake-детектора, MCP-серверы) живут только в
     /// settings.toml и должны пережить сохранение из UI.
     pub fn apply_ui(&mut self, ui: &UiSettings) {
-        self.speaker_focus = ui.speaker_focus;
         self.assistant_name = ui.assistant_name.clone();
         self.user_name = ui
             .user_name

@@ -11,11 +11,6 @@ PACKAGES = {
     'gigaam-v4': ('gigaam', ['gigaam-v4-rnnt-f16.gguf']),
     'gigaedge-tts': ('gigaedge-tts', ['gigaedge-tts-f32.gguf']),
     'giga-embeddings-480m-burn': ('giga-embeddings', ['encoder.bpk', 'tokenizer.json']),
-    'speakrs': ('speakrs', [
-        'segmentation-3.0.safetensors', 'wespeaker-multimask-tail.safetensors',
-        'wespeaker-voxceleb-resnet34.min_num_samples.txt', 'plda_lda.npy',
-        'plda_tr.npy', 'plda_mu.npy', 'plda_psi.npy', 'plda_mean1.npy', 'plda_mean2.npy',
-    ]),
 }
 
 

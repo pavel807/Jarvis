@@ -1238,19 +1238,10 @@ pub(super) fn execute_inner(
         ToolCall::Wait { seconds } => {
             println!("⏳ wait: {seconds}s");
             log(format!("⏳ wait: {seconds}s"));
-            // Пауза — это не «заснуть и посмотреть потом»: после ожидания
-            // отдаём свежее наблюдение в том же шаге. Иначе модель тратила
-            // отдельный ход на проверку, и паттерн «ждать → смотреть» копил
-            // одинаковые вызовы, которые детектор повторов считал застреванием.
+            // Waiting does not grant access to window titles or the clipboard.
             let capped = seconds.clamp(1, 15);
             std::thread::sleep(Duration::from_secs(capped));
-            let seen = crate::net::observe::brief(&crate::net::observe::snapshot());
-            let seen: String = seen.chars().take(600).collect();
-            let detail = if seen.trim().is_empty() {
-                format!("Подождал {capped} с")
-            } else {
-                format!("Подождал {capped} с.\nСостояние сейчас: {seen}")
-            };
+            let detail = format!("Подождал {capped} с");
             ToolOutcome::with_detail(format!("Подождал {capped} с"), detail)
         }
 

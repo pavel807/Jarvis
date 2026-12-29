@@ -40,8 +40,6 @@ pub use agent::{agent_loop, auto};
 #[cfg(audiocpp_linked)]
 pub use asr::audiocpp_ffi;
 pub use asr::{audiocpp, audiocpp_log, gguf_convert, stream_worker, stt};
-#[cfg(not(target_os = "ios"))]
-pub use audio::speaker;
 pub use audio::{resample, speech, tts, tts_engine, tts_gigaedge, tts_normalizer, tts_state};
 pub use core::{
     channel, choice, contact_cache, contacts, facts, learned, memory, message_request, router, text,

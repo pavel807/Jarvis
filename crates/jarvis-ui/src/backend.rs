@@ -28,8 +28,6 @@ pub type SettingsHandle = Arc<RwLock<Settings>>;
 /// Доступ к списку команд.
 pub type CommandsHandle = Arc<RwLock<CommandsConfig>>;
 
-type SpeakerSender = std::sync::mpsc::SyncSender<jarvis_core::speaker::SpeakerQuery>;
-
 /// Общее состояние движка и интерфейса.
 pub struct Shared {
     commands: CommandsHandle,
@@ -44,8 +42,6 @@ pub struct Shared {
     llm_cancel: Arc<AtomicBool>,
     chat_history: Arc<Mutex<Vec<ChatTurn>>>,
     engine_running: Arc<AtomicBool>,
-    speaker_invalidate: Arc<AtomicBool>,
-    speaker_tx: std::sync::OnceLock<SpeakerSender>,
     audio_tx: Sender<AudioMessage>,
     events_tx: Sender<JarvisEvent>,
     events_rx: Mutex<Receiver<JarvisEvent>>,
@@ -84,8 +80,6 @@ impl Shared {
             llm_cancel: Arc::new(AtomicBool::new(false)),
             chat_history: Arc::new(Mutex::new(Vec::new())),
             engine_running: Arc::new(AtomicBool::new(false)),
-            speaker_invalidate: Arc::new(AtomicBool::new(false)),
-            speaker_tx: std::sync::OnceLock::new(),
             audio_tx,
             events_tx,
             events_rx: Mutex::new(events_rx),
@@ -128,19 +122,6 @@ impl Shared {
     fn shutdown(&self) {
         self.engine_running.store(false, Ordering::SeqCst);
         self.stop_speech();
-    }
-
-    fn register_speaker(&self, sender: &SpeakerSender) -> Result<(), String> {
-        self.speaker_tx
-            .set(sender.clone())
-            .map_err(|_| "Проверка голоса уже запущена".into())
-    }
-
-    pub fn speaker_queries(&self) -> Result<SpeakerSender, String> {
-        self.speaker_tx
-            .get()
-            .cloned()
-            .ok_or_else(|| "Проверка голоса ещё не готова".into())
     }
 
     pub fn paused(&self) -> bool {
@@ -231,10 +212,6 @@ impl Shared {
 
     pub fn llm_cancel_flag(&self) -> Arc<AtomicBool> {
         self.llm_cancel.clone()
-    }
-
-    pub fn speaker_flag(&self) -> Arc<AtomicBool> {
-        self.speaker_invalidate.clone()
     }
 
     pub fn send_event(&self, event: JarvisEvent) {
@@ -717,28 +694,6 @@ fn spawn_engine(shared: &Arc<Shared>, tx: Sender<UiMessage>) {
                     .wait_while(slot, |v| v.is_none())
                     .unwrap_or_else(|e| e.into_inner()),
             );
-            let settings_handle = shared_engine.settings();
-            let speaker_filter_on = settings_handle
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .speaker_filter;
-            let speaker_gate = if speaker_filter_on {
-                jarvis_core::speaker::load_gate(&shared_engine.events())
-            } else {
-                None
-            };
-            let (speaker_tx, speaker_rx) = jarvis_core::speaker::spawn_speaker_worker(
-                speaker_gate,
-                shared_engine.speaker_flag(),
-            );
-            if let Err(message) = shared_engine.register_speaker(&speaker_tx) {
-                shared_engine.send_event(JarvisEvent::Error { message });
-                return;
-            }
-            if speaker_filter_on {
-                let _ = speaker_tx.send(jarvis_core::speaker::SpeakerQuery::Rebuild);
-            }
-
             let models_dir = paths::models_dir();
 
             let model = loop {
@@ -772,8 +727,6 @@ fn spawn_engine(shared: &Arc<Shared>, tx: Sender<UiMessage>) {
                 llm_history: shared_engine.chat_history(),
                 llm: shared_engine.llm_state(),
                 events: shared_engine.events(),
-                speaker_tx,
-                speaker_rx,
             };
 
             shared_engine.run_voice_loop(model, handles);
@@ -918,6 +871,14 @@ pub fn ask_llm(shared: &Shared, prompt: String) {
     shared.cancel_llm();
     jarvis_core::llm::new_request();
     jarvis_core::llm::cancel_all();
+    if jarvis_core::engine::answer_profile_question(
+        &prompt,
+        &shared.settings,
+        &shared.audio_tx,
+        &shared.events_tx,
+    ) {
+        return;
+    }
     if jarvis_core::core::batch::dispatch(
         &prompt,
         shared.llm_state(),

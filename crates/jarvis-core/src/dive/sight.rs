@@ -34,6 +34,7 @@ enum Request {
     Read(ReadMode, mpsc::Sender<Reply<Arc<Observation>>>),
     Press(
         Arc<Observation>,
+        String,
         Action,
         Arc<AtomicBool>,
         mpsc::Sender<Reply<String>>,
@@ -317,6 +318,7 @@ impl Focus {
         &mut self,
         w: &Observer,
         old: &Observation,
+        label: &str,
         a: &Action,
         cancel: &AtomicBool,
     ) -> Reply<String> {
@@ -332,7 +334,7 @@ impl Focus {
             rect,
             words: vec![],
         };
-        let action = pilot::recheck_press(&old.view, &now, a, &old.process)?;
+        let action = pilot::recheck_request(&old.view, &now, a, &old.process, label)?;
         self.check(&now.screen.window)?;
         w.check()?;
         if cancel.load(Ordering::Acquire)
@@ -387,8 +389,8 @@ impl Observer {
         while self.check().is_ok() {
             let (mode, req) = match rx.recv_timeout(timeout) {
                 Ok(Request::Quit) | Err(RecvTimeoutError::Disconnected) => break,
-                Ok(Request::Press(ob, a, cancel, tx)) => {
-                    let _ = tx.send(focus.press(self, &ob, &a, &cancel));
+                Ok(Request::Press(ob, label, a, cancel, tx)) => {
+                    let _ = tx.send(focus.press(self, &ob, &label, &a, &cancel));
                     timeout = Duration::from_millis(180);
                     continue;
                 }
@@ -667,7 +669,7 @@ pub(crate) fn run(
             std::thread::sleep(Duration::from_millis(40));
         }
         let (tx, rx) = mpsc::channel();
-        w.tx.send(Request::Press(ob, action, token.clone(), tx))
+        w.tx.send(Request::Press(ob, text, action, token.clone(), tx))
             .map_err(|_| OFF)?;
         return w.wait(rx, &token);
     }

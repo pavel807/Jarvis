@@ -18,9 +18,7 @@ pub const BARGE_BASELINE_MARGIN: f32 = 1.8;
 /// Разогрев: сколько секунд непрерывной речи Джарвиса слушать, прежде чем
 /// разрешить перебивание. За это время базлайн эха выходит на рабочий
 /// уровень И короткие системные звуки (отклик на «Джарвис» ~0.6 с, таймеры)
-/// не вооружают детектор — иначе ложное перебивание на собственную речь
-/// владельца сразу после отклика вклеивало эхо в начало его команды и
-/// проверка голоса отвергала чистую фразу.
+/// не вооружают детектор.
 pub const BARGE_WARMUP_SECS: f32 = 1.2;
 /// Хвост кольца, который становится началом фразы пользователя, сек.
 pub const BARGE_PREROLL_SECS: f32 = 0.35;
@@ -29,16 +27,9 @@ pub const BARGE_RING_SECS: f32 = 3.0;
 /// Пауза между перебиваниями, мс.
 pub const BARGE_COOLDOWN_MS: u64 = 2000;
 
-#[cfg(test)]
-const BARGE_VERIFY_WINDOW_SECS: f32 = 2.0;
-
 /// Детектор перебивания: во время речи Джарвиса следит за микрофоном поверх
 /// эха его собственного голоса и решает, заговорил ли пользователь.
-///
-/// Эхо (речь Джарвиса из колонок) и голос пользователя неразличимы по
-/// природе — только по уровню: пользователь у микрофона громче. Базлайн эха
-/// — EMA по чанкам во время ответа; триггер — устойчивое превышение
-/// `max(базлайн × поле, порог речи)` в течение [`BARGE_CONFIRM_SECS`].
+/// На входе уже остаток после DSP. Порог учитывает фон и устойчивость речи.
 pub struct BargeTracker {
     enabled: bool,
     /// Кольцо последних секунд микрофона (источник пре-ролла фразы).
@@ -70,20 +61,8 @@ impl BargeTracker {
         }
     }
 
-    /// Чанк микрофона во время речи Джарвиса. `true` — перебивание: движок
-    /// глушит звук и берёт [`Self::take_preroll`] как начало фразы.
+    /// Кандидат на перебивание: остановка только после проверки транскрипта.
     pub fn on_playback_chunk(&mut self, chunk: &[f32], now: Instant, speech_floor: f32) -> bool {
-        self.observe(chunk, now, speech_floor, true)
-    }
-
-    // Fill the probe ring and calibrate echo even before speaker verification succeeds.
-    pub(super) fn observe(
-        &mut self,
-        chunk: &[f32],
-        now: Instant,
-        speech_floor: f32,
-        confirmed: bool,
-    ) -> bool {
         for &s in chunk {
             if self.ring.len() >= self.ring_capacity {
                 self.ring.pop_front();
@@ -114,10 +93,6 @@ impl BargeTracker {
         if rms <= trigger_line {
             self.baseline = self.baseline * 0.9 + rms * 0.1;
             self.speech_samples = self.speech_samples.saturating_sub(chunk.len() / 2);
-            return false;
-        }
-        if !confirmed {
-            self.speech_samples = 0;
             return false;
         }
         self.speech_samples += chunk.len();
@@ -178,20 +153,6 @@ pub fn reset_phrase_state(
     *voiced_samples = 0;
 }
 
-/// Сегмент для проверки голоса: без пре-ролла перебивания. Префикс фразы,
-/// захваченный триггером перебивания, содержит эхо ответа Джарвиса из
-/// колонок — смешанный эмбеддинг не дотягивал до порога, и владелец
-/// получал «Посторонний голос». STT при этом видит всю фразу целиком.
-/// Чистого хвоста меньше минимума — возвращаем всё (решение за фильтром).
-pub fn verify_slice(padded: &[f32], pad: usize, preroll: usize, min_samples: usize) -> &[f32] {
-    let start = pad.saturating_add(preroll);
-    if start < padded.len() && padded.len() - start >= min_samples {
-        &padded[start..]
-    } else {
-        padded
-    }
-}
-
 /// Порог, выше которого чанк считается речью: настройка пользователя, но не
 /// ниже фонового шума комнаты с запасом.
 pub fn speech_floor(threshold: f32, noise_floor: f32) -> f32 {
@@ -205,8 +166,7 @@ pub fn speech_floor(threshold: f32, noise_floor: f32) -> f32 {
 pub const QUIET_START_SECS: f32 = 0.35;
 
 /// Мягкий порог старта для тихой речи: заметно выше фона комнаты, но ниже
-/// жёсткого порога. Мусор, пролезший через него, отсекает VAD speakrs
-/// (нейронный: тихую речь видит, шорохи — нет) и лимит минимальной фразы.
+/// жёсткого порога. Короткие шорохи отсекает лимит минимальной фразы.
 pub fn quiet_start_floor(speech_floor: f32, noise_floor: f32, threshold: f32) -> f32 {
     let by_noise = noise_floor * 1.2;
     let by_setting = threshold * 0.5;
@@ -424,6 +384,9 @@ pub fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> O
         | crate::core::choice::ChoiceResolution::NotPending => {}
     }
 
+    if answer_profile_question(text, &h.settings, &h.audio_tx, &h.events) {
+        return Outcome::Followup;
+    }
     if let Some(quiet) = crate::core::batch::dispatch(
         text,
         h.llm.clone(),
@@ -588,7 +551,7 @@ pub fn handle_transcript(text: &str, h: &EngineHandles, rng: &mut impl Rng) -> O
         return resume_topic(&spoken, h, turn);
     }
 
-    // Имя ассистента: из настроек — «кто ты» отвечает настроенным именем.
+    // Убираем обращение к ассистенту из коротких приветствий.
     let name = h
         .settings
         .read()
@@ -1218,7 +1181,7 @@ mod vad_tests {
     #[test]
     pub fn barge_does_not_arm_during_short_ack() {
         // Отклик на «Джарвис» ~0.6 с эха: разогрев 1.2 с не пройден —
-        // даже громкая речь владельца сразу после отклика не триггерит.
+        // даже громкая речь пользователя сразу после отклика не триггерит.
         let mut barge = BargeTracker::new(true);
         let now = Instant::now();
         let ack_echo = vec![0.05f32; 1600];
@@ -1256,14 +1219,14 @@ mod vad_tests {
     }
 
     #[test]
-    fn unverified_audio_warms_the_probe_but_never_interrupts() {
+    fn steady_background_warms_the_detector_but_never_interrupts() {
         let mut b = BargeTracker::new(true);
         let now = Instant::now();
         for _ in 0..30 {
-            assert!(!b.observe(&[0.2; 1600], now, 0.018, false));
+            assert!(!b.on_playback_chunk(&[0.2; 1600], now, 0.018));
         }
         assert!(b.warmed_up());
-        assert!(b.ring_secs() >= BARGE_VERIFY_WINDOW_SECS);
+        assert!(b.ring_secs() >= BARGE_PREROLL_SECS);
         assert!(!b.triggered);
     }
 
@@ -1276,44 +1239,6 @@ mod vad_tests {
             assert!(!barge.on_playback_chunk(&loud, now + Duration::from_millis(i * 100), 0.018));
         }
         assert!(!barge.triggered);
-    }
-
-    #[test]
-    pub fn verify_slice_cuts_barge_preroll_with_echo() {
-        pub const RATE: usize = 16_000;
-        let pad = 3200; // 0.2 с
-        let preroll = 5600; // 0.35 с пре-ролла перебивания
-        let speech = vec![1.0f32; RATE * 3]; // 3 с чистой речи после эха
-        let mut padded = vec![0.0f32; pad];
-        padded.extend(vec![2.0f32; preroll]); // «эхо»
-        padded.extend_from_slice(&speech);
-        padded.extend(vec![0.0f32; pad]);
-
-        let clean = verify_slice(&padded, pad, preroll, RATE);
-        // Срез начинается после эха: внутри нет «эха» (2.0), начинается
-        // сразу с чистой речи; хвостовой паддинг допустим — trim_silence
-        // внутри верификации его снимет.
-        assert_eq!(clean.len(), RATE * 3 + pad);
-        assert_eq!(clean[0], 1.0);
-        assert!(!clean.contains(&2.0), "эхо попало в срез");
-
-        // Хвоста после пре-ролла меньше минимума — отдаём всю фразу
-        // (решение примет фильтр, а не молчаливый пропуск).
-        let short_speech = vec![1.0f32; RATE / 2];
-        let mut short_padded = vec![0.0f32; pad];
-        short_padded.extend(vec![2.0f32; preroll]);
-        short_padded.extend_from_slice(&short_speech);
-        short_padded.extend(vec![0.0f32; pad]);
-        assert_eq!(
-            verify_slice(&short_padded, pad, preroll, RATE).len(),
-            short_padded.len()
-        );
-
-        // Без перебивания срез = фраза с хвостовым паддингом (без ведущего).
-        assert_eq!(
-            verify_slice(&padded, pad, 0, RATE).len(),
-            padded.len() - pad
-        );
     }
 
     #[test]
@@ -1377,49 +1302,6 @@ mod vad_tests {
         assert_eq!(speech_floor(threshold, floor), threshold);
         // Обычная речь проходит с большим запасом.
         assert!(0.15 > speech_floor(threshold, floor));
-    }
-
-    #[test]
-    pub fn verdict_skips_stale_barge_replies_by_id() {
-        // Ответ фоновой проверки перебивания (id 3) не принимается за
-        // вердикт фразы (id 9): иначе перебивание прошлого ответа «признавало»
-        // чужую фразу владельцем.
-        let (tx, rx) = std::sync::mpsc::channel();
-        tx.send(SpeakerReply::Verified {
-            id: 3,
-            verdict: Verdict::Owner,
-        })
-        .unwrap();
-        tx.send(SpeakerReply::Verified {
-            id: 9,
-            verdict: Verdict::Stranger,
-        })
-        .unwrap();
-        assert_eq!(
-            wait_for_verdict(&rx, 9, Duration::from_millis(100)),
-            Verdict::Stranger
-        );
-        // Ожидаемого id нет — fail-closed, а не чужой устаревший вердикт.
-        let (tx2, rx2) = std::sync::mpsc::channel();
-        tx2.send(SpeakerReply::Verified {
-            id: 3,
-            verdict: Verdict::Owner,
-        })
-        .unwrap();
-        assert_eq!(
-            wait_for_verdict(&rx2, 9, Duration::from_millis(50)),
-            Verdict::Unverified("фильтр не ответил вовремя")
-        );
-    }
-
-    #[test]
-    pub fn verdict_timeout_is_fail_closed() {
-        let (_tx, rx) = std::sync::mpsc::channel::<SpeakerReply>();
-        // Воркер молчит — фраза не проходит, а не «пропущена фильтром».
-        assert_eq!(
-            wait_for_verdict(&rx, 1, Duration::from_millis(30)),
-            Verdict::Unverified("фильтр не ответил вовремя")
-        );
     }
 
     #[test]

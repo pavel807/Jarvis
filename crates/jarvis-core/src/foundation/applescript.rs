@@ -25,6 +25,7 @@ mod imp {
 
     /// Номера ошибок AppleScript, по которым нужно объяснять причину словами,
     /// а не показывать пользователю сырой код.
+    const ERR_AX_API_DISABLED: i64 = -25211;
     const ERR_AUTOMATION_DENIED: i64 = -1743;
     const ERR_PRIVILEGE_VIOLATION: i64 = -10004;
     const ERR_APP_NOT_RUNNING: i64 = -600;
@@ -58,6 +59,7 @@ mod imp {
                     Системные настройки → Конфиденциальность и безопасность → Автоматизация — \
                     включи нужные приложения для Jarvis";
         match number {
+            Some(ERR_AX_API_DISABLED) => crate::permissions::macos::ACCESSIBILITY_HINT.to_owned(),
             Some(ERR_AUTOMATION_DENIED) | Some(ERR_PRIVILEGE_VIOLATION) => {
                 if is_own_bundle() {
                     hint.to_string()
@@ -259,6 +261,11 @@ return "ok""#,
     #[cfg(target_os = "macos")]
     #[test]
     fn error_numbers_become_advice() {
+        let ax = super::imp::describe_script_error(Some(-25211), "");
+        assert!(
+            ax.contains("Универсальный доступ") && !ax.contains("-25211"),
+            "{ax}"
+        );
         let denied = super::imp::describe_script_error(Some(-1743), "");
         assert!(denied.contains("Автоматизация"), "{denied}");
         assert!(

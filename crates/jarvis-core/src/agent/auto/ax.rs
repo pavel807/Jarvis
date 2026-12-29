@@ -327,12 +327,11 @@ end tell"#;
 fn resolve_app(app: Option<&str>) -> Result<String> {
     match app.map(str::trim).filter(|s| !s.is_empty()) {
         Some(name) => Ok(crate::platform::macos::app_resolve(name)),
-        None => Ok(front_app()
-            .unwrap_or_default()
-            .split_whitespace()
-            .map(str::to_string)
-            .next()
-            .unwrap_or_else(|| "Finder".into())),
+        None => {
+            let active = front_app()?;
+            anyhow::ensure!(!active.is_empty(), "Не найдено активное приложение");
+            Ok(active)
+        }
     }
 }
 
@@ -432,6 +431,8 @@ pub fn parse_snapshot(raw: &str, app: &str) -> ScreenSnapshot {
 
 /// Снимок экрана: активное приложение и элементы управления.
 pub fn read_screen() -> Result<ScreenDump> {
+    ensure_not_cancelled()?;
+    crate::permissions::macos::require_screen_accessibility()?;
     let snapshot = collect(None)?;
     Ok(ScreenDump {
         app: snapshot.app().to_string(),

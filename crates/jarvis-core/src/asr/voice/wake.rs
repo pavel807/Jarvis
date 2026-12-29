@@ -26,10 +26,6 @@ pub struct WakeEngine {
 }
 
 impl WakeEngine {
-    pub(super) fn activation_window(&self) -> &[f32] {
-        self.inner.activation_window()
-    }
-
     pub fn process_16k(&mut self, chunk: &[f32]) -> Option<WakeHit> {
         self.inner.process(chunk).map(|c| WakeHit {
             name: self.phrase.clone(),

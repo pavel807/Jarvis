@@ -62,7 +62,7 @@ pub fn matches_process(want: &str, actual: &str) -> bool {
     };
     !want.is_empty() && key(want) == key(actual)
 }
-fn launch_name(s: &str) -> Option<String> {
+pub(super) fn launch_name(s: &str) -> Option<String> {
     let s = trim(s);
     if s.is_empty()
         || s.chars().count() > 64
@@ -412,8 +412,14 @@ pub fn parse(input: &str, agent: bool) -> Option<Result<Request>> {
         }
         let desktop_search =
             after(op, &["найди в окне", "найди в приложении"]).map(|q| format!("найди {q}"));
-        let step = match web_step(desktop_search.as_deref().unwrap_or(op)) {
-            Ok(step) => step,
+        let step = match intent::try_step(desktop_search.as_deref().unwrap_or(op)) {
+            Ok(Some(step)) => step,
+            Ok(None) if !agent && window_goal(input, false).is_some() => return None,
+            Ok(None) => {
+                return Some(Err(
+                    "Уточните действие в приложении. Например, «найди …» или «нажми на …».".into(),
+                ));
+            }
             Err(e) => return Some(Err(e.replace("на сайте", "в приложении"))),
         };
         steps.push(step);

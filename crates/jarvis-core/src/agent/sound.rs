@@ -62,6 +62,9 @@ pub(crate) fn sound(action: Sound) -> ToolOutcome {
 // Keep the named-tool fallback deliberately narrow. The full command surface
 // (including power and radios) is reserved for direct local input.
 pub(crate) fn named_sound(name: &str) -> Option<ToolOutcome> {
+    sound_action(name).map(sound)
+}
+pub(crate) fn sound_action(name: &str) -> Option<Sound> {
     let action = match name.trim().to_ascii_lowercase().as_str() {
         "mute" | "sound_mute" | "volume_mute" | "mute_volume" | "mute_sound" | "mute_audio" => {
             Sound::Mute(true)
@@ -73,5 +76,5 @@ pub(crate) fn named_sound(name: &str) -> Option<ToolOutcome> {
         "get_volume" | "sound_read" => Sound::Read,
         _ => return None,
     };
-    Some(sound(action))
+    Some(action)
 }
